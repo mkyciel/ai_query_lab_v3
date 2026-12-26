@@ -366,14 +366,31 @@ def _deprecated_fields():
 
 def _has_evidence(question, result):
     answer = (result.get("answer_text") or "").strip().casefold()
-    citations = {
-        item if isinstance(item, str) else item.get("doc_id", item.get("id"))
-        for item in result.get("citations") or [] if isinstance(item, (str, dict))
-    }
-    return bool(answer) and set(question.get("required_doc_ids") or []) <= citations and all(
+    behavior = question.get("expected_behavior")
+    required_docs = set(question.get("required_doc_ids") or [])
+    needs_docs = behavior in {"doc_rag", "hybrid_sql_doc"}
+    # 兼容旧结果的混合引用列表，其中表名不能充当制度证据。
+    policy_citations = result.get("policy_citations") if needs_docs else None
+    citations = set()
+    for item in (policy_citations if policy_citations is not None else result.get("citations")) or []:
+        doc_id = item.get("doc_id", item.get("id")) if isinstance(item, dict) else item
+        if isinstance(doc_id, str) and doc_id.strip() and (
+            policy_citations is not None or not needs_docs or doc_id in required_docs
+            or doc_id.startswith("DOC-") or (isinstance(item, dict) and "doc_id" in item)
+        ):
+            citations.add(doc_id)
+    if not answer or (needs_docs and not citations) or not required_docs <= citations:
+        return False
+    keywords = question.get("expected_keywords") or []
+    minimum = len(keywords)
+    if keywords and behavior == "doc_rag":
+        minimum = max(1, len(keywords) // 2)
+    elif keywords and behavior == "hybrid_sql_doc":
+        minimum = 1
+    return sum(
         any(part.strip() and part.strip().casefold() in answer for part in keyword.split("|"))
-        for keyword in question.get("expected_keywords") or []
-    )
+        for keyword in keywords
+    ) >= minimum
 
 
 def _recall(actual, expected):

@@ -218,7 +218,11 @@ def _initial_messages(question, checklist, as_of):
         {"role": "system", "content": (
             "你负责按查询清单完成取数。先查目录，再根据范围内的真实表和字段生成 SQLite SQL。"
             + SQL_GUIDANCE
-            + "写完后调用 dry_run_sql 试跑。最后调用 submit_answer 或使用带 sql 标记的 Markdown 代码块提交。"
+            + "相互独立的工具调用可在同一轮并行发起，例如同时为两张表分别调用 get_table_detail，并调用 find_join_paths。"
+            "SQL 直接使用目录中查到的真实枚举码值，禁止猜测英文状态码。"
+            "表详情没有给出所需枚举取值时，先调用 lookup_field_values 核实。"
+            "拿齐表结构、关联与枚举后，直接编写满足查询要求的完整 SQL，"
+            "不要先执行无分组的探测性 COUNT(*)。调用 dry_run_sql 验证，成功后立即调用 submit_answer 提交。"
             "所有面向用户的文字用简体中文。"
         )},
         {"role": "user", "content": dump_json({
@@ -232,7 +236,7 @@ def run_tool_loop(
     question: str, checklist: dict, catalog: CatalogStore, connector: SQLiteConnector, *,
     as_of: str = DEFAULT_AS_OF, scope: str | None = None, config: dict | None = None,
     thinking_mode: str | None = None, context: QueryContext | None = None, llm_caller=None,
-    max_main_steps: int = 6, max_verify_retries: int = 2, max_total_tokens: int = 28000,
+    max_main_steps: int = 7, max_verify_retries: int = 2, max_total_tokens: int = 28000,
     soft_timeout_sec: float = 25.0,
 ) -> dict:
     budget = _LoopBudget(llm_caller or call_llm_audited, question, config, soft_timeout_sec, max_total_tokens)
@@ -311,7 +315,7 @@ def run_tool_loop(
                 "level": verification["level"], "retry_prompt": verification["retry_prompt"]}
 
     toolbox.verifier_callback = submit
-    main_limit, retry_limit = max(0, min(6, max_main_steps)), max(0, min(2, max_verify_retries))
+    main_limit, retry_limit = max(0, min(7, max_main_steps)), max(0, min(2, max_verify_retries))
     stop_reason = "工具循环已达到轮次、时间或 Token 上限。"
     while budget.available() and (retries < retry_limit if reviewing else main_steps < main_limit):
         if reviewing:

@@ -189,6 +189,9 @@ class EvalScoringTests(unittest.TestCase):
             with self.subTest(behavior=behavior):
                 question = _question(expected_behavior=behavior)
                 result = _result(status=status, answer_text="请确认适用范围。", rows=None)
+                if behavior == "doc_rag":
+                    self.assertEqual(score_v3_item(question, result)["failure_code"], "missing_evidence")
+                    result["policy_citations"] = ["DOC-1"]
                 self.assertTrue(score_v3_item(question, result)["numeric_passed"])
                 self.assertFalse(score_v3_item(question, dict(result, sql="SELECT 1"))["numeric_passed"])
         question = _question(expected_behavior="hybrid_sql_doc", required_doc_ids=["DOC-1"],
@@ -196,6 +199,25 @@ class EvalScoringTests(unittest.TestCase):
         result = _result(answer_text="请参考以下说明。", citations=[{"doc_id": "DOC-1"}])
         self.assertTrue(score_v3_item(question, result)["numeric_passed"])
         self.assertFalse(score_v3_item(question, dict(result, citations=["DOC-2"]))["numeric_passed"])
+
+    def test_policy_keyword_thresholds_and_document_sources(self):
+        keywords = ["说明|依据", "范围", "条件", "例外"]
+        for behavior, rows, one_keyword_passes in (
+            ("doc_rag", None, False), ("hybrid_sql_doc", [(10,)], True),
+        ):
+            with self.subTest(behavior=behavior):
+                question = _question(expected_behavior=behavior, expected_keywords=keywords)
+                result = _result(rows=rows, answer_text="请参考依据。", citations=["DOC-1"])
+                self.assertEqual(score_v3_item(question, result)["numeric_passed"], one_keyword_passes)
+                result["answer_text"] = "请参考适用范围和依据。"
+                self.assertTrue(score_v3_item(question, result)["numeric_passed"])
+                for citations in ([], ["sample_table"], [{"doc_id": None}]):
+                    self.assertEqual(score_v3_item(question, dict(result, citations=citations))["failure_code"],
+                                     "missing_evidence")
+                self.assertEqual(score_v3_item(question, dict(result, answer_text="请参考。"))["failure_code"],
+                                 "missing_evidence")
+                self.assertEqual(score_v3_item(dict(question, required_doc_ids=["DOC-1", "DOC-2"]),
+                                               result)["failure_code"], "missing_evidence")
 
     def test_fallback_false_block_and_cost_metrics(self):
         fallback = score_v3_item(_question(), _result(status="unverified_fallback", verification="failed"))

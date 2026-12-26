@@ -118,9 +118,9 @@ class PipelineTests(unittest.TestCase):
                 trial = _response(calls=[_tool("dry_run_sql", sql)])
                 result, caller = self.run_question(
                     "统计12期的借款申请量，只返回一行。", self._term_intake(),
-                    trial, *[_response()] * 5,
+                    trial, *[_response()] * 6,
                 )
-                self.assertEqual(caller.call_count, 7)
+                self.assertEqual(caller.call_count, 8)
                 self.assertEqual(result["status"], status)
                 self.assertEqual(result["sql"], sql)
                 if status == "answered":
@@ -396,6 +396,8 @@ class PipelineTests(unittest.TestCase):
             with self.subTest(behavior=behavior):
                 question = {"expected_behavior": behavior, "expected_keywords": ["依据"]}
                 result = {"status": status, "answer_text": "请确认依据。", "verification": _SKIPPED_VERIFICATION}
+                if behavior == "doc_rag":
+                    result["policy_citations"] = ["DOC-1"]
                 record = score_v3_item(question, result, connector=self.connector)
                 self.assertTrue(record["process_compliant"])
                 self.assertIsNone(record["failure_code"])

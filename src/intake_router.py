@@ -267,12 +267,14 @@ def _shared_bigrams(raw, names):
 
 def _field_match(raw, hint, fields, catalog, preferred=(), *, time_aliases=False):
     hinted = next((field for field in fields if _meaning(_qualified(field)) == _meaning(hint)), None)
-    if hinted and not time_aliases and hinted.get("semantic_role") != "time":
+    enums = catalog._data["values"]["enums"]
+    if (hinted and not time_aliases and not hinted.get("time_role") and hinted.get("semantic_role") != "time"
+            and (hinted.get("semantic_role") == "dimension" or enums.get(_qualified(hinted)))):
         names = _names(hinted, field=True)
         roots = set(re.findall(r"[a-z0-9]+", _meaning(raw)))
-        if _shared_bigrams(raw, names) or any(
+        if _match_strength(hinted, raw, field=True) or _shared_bigrams(raw, names) or any(
             roots.intersection(re.findall(r"[a-z0-9]{2,}", _meaning(name))) for name in names if name
-        ):
+        ) or _synonym_strength(hinted, raw, catalog, field=True):
             match = _canonical_match(hinted, raw, field=True)
             return hinted, "alias" if match == "inferred" else match
     pools = [fields] if time_aliases else [
@@ -292,10 +294,14 @@ def _field_match(raw, hint, fields, catalog, preferred=(), *, time_aliases=False
             synonym = True
             break
     if len(matches) > 1:
+        if not time_aliases:
+            enum_dimensions = [field for field in matches if field.get("semantic_role") == "dimension"
+                               and not field.get("time_role") and enums.get(_qualified(field))]
+            matches = enum_dimensions or matches
         preferred_matches = [field for field in matches if _qualified(field) in preferred]
         if len(preferred_matches) == 1:
             matches = preferred_matches
-        elif hinted not in matches:
+        elif len(matches) > 1 and hinted not in matches:
             return None, "unmapped"
     if matches:
         chosen = hinted if hinted in matches else matches[0]

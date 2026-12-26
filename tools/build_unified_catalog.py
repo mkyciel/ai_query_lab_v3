@@ -20,6 +20,8 @@ PHASE1_TABLES = (
     "dwd_loan_application", "dwd_repay_schedule", "dwd_coll_case", "dim_loan_product",
 )
 REMARK = re.compile(r"[。；，、（(]")
+REMARK_CLAUSE = re.compile(r"[。；;，,（(]")
+NAME_PREFIX = re.compile(r"^(?:(?:本有效期内|该版本|本次|此次|当次|当前|本期|当期|实际|正式)\s*的?\s*)+")
 PHYSICAL_KEYS = {"column", "type", "nullable", "primary_key", "default"}
 
 
@@ -56,12 +58,11 @@ def _field_entry(table, physical, old, manual, sensitive_columns):
         elif column.startswith("snapshot_"):
             time_role = "snapshot"
     direct = len(description) <= 10 and not REMARK.search(description)
-    stem = REMARK.split(description, maxsplit=1)[0].strip() or description
-    name = description if direct else stem[:10]
-    phrase = re.sub(r"^(?:实际|正式|当前)|(?:的)?(?:字段|标记|代码|编码|编号|时间戳|时间|日期)$", "", stem)
-    aliases = [alias for alias in dict.fromkeys((stem, phrase)) if len(alias) >= 2 and alias != name]
-    if not direct and not aliases:
-        aliases = [name]
+    stem = REMARK_CLAUSE.split(description, maxsplit=1)[0].strip() or description
+    core = NAME_PREFIX.sub("", stem).strip() or stem
+    name = description if direct else core
+    phrase = re.sub(r"(?:的)?(?:字段|标记|代码|编码|编号|时间戳|时间|日期)$", "", core)
+    aliases = [alias for alias in dict.fromkeys((core, stem, phrase)) if len(alias) >= 2]
     if physical["pk"]:
         role = "primary_key"
     elif time_role:
@@ -83,7 +84,7 @@ def _field_entry(table, physical, old, manual, sensitive_columns):
         "column": column, "type": physical["type"],
         "nullable": not bool(physical["notnull"]), "primary_key": physical["pk"],
         "default": physical["dflt_value"], "business_name": name,
-        "short_aliases": [] if direct else aliases,
+        "short_aliases": [] if direct else aliases or [core],
         "name_source": "auto_direct" if direct else "auto_extracted",
         "review_status": review, "review_priority": priority, "semantic_role": role,
         "status": status, "sensitive": sensitive, "exposed": old["exposed"] and not sensitive,

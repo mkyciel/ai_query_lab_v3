@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>借贷 AI 问数 · v3 业务工作台</title>
+  <link rel="stylesheet" href="/app.css">
+  <script defer src="/trace_inspector.js"></script>
+  <script defer src="/metadata_editor.js"></script>
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="frame brand-row">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        <div>
+          <h1>借贷 AI 问数 <span>· v3 业务工作台</span></h1>
+          <p>统一语义目录 · 确定性直算 · 交付前核对</p>
+        </div>
+      </div>
+      <button class="model-trigger" id="model-trigger" type="button" aria-haspopup="dialog">
+        <span class="status-dot" id="model-dot" aria-hidden="true"></span>
+        <span id="model-status">读取模型配置</span><span aria-hidden="true">⚙</span>
+      </button>
+    </div>
+    <nav class="frame tabs" role="tablist" aria-label="业务工作台">
+      <button id="tab-query" role="tab" aria-controls="panel-query" aria-selected="true"><span>01</span> 问数</button>
+      <button id="tab-eval" role="tab" aria-controls="panel-eval" aria-selected="false" tabindex="-1"><span>02</span> 评测看板</button>
+      <button id="tab-metadata" role="tab" aria-controls="panel-metadata" aria-selected="false" tabindex="-1"><span>03</span> 元数据</button>
+      <button id="tab-audit" role="tab" aria-controls="panel-audit" aria-selected="false" tabindex="-1"><span>04</span> 调用审计</button>
+    </nav>
+  </header>
+
+  <main class="frame">
+    <section id="panel-query" role="tabpanel" aria-labelledby="tab-query">
+      <div class="page-heading">
+        <div><h2>问数</h2><p>用业务语言发起查询，核对数据结果与口径出处。</p></div>
+        <span class="badge neutral" id="query-scope-summary" hidden></span>
+      </div>
+      <section class="card compose" aria-labelledby="compose-title">
+        <form id="query-form">
+          <div class="compose-settings">
+            <label>目录范围<select id="query-scope"><option value="phase1">阶段 1</option><option value="all">全量目录</option></select></label>
+            <label>观测日<input id="query-day" type="date" required></label>
+            <label>思考模式<select id="query-thinking"><option value="">跟随模型配置</option><option value="enabled">开启</option><option value="disabled">关闭</option></select></label>
+          </div>
+          <div class="compose-main">
+            <label id="compose-title" for="question">你想查什么？</label>
+            <textarea id="question" rows="3" required placeholder="输入问题，或从下方选择一个示例"></textarea>
+          </div>
+          <div class="compose-actions">
+            <span id="query-info" class="muted" role="status"></span>
+            <button class="primary" type="submit">开始问数 <span aria-hidden="true">↗</span></button>
+          </div>
+        </form>
+        <div class="examples">
+          <h3>示例提问</h3>
+          <div id="query-examples" class="chips" aria-live="polite"><span class="muted">正在载入示例</span></div>
+        </div>
+      </section>
+      <div id="query-result" class="stack" aria-live="polite" aria-busy="false"></div>
+    </section>
+
+    <section id="panel-eval" role="tabpanel" aria-labelledby="tab-eval" hidden>
+      <div class="page-heading">
+        <div><h2>评测看板</h2><p>查看公开开发集成绩，在本地运行盲测和选表抗干扰测试。</p></div>
+        <button id="reports-refresh" type="button">刷新报告</button>
+      </div>
+      <div class="stack">
+        <section class="card"><h3>阶段 0 · 20 题工具调用对比</h3><div id="phase-zero"></div></section>
+        <section class="card"><h3>阶段 1 · 公开开发集验收指标</h3><div id="phase-one"></div></section>
+        <section class="card">
+          <div class="section-head"><h3>公开评测报告</h3><label class="sr-only" for="reports-select">选择报告</label><select id="reports-select"></select></div>
+          <div id="reports-detail" class="stack"></div>
+        </section>
+        <section class="card">
+          <div class="section-head"><h3>本地盲测考场</h3><span id="blind-state" class="badge neutral">暂无任务</span></div>
+          <p class="muted">逐题题面、标准 SQL 与执行轨迹仅保存在本次服务进程的内存中。</p>
+          <form id="blind-form" class="toolbar">
+            <label>题集文件<input id="blind-file" type="file" accept=".json,application/json" required></label>
+            <label>范围<select id="blind-scope"><option value="phase1">阶段 1</option><option value="all">全量目录</option></select></label>
+            <label>轮数<input id="blind-runs" type="number" min="1" max="20" value="3" required></label>
+            <label>并发数<input id="blind-concurrency" type="number" min="1" max="32" value="4" required></label>
+            <button class="primary" type="submit">启动盲测</button>
+          </form>
+          <div class="progress-line"><progress id="blind-progress" max="1" value="0" aria-label="盲测进度"></progress><span id="blind-count">0 / 0</span></div>
+          <div class="actions">
+            <button id="blind-cancel" type="button" disabled>取消任务</button>
+            <button id="blind-details" type="button" disabled>查看逐题明细</button>
+            <a id="blind-export" class="button" href="/api/v3/blind-eval/export" hidden>导出脱敏 Excel</a>
+            <a id="blind-export-json" class="button" href="/api/v3/blind-eval/export?format=json" hidden>导出脱敏 JSON</a>
+            <button id="blind-clear" type="button" disabled>清除任务</button>
+          </div>
+          <p id="blind-message" class="feedback" role="status"></p>
+          <div id="blind-summary"></div><div id="blind-detail-list" class="stack"></div>
+        </section>
+        <section class="card">
+          <h3>干扰表抗干扰测试</h3>
+          <p class="muted">上传含有 <code>tables</code> 对象的 JSON，对照公开开发集计算选表召回率变化。</p>
+          <form id="distractor-form" class="toolbar">
+            <label>干扰目录<input id="distractor-file" type="file" accept=".json,application/json" required></label>
+            <label>范围<select id="distractor-scope"><option value="phase1">阶段 1</option><option value="all">全量目录</option></select></label>
+            <button class="primary" type="submit">测算召回变化</button>
+          </form>
+          <div id="distractor-result" class="stack" aria-live="polite"></div>
+        </section>
+      </div>
+    </section>
+
+    <section id="panel-metadata" role="tabpanel" aria-labelledby="tab-metadata" hidden>
+      <div class="page-heading">
+        <div><h2>元数据治理</h2><p id="metadata-version">管理目录定义、审核字段和恢复历史版本。</p></div>
+        <label>目录范围<select id="metadata-scope"><option value="phase1">阶段 1</option><option value="all">全量目录</option></select></label>
+      </div>
+      <div id="metadata-root" class="metadata-layout"></div>
+    </section>
+
+    <section id="panel-audit" role="tabpanel" aria-labelledby="tab-audit" hidden>
+      <div class="page-heading"><div><h2>调用审计</h2><p>按阶段回看模型请求、工具调用与词元消耗。</p></div></div>
+      <section class="card">
+        <form id="audit-form" class="toolbar">
+          <label>执行阶段<input id="audit-stage" list="audit-stages" placeholder="全部阶段"><datalist id="audit-stages"></datalist></label>
+          <label>调用状态<select id="audit-state"><option value="">全部状态</option><option value="success">成功</option><option value="error">失败</option><option value="cancelled">已取消</option></select></label>
+          <button type="submit">刷新记录</button>
+        </form>
+        <div id="audit-logs" aria-live="polite"></div>
+      </section>
+    </section>
+  </main>
+
+  <dialog id="model-dialog" aria-labelledby="model-dialog-title">
+    <form id="model-form" class="stack">
+      <div class="section-head"><h2 id="model-dialog-title">模型配置</h2><button class="icon-button" id="model-close" type="button" aria-label="关闭">×</button></div>
+      <div class="form-grid">
+        <label>预设服务商<select id="model-provider" required></select></label>
+        <label>模型名称<input id="model-name" required></label>
+        <label class="wide">接口地址（Base URL）<input id="model-base" type="url" required></label>
+        <label class="wide"><span id="model-key-label">API 密钥</span><input id="model-key" type="password" autocomplete="new-password" placeholder="留空保留已配置的密钥"></label>
+        <label>请求超时（秒）<input id="model-timeout" type="number" min="0.1" step="any" required></label>
+        <label>思考模式<select id="model-thinking"><option value="disabled">关闭</option><option value="enabled">开启</option></select></label>
+      </div>
+      <p id="model-message" class="feedback" role="status"></p>
+      <div class="actions end">
+        <button id="model-test" type="button">测试连通性</button>
+        <button class="primary" type="submit">保存配置</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="workbench-dialog" aria-labelledby="workbench-dialog-title"></dialog>
+</body>
+</html>

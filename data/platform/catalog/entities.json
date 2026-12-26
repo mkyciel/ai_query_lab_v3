@@ -135,6 +135,7 @@
           "default": null,
           "business_name": "本版本定价生效日期",
           "short_aliases": [
+            "本版本定价生效日期",
             "本版本定价生效"
           ],
           "name_source": "auto_extracted",
@@ -164,6 +165,7 @@
           "default": null,
           "business_name": "本版本定价结束日期",
           "short_aliases": [
+            "本版本定价结束日期",
             "本版本定价结束"
           ],
           "name_source": "auto_extracted",
@@ -241,7 +243,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "合同服务费占放款本金",
+          "business_name": "合同服务费占放款本金的比例",
           "short_aliases": [
             "合同服务费占放款本金的比例"
           ],
@@ -393,7 +395,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "报价的金额舍入规则标",
+          "business_name": "报价的金额舍入规则标签",
           "short_aliases": [
             "报价的金额舍入规则标签"
           ],
@@ -950,7 +952,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "服务费中先行从放款扣",
+          "business_name": "服务费中先行从放款扣除的比例",
           "short_aliases": [
             "服务费中先行从放款扣除的比例"
           ],
@@ -1378,7 +1380,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "活动归因授信申请去重",
+          "business_name": "活动归因授信申请去重用户数",
           "short_aliases": [
             "活动归因授信申请去重用户数"
           ],
@@ -1405,7 +1407,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "活动归因成功放款去重",
+          "business_name": "活动归因成功放款去重用户数",
           "short_aliases": [
             "活动归因成功放款去重用户数"
           ],
@@ -2052,8 +2054,9 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "正式进入催收队列的日",
+          "business_name": "进入催收队列的日期",
           "short_aliases": [
+            "进入催收队列的日期",
             "正式进入催收队列的日期",
             "进入催收队列"
           ],
@@ -2082,7 +2085,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "案件入催当天的逾期天",
+          "business_name": "案件入催当天的逾期天数",
           "short_aliases": [
             "案件入催当天的逾期天数"
           ],
@@ -2134,7 +2137,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "入催时该分期的本金敞",
+          "business_name": "入催时该分期的本金敞口",
           "short_aliases": [
             "入催时该分期的本金敞口"
           ],
@@ -2161,9 +2164,9 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "入催时该分期本金",
+          "business_name": "入催时该分期本金、利息、费用和罚息合计",
           "short_aliases": [
-            "入催时该分期本金"
+            "入催时该分期本金、利息、费用和罚息合计"
           ],
           "name_source": "auto_extracted",
           "review_status": "pending_review",
@@ -2238,7 +2241,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "承办团队或委外机构编",
+          "business_name": "承办团队或委外机构编码",
           "short_aliases": [
             "承办团队或委外机构编码",
             "承办团队或委外机构"
@@ -2341,8 +2344,10 @@
           "nullable": true,
           "primary_key": 0,
           "default": null,
-          "business_name": "正式结案日期",
+          "business_name": "结案日期",
           "short_aliases": [
+            "结案日期",
+            "正式结案日期",
             "结案"
           ],
           "name_source": "auto_extracted",
@@ -2370,7 +2375,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "该案截至观测日实收本",
+          "business_name": "该案截至观测日实收本金",
           "short_aliases": [
             "该案截至观测日实收本金"
           ],
@@ -2397,9 +2402,9 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "该案截至观测日实收本",
+          "business_name": "该案截至观测日实收本金、利息和费用等合计",
           "short_aliases": [
-            "该案截至观测日实收本金"
+            "该案截至观测日实收本金、利息和费用等合计"
           ],
           "name_source": "auto_extracted",
           "review_status": "pending_review",
@@ -2690,7 +2695,7 @@
           "nullable": true,
           "primary_key": 0,
           "default": null,
-          "business_name": "针对该承诺实际发生还",
+          "business_name": "针对该承诺实际发生还款的日期",
           "short_aliases": [
             "针对该承诺实际发生还款的日期",
             "针对该承诺实际发生还款"
@@ -3087,8 +3092,9 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "本次授信对应的征信快",
+          "business_name": "授信对应的征信快照",
           "short_aliases": [
+            "授信对应的征信快照",
             "本次授信对应的征信快照"
           ],
           "name_source": "auto_extracted",
@@ -3221,8 +3227,9 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "本次授信审批采用的风",
+          "business_name": "授信审批采用的风险等级",
           "short_aliases": [
+            "授信审批采用的风险等级",
             "本次授信审批采用的风险等级"
           ],
           "name_source": "auto_extracted",
@@ -3277,6 +3284,7 @@
           "default": null,
           "business_name": "完成审批的时间",
           "short_aliases": [
+            "完成审批的时间",
             "完成审批"
           ],
           "name_source": "auto_extracted",
@@ -3516,6 +3524,7 @@
           "default": null,
           "business_name": "额度的使用截止日期",
           "short_aliases": [
+            "额度的使用截止日期",
             "额度的使用截止"
           ],
           "name_source": "auto_extracted",
@@ -3615,8 +3624,9 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "本次征信记录所对应的",
+          "business_name": "征信记录所对应的观察时点",
           "short_aliases": [
+            "征信记录所对应的观察时点",
             "本次征信记录所对应的观察时点"
           ],
           "name_source": "auto_extracted",
@@ -3645,9 +3655,10 @@
           "nullable": true,
           "primary_key": 0,
           "default": null,
-          "business_name": "当前口径的征信分数",
+          "business_name": "口径的征信分数",
           "short_aliases": [
-            "口径的征信分数"
+            "口径的征信分数",
+            "当前口径的征信分数"
           ],
           "name_source": "auto_extracted",
           "review_status": "pending_review",
@@ -3772,7 +3783,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "征信观察到的外部债务",
+          "business_name": "征信观察到的外部债务余额",
           "short_aliases": [
             "征信观察到的外部债务余额"
           ],
@@ -3799,7 +3810,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "过去 24 个月最长",
+          "business_name": "过去 24 个月最长逾期天数",
           "short_aliases": [
             "过去 24 个月最长逾期天数"
           ],
@@ -3876,7 +3887,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "征信中尚未结清的借款",
+          "business_name": "征信中尚未结清的借款数",
           "short_aliases": [
             "征信中尚未结清的借款数"
           ],
@@ -4293,7 +4304,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "该笔借款采用的定价配",
+          "business_name": "该笔借款采用的定价配置编号",
           "short_aliases": [
             "该笔借款采用的定价配置编号",
             "该笔借款采用的定价配置"
@@ -4321,7 +4332,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "提交借款申请的业务时",
+          "business_name": "提交借款申请的业务时间",
           "short_aliases": [
             "提交借款申请的业务时间",
             "提交借款申请的业务"
@@ -4354,10 +4365,10 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "实际申请的合同借款本",
+          "business_name": "申请的合同借款本金",
           "short_aliases": [
-            "实际申请的合同借款本金",
-            "申请的合同借款本金"
+            "申请的合同借款本金",
+            "实际申请的合同借款本金"
           ],
           "name_source": "auto_extracted",
           "review_status": "pending_review",
@@ -4482,7 +4493,7 @@
           "nullable": true,
           "primary_key": 0,
           "default": null,
-          "business_name": "作出借款审批结论的时",
+          "business_name": "作出借款审批结论的时间",
           "short_aliases": [
             "作出借款审批结论的时间",
             "作出借款审批结论"
@@ -4571,7 +4582,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "本笔放款对应的服务费",
+          "business_name": "本笔放款对应的服务费总额",
           "short_aliases": [
             "本笔放款对应的服务费总额"
           ],
@@ -4598,7 +4609,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "放款时先行扣除的服务",
+          "business_name": "放款时先行扣除的服务费部分",
           "short_aliases": [
             "放款时先行扣除的服务费部分"
           ],
@@ -4625,7 +4636,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "合同放款本金扣前置费",
+          "business_name": "合同放款本金扣前置费用后的净到账本金",
           "short_aliases": [
             "合同放款本金扣前置费用后的净到账本金"
           ],
@@ -4652,7 +4663,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "划款交易的实际净到账",
+          "business_name": "划款交易的实际净到账金额",
           "short_aliases": [
             "划款交易的实际净到账金额"
           ],
@@ -4681,6 +4692,7 @@
           "default": null,
           "business_name": "资金实际到账的时间",
           "short_aliases": [
+            "资金实际到账的时间",
             "资金实际到账"
           ],
           "name_source": "auto_extracted",
@@ -4709,7 +4721,7 @@
           "nullable": true,
           "primary_key": 0,
           "default": null,
-          "business_name": "含试算服务费的旧版借",
+          "business_name": "含试算服务费的旧版借款申请额",
           "short_aliases": [
             "含试算服务费的旧版借款申请额"
           ],
@@ -4786,7 +4798,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "本笔贷款沿用的授信审",
+          "business_name": "本笔贷款沿用的授信审批评级并用于定价",
           "short_aliases": [
             "本笔贷款沿用的授信审批评级并用于定价"
           ],
@@ -4863,8 +4875,9 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "当前借款业务记录入仓",
+          "business_name": "借款业务记录入仓时间",
           "short_aliases": [
+            "借款业务记录入仓时间",
             "当前借款业务记录入仓时间",
             "借款业务记录入仓"
           ],
@@ -4894,7 +4907,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "是否为同一用户首次成",
+          "business_name": "是否为同一用户首次成功放款",
           "short_aliases": [
             "是否为同一用户首次成功放款"
           ],
@@ -4923,6 +4936,7 @@
           "default": null,
           "business_name": "信贷账务登记时间",
           "short_aliases": [
+            "信贷账务登记时间",
             "信贷账务登记"
           ],
           "name_source": "auto_extracted",
@@ -4951,7 +4965,7 @@
           "nullable": true,
           "primary_key": 0,
           "default": null,
-          "business_name": "账务登记进入数仓的时",
+          "business_name": "账务登记进入数仓的时间",
           "short_aliases": [
             "账务登记进入数仓的时间",
             "账务登记进入数仓"
@@ -5006,7 +5020,7 @@
           "nullable": true,
           "primary_key": 0,
           "default": null,
-          "business_name": "借款取消的业务发生时",
+          "business_name": "借款取消的业务发生时间",
           "short_aliases": [
             "借款取消的业务发生时间",
             "借款取消的业务发生"
@@ -5215,6 +5229,7 @@
           "default": null,
           "business_name": "领取时间",
           "short_aliases": [
+            "领取时间",
             "领取"
           ],
           "name_source": "auto_extracted",
@@ -5243,8 +5258,10 @@
           "nullable": true,
           "primary_key": 0,
           "default": null,
-          "business_name": "实际核销时间",
+          "business_name": "核销时间",
           "short_aliases": [
+            "核销时间",
+            "实际核销时间",
             "核销"
           ],
           "name_source": "auto_extracted",
@@ -5660,7 +5677,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "提前结清当次偿还的剩",
+          "business_name": "提前结清当次偿还的剩余本金",
           "short_aliases": [
             "提前结清当次偿还的剩余本金"
           ],
@@ -5712,7 +5729,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "提前结清免收的计划利",
+          "business_name": "提前结清免收的计划利息",
           "short_aliases": [
             "提前结清免收的计划利息"
           ],
@@ -5739,7 +5756,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "提前结清免收的计划费",
+          "business_name": "提前结清免收的计划费用",
           "short_aliases": [
             "提前结清免收的计划费用"
           ],
@@ -5766,8 +5783,9 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "当次实际结清的剩余本",
+          "business_name": "结清的剩余本金与提前结清费合计",
           "short_aliases": [
+            "结清的剩余本金与提前结清费合计",
             "当次实际结清的剩余本金与提前结清费合计"
           ],
           "name_source": "auto_extracted",
@@ -5793,7 +5811,7 @@
           "nullable": true,
           "primary_key": 0,
           "default": null,
-          "business_name": "含豁免前成分的旧版结",
+          "business_name": "含豁免前成分的旧版结清原额",
           "short_aliases": [
             "含豁免前成分的旧版结清原额"
           ],
@@ -5870,8 +5888,9 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "此次提前清偿覆盖的剩",
+          "business_name": "提前清偿覆盖的剩余期数",
           "short_aliases": [
+            "提前清偿覆盖的剩余期数",
             "此次提前清偿覆盖的剩余期数"
           ],
           "name_source": "auto_extracted",
@@ -6159,7 +6178,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "生效时被重排的未到期",
+          "business_name": "生效时被重排的未到期本金",
           "short_aliases": [
             "生效时被重排的未到期本金"
           ],
@@ -6236,7 +6255,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "第一期受到展期调整的",
+          "business_name": "第一期受到展期调整的分期序号",
           "short_aliases": [
             "第一期受到展期调整的分期序号"
           ],
@@ -6446,7 +6465,7 @@
           "nullable": true,
           "primary_key": 0,
           "default": null,
-          "business_name": "已展期分期在调整前的",
+          "business_name": "已展期分期在调整前的应还日",
           "short_aliases": [
             "已展期分期在调整前的应还日"
           ],
@@ -6581,8 +6600,9 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "本期应还费用",
+          "business_name": "应还费用",
           "short_aliases": [
+            "应还费用",
             "本期应还费用"
           ],
           "name_source": "auto_extracted",
@@ -6608,7 +6628,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "截至观测日或全额还款",
+          "business_name": "截至观测日或全额还款日计得的本期罚息",
           "short_aliases": [
             "截至观测日或全额还款日计得的本期罚息"
           ],
@@ -6635,9 +6655,10 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "本期本金",
+          "business_name": "本金、利息、费用与罚息之和",
           "short_aliases": [
-            "本期本金"
+            "本金、利息、费用与罚息之和",
+            "本期本金、利息、费用与罚息之和"
           ],
           "name_source": "auto_extracted",
           "review_status": "pending_review",
@@ -6662,9 +6683,11 @@
           "nullable": true,
           "primary_key": 0,
           "default": null,
-          "business_name": "本期实际全额归还本金",
+          "business_name": "全额归还本金的日期",
           "short_aliases": [
-            "本期实际全额归还本金的日期"
+            "全额归还本金的日期",
+            "本期实际全额归还本金的日期",
+            "全额归还本金"
           ],
           "name_source": "auto_extracted",
           "review_status": "pending_review",
@@ -6745,7 +6768,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "截至快照日实收分期费",
+          "business_name": "截至快照日实收分期费用",
           "short_aliases": [
             "截至快照日实收分期费用"
           ],
@@ -6847,8 +6870,9 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "本期相对实际全额还款",
+          "business_name": "相对实际全额还款日或观测日的逾期天数",
           "short_aliases": [
+            "相对实际全额还款日或观测日的逾期天数",
             "本期相对实际全额还款日或观测日的逾期天数"
           ],
           "name_source": "auto_extracted",
@@ -6874,8 +6898,9 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "本期按逾期天数划入的",
+          "business_name": "按逾期天数划入的快照账龄",
           "short_aliases": [
+            "按逾期天数划入的快照账龄",
             "本期按逾期天数划入的快照账龄"
           ],
           "name_source": "auto_extracted",
@@ -7072,6 +7097,7 @@
           "default": null,
           "business_name": "城市版本生效日期",
           "short_aliases": [
+            "城市版本生效日期",
             "城市版本生效"
           ],
           "name_source": "auto_extracted",
@@ -7101,6 +7127,7 @@
           "default": null,
           "business_name": "城市版本失效日期",
           "short_aliases": [
+            "城市版本失效日期",
             "城市版本失效"
           ],
           "name_source": "auto_extracted",
@@ -7205,6 +7232,7 @@
           "default": null,
           "business_name": "城市编码",
           "short_aliases": [
+            "城市编码",
             "城市"
           ],
           "name_source": "auto_extracted",
@@ -7708,7 +7736,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "用户的合成银行卡号掩",
+          "business_name": "用户的合成银行卡号掩码",
           "short_aliases": [
             "用户的合成银行卡号掩码"
           ],
@@ -7912,7 +7940,7 @@
           "nullable": true,
           "primary_key": 0,
           "default": null,
-          "business_name": "首次提交授信申请的时",
+          "business_name": "首次提交授信申请的时间",
           "short_aliases": [
             "首次提交授信申请的时间",
             "首次提交授信申请"
@@ -8058,6 +8086,7 @@
           "default": null,
           "business_name": "风险版本生效日期",
           "short_aliases": [
+            "风险版本生效日期",
             "风险版本生效"
           ],
           "name_source": "auto_extracted",
@@ -8087,6 +8116,7 @@
           "default": null,
           "business_name": "风险版本失效日期",
           "short_aliases": [
+            "风险版本失效日期",
             "风险版本失效"
           ],
           "name_source": "auto_extracted",
@@ -8139,8 +8169,9 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "本有效期内的用户风险",
+          "business_name": "用户风险级别",
           "short_aliases": [
+            "用户风险级别",
             "本有效期内的用户风险级别"
           ],
           "name_source": "auto_extracted",
@@ -8316,7 +8347,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "同一用户的风险版本顺",
+          "business_name": "同一用户的风险版本顺序号",
           "short_aliases": [
             "同一用户的风险版本顺序号"
           ],
@@ -8522,9 +8553,10 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "当前偏好渠道",
+          "business_name": "偏好渠道",
           "short_aliases": [
-            "偏好渠道"
+            "偏好渠道",
+            "当前偏好渠道"
           ],
           "name_source": "auto_extracted",
           "review_status": "pending_review",
@@ -8574,7 +8606,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "首次成功放款以外的成",
+          "business_name": "首次成功放款以外的成功放款笔数",
           "short_aliases": [
             "首次成功放款以外的成功放款笔数"
           ],
@@ -8676,7 +8708,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "是否带当前风险预警标",
+          "business_name": "是否带当前风险预警标签",
           "short_aliases": [
             "是否带当前风险预警标签"
           ],
@@ -8728,7 +8760,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "近 30 天 App",
+          "business_name": "近 30 天 App 活跃天数",
           "short_aliases": [
             "近 30 天 App 活跃天数"
           ],
@@ -9088,7 +9120,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "日报接收的获批授信进",
+          "business_name": "日报接收的获批授信进件数",
           "short_aliases": [
             "日报接收的获批授信进件数"
           ],
@@ -9115,7 +9147,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "日报接收的授信申请额",
+          "business_name": "日报接收的授信申请额度合计",
           "short_aliases": [
             "日报接收的授信申请额度合计"
           ],
@@ -9142,7 +9174,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "日报接收的获批授信额",
+          "business_name": "日报接收的获批授信额度合计",
           "short_aliases": [
             "日报接收的获批授信额度合计"
           ],
@@ -9194,7 +9226,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "日报接收的借款审批通",
+          "business_name": "日报接收的借款审批通过数",
           "short_aliases": [
             "日报接收的借款审批通过数"
           ],
@@ -9221,7 +9253,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "日报已识别的借款取消",
+          "business_name": "日报已识别的借款取消数",
           "short_aliases": [
             "日报已识别的借款取消数"
           ],
@@ -9248,7 +9280,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "日报跑批认定的放款笔",
+          "business_name": "日报跑批认定的放款笔数",
           "short_aliases": [
             "日报跑批认定的放款笔数"
           ],
@@ -9275,7 +9307,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "日报跑批认定的放款本",
+          "business_name": "日报跑批认定的放款本金",
           "short_aliases": [
             "日报跑批认定的放款本金"
           ],
@@ -9302,7 +9334,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "日报放款口径下的净划",
+          "business_name": "日报放款口径下的净划款金额",
           "short_aliases": [
             "日报放款口径下的净划款金额"
           ],
@@ -9329,7 +9361,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "日报放款口径下的服务",
+          "business_name": "日报放款口径下的服务费合计",
           "short_aliases": [
             "日报放款口径下的服务费合计"
           ],
@@ -9381,7 +9413,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "本日报数据接收截止时",
+          "business_name": "本日报数据接收截止时间",
           "short_aliases": [
             "本日报数据接收截止时间",
             "本日报数据接收截止"
@@ -9593,7 +9625,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "当日进入平台的去重注",
+          "business_name": "当日进入平台的去重注册用户数",
           "short_aliases": [
             "当日进入平台的去重注册用户数"
           ],
@@ -9877,7 +9909,7 @@
           "nullable": false,
           "primary_key": 1,
           "default": null,
-          "business_name": "借款实际放款所属的自",
+          "business_name": "借款实际放款所属的自然月",
           "short_aliases": [
             "借款实际放款所属的自然月"
           ],
@@ -9957,7 +9989,7 @@
           "nullable": false,
           "primary_key": 4,
           "default": null,
-          "business_name": "放款借款所采用的风险",
+          "business_name": "放款借款所采用的风险等级",
           "short_aliases": [
             "放款借款所采用的风险等级"
           ],
@@ -9984,7 +10016,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "此 MOB 对应的月",
+          "business_name": "此 MOB 对应的月末观察日期",
           "short_aliases": [
             "此 MOB 对应的月末观察日期",
             "此 MOB 对应的月末观察"
@@ -10089,7 +10121,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "首期已可观察超过 7",
+          "business_name": "首期已可观察超过 7 天的借款笔数",
           "short_aliases": [
             "首期已可观察超过 7 天的借款笔数"
           ],
@@ -10116,7 +10148,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "首期实际逾期超过 7",
+          "business_name": "首期实际逾期超过 7 天的借款笔数",
           "short_aliases": [
             "首期实际逾期超过 7 天的借款笔数"
           ],
@@ -10143,7 +10175,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "首期已可观察超过 3",
+          "business_name": "首期已可观察超过 30 天借款的原放款本金",
           "short_aliases": [
             "首期已可观察超过 30 天借款的原放款本金"
           ],
@@ -10170,7 +10202,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "首期实际逾期超过 3",
+          "business_name": "首期实际逾期超过 30 天借款的原放款本金",
           "short_aliases": [
             "首期实际逾期超过 30 天借款的原放款本金"
           ],
@@ -10197,7 +10229,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "观察日仍有逾期超过 ",
+          "business_name": "观察日仍有逾期超过 30 天未偿期次的借款笔数",
           "short_aliases": [
             "观察日仍有逾期超过 30 天未偿期次的借款笔数"
           ],
@@ -10224,7 +10256,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "观察日逾期超过 30",
+          "business_name": "观察日逾期超过 30 天的未偿分期本金",
           "short_aliases": [
             "观察日逾期超过 30 天的未偿分期本金"
           ],
@@ -10251,7 +10283,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "观察日仍有逾期超过 ",
+          "business_name": "观察日仍有逾期超过 90 天未偿期次的借款笔数",
           "short_aliases": [
             "观察日仍有逾期超过 90 天未偿期次的借款笔数"
           ],
@@ -10278,7 +10310,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "观察日逾期超过 90",
+          "business_name": "观察日逾期超过 90 天的未偿分期本金",
           "short_aliases": [
             "观察日逾期超过 90 天的未偿分期本金"
           ],
@@ -10305,7 +10337,7 @@
           "nullable": false,
           "primary_key": 0,
           "default": null,
-          "business_name": "观察日及以前曾出现逾",
+          "business_name": "观察日及以前曾出现逾期的借款笔数",
           "short_aliases": [
             "观察日及以前曾出现逾期的借款笔数"
           ],

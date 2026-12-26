@@ -1,0 +1,552 @@
+"""本地业务工作台的 HTTP 入口。"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+from collections import deque
+from datetime import date
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Lock
+from urllib.parse import parse_qs, urlsplit
+
+if __package__:
+    from . import blind_eval_runner, distractor_eval, eval_isolation, llm_audit, model_config, pipeline
+    from .catalog.editor import CatalogEditor
+    from .catalog.store import CatalogStore
+    from .project_paths import DEFAULT_AS_OF, EVAL_DIR, EVAL_RUNS_DIR, PROJECT_ROOT, WEB_DIR
+else:
+    import blind_eval_runner
+    import distractor_eval
+    import eval_isolation
+    import llm_audit
+    import model_config
+    import pipeline
+    from catalog.editor import CatalogEditor
+    from catalog.store import CatalogStore
+    from project_paths import DEFAULT_AS_OF, EVAL_DIR, EVAL_RUNS_DIR, PROJECT_ROOT, WEB_DIR
+
+
+PUBLIC_BENCHMARK = EVAL_DIR / "dev_benchmark_v2.json"
+PUBLIC_SOURCE = str(PUBLIC_BENCHMARK.relative_to(PROJECT_ROOT))
+MAX_BODY = 16 * 1024 * 1024
+STATIC = {
+    "/": ("index.html", "text/html"),
+    "/app.css": ("app.css", "text/css"),
+    **{f"/{name}.js": (f"{name}.js", "text/javascript")
+       for name in ("app", "trace_inspector", "metadata_editor")},
+}
+METADATA_WRITES = {
+    "impact": ("preview_impact", ("target_type", "target_id")),
+    "fields/update": ("update_field", ("table", "column", "patch")),
+    "fields/batch": ("batch_update_fields", ("updates",)),
+    "tables/update": ("update_table_meta", ("table", "patch")),
+    "enums/upsert": ("upsert_enum_values", ("table", "column", "enum_map")),
+    "cleaning/upsert": ("upsert_cleaning_rule", ("rule",)),
+    "cleaning/delete": ("delete_cleaning_rule", ("rule_id",)),
+    "metrics/preview": ("preview_metric_sql", ("metric_payload",)),
+    "metrics/upsert": ("upsert_metric", ("metric_payload",)),
+    "metrics/delete": ("delete_metric", ("metric_id",)),
+    "relations/upsert": ("upsert_relation", ("relation_payload",)),
+    "relations/delete": ("delete_relation", ("relation_id",)),
+    "revisions/rollback": ("rollback_revision", ("revision_id",)),
+}
+MODEL_FIELDS = {"provider", "base_url", "model", "api_key", "timeout_seconds", "thinking_mode"}
+# 早期公开报告没有来源字段。只识别仓库登记的五份对比报告。
+STAGE0_FILES = {
+    "stage0_v2_baseline_20q.json": "v2_frozen_baseline",
+    **{f"stage0_{model}_{mode}_20q.json": "stage0_tool_experiment"
+       for model in ("flash", "v4pro") for mode in ("think", "nothink")},
+}
+REPORT_DETAIL = {
+    "question_id", "id", "run", "category", "status", "numeric_passed", "process_compliant",
+    "failure_reason", "numeric_failure_reason", "business_failure_reason", "condition_review",
+    "route", "actual_route", "route_reason", "checklist", "verification", "tool_trace",
+    "trace_steps", "sql", "rows", "columns", "display_columns", "formatted_rows", "answer_text",
+    "verification_badge", "unverified_reason", "data_cutoff_notice", "metric_summary", "citations",
+    "latency_ms", "llm_call_count", "total_tokens", "token_usage", "catalog_revision", "stage_diagnostics",
+}
+
+
+class RequestError(ValueError):
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.status = status
+
+
+class CleaningPreview(CatalogEditor):
+    """走编辑器的同一条校验路径，在写入边界返回试跑结果。"""
+
+    def _save(self, original, data, section, target_type, target_id, summary, before, after):
+        self._validate_for_save(data)
+        return {"ok": True, "message": "规则已通过保存前检查", "rule": after}
+
+
+def _scope(value):
+    if value not in ("phase1", "all"):
+        raise RequestError("请选择阶段 1 或全量目录")
+    return value
+
+
+def _observation_day(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+        raise RequestError("观测日须使用年-月-日格式")
+    try:
+        return date.fromisoformat(value).isoformat()
+    except ValueError:
+        raise RequestError("请选择有效的观测日") from None
+
+
+def _object(value):
+    if not isinstance(value, dict):
+        raise RequestError("请求内容须为 JSON 对象")
+    return value
+
+
+def _positive(value, label, maximum):
+    if type(value) is not int or not 1 <= value <= maximum:
+        raise RequestError(f"{label}须为 1 至 {maximum} 的整数")
+    return value
+
+
+def _unique_members(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise RequestError("JSON 对象中存在重复的键")
+        result[key] = value
+    return result
+
+
+def _invalid_constant(_):
+    raise RequestError("JSON 中的数值必须有限")
+
+
+def _public_benchmark():
+    if PUBLIC_BENCHMARK.is_symlink() or PUBLIC_BENCHMARK.resolve() != PROJECT_ROOT / PUBLIC_SOURCE:
+        raise RequestError("公开开发集路径无效")
+    benchmark = json.loads(PUBLIC_BENCHMARK.read_text(encoding="utf-8"))
+    if eval_isolation.is_blind_benchmark(PUBLIC_SOURCE, benchmark=benchmark):
+        raise RequestError("当前题集未登记为公开开发集")
+    return benchmark
+
+
+def _public_questions(benchmark, catalog):
+    allowed = {name.casefold() for name in catalog.get_scope_tables()}
+    return [
+        item for item in benchmark["questions"]
+        if not item.get("ground_truth_sql")
+        or distractor_eval.physical_tables(item["ground_truth_sql"]) <= allowed
+    ]
+
+
+def _report_phase(path, report, benchmark):
+    if path.name in STAGE0_FILES and report.get("system") == STAGE0_FILES[path.name]:
+        return 0
+    meta = report.get("metadata")
+    if isinstance(meta, dict) and meta.get("benchmark_version") == benchmark.get("version"):
+        if isinstance(report.get("sql_metrics"), dict) and isinstance(report.get("acceptance"), dict):
+            return 1
+    if not eval_isolation.is_blind_benchmark(report=report, report_path=path.name):
+        if path.stem.startswith("stage0"):
+            return 0
+        if path.stem.startswith(("stage1", "phase1")):
+            return 1
+    return None
+
+
+def _report_file(path, directory):
+    return (not path.is_symlink() and path.resolve().parent == directory
+            and not eval_isolation.is_blind_benchmark(PUBLIC_SOURCE, report_path=path.name)
+            and path.is_file())
+
+
+def _report_categories(report, rows):
+    if report.get("by_category"):
+        return report["by_category"]
+    groups = {}
+    for row in rows:
+        category = row.get("category") or "未分类"
+        stats = groups.setdefault(category, {"total_attempts": 0, "numeric_passed": 0})
+        stats["total_attempts"] += 1
+        stats["numeric_passed"] += row.get("numeric_passed") is True
+    for stats in groups.values():
+        stats["numeric_accuracy"] = stats["numeric_passed"] / stats["total_attempts"]
+    return groups
+
+
+def _public_reports(runs_dir):
+    if not runs_dir.is_dir() or runs_dir.resolve() != runs_dir.absolute():
+        return []
+    directory = runs_dir.resolve()
+    benchmark = _public_benchmark()
+    questions = {str(item["id"]): item["question"] for item in benchmark["questions"]}
+    reports = []
+    for path in sorted(directory.glob("*.json")):
+        try:
+            if not _report_file(path, directory):
+                continue
+            report = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(report, dict) or eval_isolation.is_blind_benchmark(
+                PUBLIC_SOURCE, report=report, report_path=path.name
+            ):
+                continue
+            phase = _report_phase(path, report, benchmark)
+            records = report.get("records", [])
+            if phase is None or not isinstance(records, list):
+                continue
+            rows = []
+            for record in records:
+                if not isinstance(record, dict):
+                    break
+                source = record.get("result", record)
+                identifier = str(record.get("question_id", record.get("id", "")))
+                if identifier not in questions or not isinstance(source, dict):
+                    break
+                if eval_isolation.is_blind_benchmark(PUBLIC_SOURCE, report=source):
+                    break
+                details = {key: source[key] for key in REPORT_DETAIL if key in source}
+                rows.append({**details, **{key: record[key] for key in REPORT_DETAIL if key in record},
+                             "question_id": identifier, "question": questions[identifier]})
+            if len(rows) != len(records) or any(str(q) not in questions for q in report.get("question_ids", [])):
+                continue
+            meta = report.get("metadata") or {}
+            reports.append({
+                "id": path.name, "phase": phase, "format": "json", "model": report.get("model"),
+                "thinking_mode": report.get("thinking_mode", meta.get("thinking_mode")),
+                "date": report.get("date", meta.get("report_date")), "updated_at": path.stat().st_mtime,
+                "summary": {key: value for key, value in report.items() if type(value) in (bool, int, float)},
+                "sql_metrics": report.get("sql_metrics"), "by_category": _report_categories(report, rows),
+                "acceptance": report.get("acceptance"), "catalog_revision": report.get("catalog_revision"),
+                "records": rows,
+            })
+        except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+            continue
+    companions = {Path(item["id"]).stem: item["phase"] for item in reports}
+    if STAGE0_FILES.keys() & {item["id"] for item in reports}:
+        companions["stage0_experiment_report"] = 0
+    for stem, phase in companions.items():
+        path = directory / f"{stem}.md"
+        try:
+            if _report_file(path, directory):
+                markdown = path.read_text(encoding="utf-8")
+                if not re.match(r"^# 阶段\s*" + str(phase) + r"\b", markdown):
+                    continue
+                reports.append({
+                    "id": path.name, "phase": phase, "format": "markdown", "markdown": markdown,
+                    "updated_at": path.stat().st_mtime, "records": [], "by_category": {}, "summary": {},
+                })
+        except (OSError, UnicodeError):
+            continue
+    return sorted(reports, key=lambda item: (item["updated_at"], item["id"]), reverse=True)
+
+
+class Workbench:
+    def __init__(self, editor, runs_dir):
+        self.editor = editor
+        self.runs_dir = Path(runs_dir)
+        self.blind = blind_eval_runner.BlindEvalManager(runs_dir=runs_dir)
+        self.config_lock = Lock()
+        self.audit_details = deque(maxlen=100)
+        self.audit_lock = Lock()
+
+    def call_model(self, stage, question, messages, **options):
+        config = options.get("config")
+        if config is None:
+            config = options["config"] = model_config.load_config()
+        secrets = llm_audit._request_secrets(config)
+        response = None
+        with llm_audit.capture_llm_calls() as audit:
+            try:
+                response = llm_audit.call_llm_audited(stage, question, messages, **options)
+                return response
+            finally:
+                if audit and audit[-1].get("timestamp"):
+                    detail = llm_audit._redact({
+                        "messages": [{key: message[key] for key in (
+                            "role", "content", "name", "tool_call_id", "tool_calls",
+                        ) if key in message} for message in messages],
+                        "reply": (response or {}).get("content"),
+                        "tool_arguments": (response or {}).get("tool_calls") or [],
+                    }, secrets)
+                    with self.audit_lock:
+                        self.audit_details.append((self.audit_key(audit[-1]), detail))
+
+    @staticmethod
+    def audit_key(row):
+        return tuple(row.get(key) for key in (
+            "timestamp", "stage", "model", "status", "elapsed_ms", "total_tokens",
+        ))
+
+    def examples(self, scope):
+        benchmark = _public_benchmark()
+        catalog = CatalogStore(self.editor.catalog_dir, self.editor.connector, scope=scope)
+        questions = _public_questions(benchmark, catalog)
+        picks = {}
+        for item in questions:
+            picks.setdefault(item.get("category"), item)
+        representatives = list(picks.values())
+        examples = (representatives + [item for item in questions if item not in representatives])[:8]
+        as_of = benchmark.get("as_of", DEFAULT_AS_OF)
+        tables = catalog.list_tables()
+        latest = catalog.get_table_max_dates(as_of)
+        return {
+            "scope": scope, "as_of": as_of, "business_period": benchmark.get("business_period"),
+            "table_count": len(tables),
+            "scopes": {key: len(catalog.get_scope_tables(key)) for key in ("phase1", "all")},
+            "tables": [{"id": item["table"], "name": item.get("name"), "latest_date": latest.get(item["table"])}
+                       for item in tables],
+            "examples": [{key: item.get(key) for key in ("id", "question", "category")} for item in examples],
+        }
+
+    def read(self, path, param):
+        if path == "/api/model-status":
+            return model_config.config_status()
+        if path == "/api/model-presets":
+            return model_config.MODEL_PROVIDER_PRESETS
+        if path == "/api/v3/examples":
+            return self.examples(_scope(param("scope", "phase1")))
+        if path == "/api/v3/metadata/snapshot":
+            data = self.editor.get_governance_snapshot(_scope(param("scope", "phase1")))
+            return {
+                **{key: data[key] for key in (
+                    "scope", "revision", "revision_id", "pending_review_fields", "core_sensitive_columns",
+                    "metrics", "relations", "catalog_stats",
+                )},
+                "tables": data["entities"]["tables"], "enums_and_cleaning": data["values"],
+            }
+        if path == "/api/v3/metadata/revisions":
+            return self.editor.list_revisions(limit=2**63 - 1)
+        if path == "/api/v3/eval-reports":
+            return {"reports": _public_reports(self.runs_dir)}
+        if path == "/api/v3/blind-eval/status":
+            return self.blind.get_status(param("job_id"))
+        if path == "/api/v3/blind-eval/details":
+            return {"details": self.blind.get_details()}
+        if path == "/api/v3/llm-logs":
+            try:
+                limit = int(param("limit", "100"))
+            except ValueError:
+                raise RequestError("日志条数须为整数") from None
+            records = llm_audit.read_recent_llm_logs(
+                _positive(limit, "日志条数", 1000), stage=param("stage") or None, status=param("status") or None,
+            )
+            with self.audit_lock:
+                details = {}
+                for key, detail in self.audit_details:
+                    details[key] = {} if key in details else detail
+            return {"logs": [{**row, **details.get(self.audit_key(row), {})} for row in records]}
+        raise RequestError("接口不存在", 404)
+
+    def write(self, path, payload):
+        if path in {"/api/model-config", "/api/model-config/test"}:
+            payload = {key: value for key, value in payload.items() if key in MODEL_FIELDS}
+            if path.endswith("/test"):
+                return model_config.test_model_connection(payload)
+            with self.config_lock:
+                status = model_config.save_model_config(payload)
+                secret = payload.get("api_key")
+                env_key = status["api_key_env"]
+                # 启动时注入的环境变量优先于配置文件。显式换密钥后同步本进程的值。
+                if isinstance(secret, str) and secret.strip() and secret != model_config.mask_api_key(True):
+                    if env_key in os.environ:
+                        os.environ[env_key] = secret.strip()
+                return status
+        if path == "/api/v3/query":
+            question = payload.get("question")
+            if not isinstance(question, str) or not question.strip():
+                raise RequestError("请输入要查询的问题")
+            mode = payload.get("thinking_mode")
+            if mode not in (None, "enabled", "disabled"):
+                raise RequestError("思考模式只能设为启用或停用")
+            return pipeline.run_query_v3(
+                question.strip(), scope=_scope(payload.get("scope", "phase1")),
+                as_of=_observation_day(payload.get("as_of", DEFAULT_AS_OF)), thinking_mode=mode,
+                config=model_config.load_config(), llm_caller=self.call_model,
+            )
+        if path == "/api/v3/blind-eval/start":
+            benchmark = payload.get("benchmark", payload.get("benchmark_payload", payload))
+            if isinstance(benchmark, dict) and "as_of" in benchmark:
+                _observation_day(benchmark["as_of"])
+            job_id = self.blind.start_job(
+                benchmark, runs=_positive(payload.get("runs", 1), "评测轮数", 20),
+                scope=_scope(payload.get("scope", "phase1")),
+                concurrency=_positive(payload.get("concurrency", 4), "并发数", 32),
+            )
+            return self.blind.get_status(job_id)
+        if path == "/api/v3/blind-eval/cancel":
+            return self.blind.cancel_job(payload.get("job_id"))
+        if path == "/api/v3/blind-eval/clear":
+            return self.blind.clear_job()
+        if path == "/api/v3/distractor-eval":
+            scope = _scope(payload.get("scope", "phase1"))
+            catalog = CatalogStore(self.editor.catalog_dir, self.editor.connector, scope=scope)
+            return distractor_eval.evaluate_table_retrieval_robustness(
+                _public_questions(_public_benchmark(), catalog), scope=scope,
+                distractor_tables=payload.get("tables"), catalog_dir=self.editor.catalog_dir,
+            )
+        prefix = "/api/v3/metadata/"
+        if path.startswith(prefix):
+            operation = path.removeprefix(prefix)
+            if operation == "cleaning/preview":
+                engine = CleaningPreview(self.editor.catalog_dir, self.editor.connector)
+                return engine.upsert_cleaning_rule(payload.get("rule"))
+            if operation in METADATA_WRITES:
+                method, keys = METADATA_WRITES[operation]
+                args = {key: payload[key] for key in keys if key in payload}
+                if len(args) != len(keys):
+                    raise RequestError("请求缺少必要字段，请检查表单")
+                if operation == "fields/update" and "mark_reviewed" in payload:
+                    args["mark_reviewed"] = payload["mark_reviewed"]
+                return getattr(self.editor, method)(**args)
+        raise RequestError("接口不存在", 404)
+
+
+class WorkbenchHandler(BaseHTTPRequestHandler):
+    server_version = "Workbench"
+
+    def log_message(self, format, *args):
+        pass
+
+    def _send(self, body, content_type, status=200, filename=None):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+        if filename:
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, value, status=200):
+        self._send(json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8"),
+                   "application/json; charset=utf-8", status)
+
+    def _payload(self):
+        if self.headers.get_content_type() != "application/json":
+            raise RequestError("请以 application/json 提交请求")
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            raise RequestError("请求长度无效") from None
+        if not 0 < length <= MAX_BODY:
+            raise RequestError("请求内容不能为空，大小上限为 16 MiB")
+        try:
+            return _object(json.loads(self.rfile.read(length), object_pairs_hook=_unique_members,
+                                      parse_constant=_invalid_constant))
+        except (UnicodeError, json.JSONDecodeError, RecursionError):
+            raise RequestError("无法读取 JSON，请检查文件或表单格式") from None
+
+    def _check_origin(self):
+        origin = self.headers.get("Origin")
+        host = self.headers.get("Host", "")
+        local = self.server.server_address
+        hosts = {"localhost", "127.0.0.1", self.server.bind_host}
+        bound = self.connection.getsockname()
+        if isinstance(bound, tuple):
+            hosts.add(bound[0])
+        accepted = {f"{value}:{local[1]}" for value in hosts}
+        if local[1] == 80:
+            accepted |= {value.rsplit(":", 1)[0] for value in accepted}
+        if host.casefold() not in accepted or (origin is not None and origin != f"http://{host}"):
+            raise RequestError("请从本工作台地址访问接口")
+
+    def _handle(self, method):
+        try:
+            self._check_origin()
+            if not self.path.startswith("/") or self.path.startswith("//"):
+                raise RequestError("路径不存在", 404)
+            url = urlsplit(self.path)
+            params = parse_qs(url.query, keep_blank_values=True)
+            def param(key, default=None):
+                return params.get(key, [default])[-1]
+
+            state = self.server.workbench
+            if method == "POST":
+                self._json(state.write(url.path, self._payload()))
+            elif url.path in STATIC:
+                filename, content_type = STATIC[url.path]
+                asset = WEB_DIR / filename
+                if asset.resolve() != asset or not asset.is_file():
+                    raise RequestError("静态资源不存在", 404)
+                self._send(asset.read_bytes(), f"{content_type}; charset=utf-8")
+            elif url.path == "/api/v3/blind-eval/export":
+                format_name = param("format", "xlsx")
+                if format_name == "xlsx":
+                    self._send(state.blind.export_summary_excel(),
+                               "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                               filename="blind-summary.xlsx")
+                elif format_name == "json":
+                    self._send(state.blind.export_proctor_archive(), "application/json; charset=utf-8",
+                               filename="blind-summary.json")
+                else:
+                    raise RequestError("导出格式须为 xlsx 或 json")
+            else:
+                self._json(state.read(url.path, param))
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except RequestError as error:
+            self._json({"ok": False, "error": str(error)}, error.status)
+        except ValueError as error:
+            message = str(error)
+            if message.startswith(("找不到可恢复的目录版本", "未找到指定的盲测任务", "目录中没有登记")):
+                status = 404
+            elif "冲突" in message or "被复合指标" in message or "已有默认指标" in message:
+                status = 409
+            else:
+                status = 400
+            if not re.search(r"[\u3400-\u9fff]", message):
+                message = "提交的内容未通过检查，请检查格式与必填项"
+            self._json({"ok": False, "error": message}, status)
+        except RuntimeError as error:
+            message = str(error)
+            if message.startswith(("当前盲测任务", "当前没有可导出的盲测汇总")):
+                self._json({"ok": False, "error": message}, 409)
+            else:
+                self._json({"ok": False, "error": "请求执行失败，请检查本地配置与运行环境"}, 500)
+        except (TypeError, KeyError, AttributeError):
+            self._json({"ok": False, "error": "数据结构不符合接口要求，请检查表单"}, 400)
+        except Exception:
+            self._json({"ok": False, "error": "无法完成请求，请检查本地服务状态"}, 500)
+
+    def do_GET(self):
+        self._handle("GET")
+
+    def do_POST(self):
+        self._handle("POST")
+
+
+def create_server(host="127.0.0.1", port=8765, *, editor=None, runs_dir=EVAL_RUNS_DIR):
+    server = ThreadingHTTPServer((host, port), WorkbenchHandler)
+    server.bind_host = host.casefold()
+    server.workbench = Workbench(editor if editor is not None else CatalogEditor(), runs_dir)
+    return server
+
+
+def main():
+    parser = argparse.ArgumentParser(description="启动本地 AI 问数工作台", add_help=False)
+    parser._optionals.title = "选项"
+    parser.add_argument("-h", "--help", action="help", help="显示启动选项")
+    parser.add_argument("--host", default="127.0.0.1", help="监听地址")
+    parser.add_argument("--port", default=8765, type=int, help="监听端口")
+    args = parser.parse_args()
+    try:
+        server = create_server(args.host, args.port)
+    except (OSError, OverflowError) as error:
+        parser.exit(1, f"无法监听 {args.host}:{args.port}，请检查地址、端口和本地监听权限（{error}）\n")
+    with server:
+        print(f"工作台已启动： http://{args.host}:{server.server_port}", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            print("\n工作台已停止")
+
+
+if __name__ == "__main__":
+    main()
