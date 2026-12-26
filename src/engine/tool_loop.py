@@ -247,6 +247,7 @@ def run_tool_loop(
     ])
     last_sql = last_result = last_verification = None
     executed_sql = executed_result = None
+    runnable_verifications = {}
     main_steps = retries = 0
     reviewing = semantic_review_used = False
 
@@ -266,35 +267,46 @@ def run_tool_loop(
 
     submission = None
 
-    def submit(*, sql, explanation="", policy_citations=()):
-        nonlocal submission, last_verification, executed_sql, executed_result
-        try:
-            execution = execution_db.execute_readonly(sql, context=toolbox._query_context())
-        except SQLExecutionError as error:
-            verification = execution_verification(error)
-        else:
-            verification = verify_before_delivery(
-                checklist, sql, execution, catalog, execution_db, path_type="tool_loop",
-                as_of=as_of, semantic_reviewer=review if not semantic_review_used and budget.available() else None,
-            )
-            source = (checklist.get("requested_source") or {}).get("table")
-            if verification.get("passed") and source and source not in verification.get("used_tables", ()):
-                required = VerificationResult(used_tables=verification.get("used_tables", []),
-                                              used_fields=verification.get("used_fields", []))
-                required.add("V2", f"SQL 未使用指定的数据来源「{source}」，请按该来源重写查询。")
-                verification = required.finish()
-            if verification["level"] != "security_blocked":
-                executed_sql, executed_result = sql, execution
+    def verify(sql, execution, verifier_db, semantic_reviewer=None):
+        verification = verify_before_delivery(
+            checklist, sql, execution, catalog, verifier_db, path_type="tool_loop",
+            as_of=as_of, semantic_reviewer=semantic_reviewer,
+        )
+        source = (checklist.get("requested_source") or {}).get("table")
+        if verification.get("passed") and source and source not in verification.get("used_tables", ()):
+            required = VerificationResult(used_tables=verification.get("used_tables", []),
+                                          used_fields=verification.get("used_fields", []))
+            required.add("V2", f"SQL 未使用指定的数据来源「{source}」，请按该来源重写查询。")
+            verification = required.finish()
+        return verification
+
+    def finish_submission(sql, execution, verification, explanation="", policy_citations=()):
+        nonlocal submission, last_verification
         last_verification = verification
         if verification["level"] == "security_blocked":
             submission = rejected_result(catalog, as_of, verification)
-        elif verification["passed"] and budget.tokens <= budget.max_tokens and monotonic() < budget.deadline:
+        elif verification["passed"]:
             doc_ids = {item["doc_id"] for item in catalog._data["chunks"]}
             submission = {"status": "no_data" if verification.get("is_empty_no_data") else "answered",
                           "sql": sql, "execution_result": execution, "verification": verification,
                           "answer_text": explanation,
                           "policy_citations": [item for item in policy_citations if item in doc_ids],
                           "needs_fallback": False}
+
+    def submit(*, sql, explanation="", policy_citations=()):
+        nonlocal executed_sql, executed_result
+        execution = None
+        try:
+            execution = execution_db.execute_readonly(sql, context=toolbox._query_context())
+        except SQLExecutionError as error:
+            verification = execution_verification(error)
+        else:
+            reviewer = review if not semantic_review_used and budget.available() else None
+            verification = verify(sql, execution, execution_db, reviewer)
+            if verification["level"] != "security_blocked":
+                executed_sql, executed_result = sql, execution
+                runnable_verifications[sql] = verification
+        finish_submission(sql, execution, verification, explanation, policy_citations)
         return {"ok": submission is not None and submission["status"] != "rejected",
                 "level": verification["level"], "retry_prompt": verification["retry_prompt"]}
 
@@ -361,10 +373,19 @@ def run_tool_loop(
         elif not calls and not reviewing:
             messages.append({"role": "user", "content": "请使用目录工具并提交一条试跑成功的只读 SQL。"})
 
+    runnable_sql = last_sql or executed_sql
+    runnable_result = last_result if last_sql else executed_result
+    if submission is None and runnable_sql and runnable_result:
+        verification = runnable_verifications.get(runnable_sql)
+        if verification is None:
+            # 模型预算耗尽后，仍用只读连接完成确定性核对，包括空结果所需的探查。
+            verification = verify(runnable_sql, runnable_result, ReadonlyExecution(connector, catalog))
+        finish_submission(runnable_sql, runnable_result, verification)
+
     return {
         **(submission or {"status": "error", "needs_fallback": True, "stop_reason": stop_reason}),
-        "last_runnable_sql": last_sql or executed_sql,
-        "last_runnable_result": last_result if last_sql else executed_result,
+        "last_runnable_sql": runnable_sql,
+        "last_runnable_result": runnable_result,
         "last_verification": last_verification, "tool_trace": toolbox.tool_trace,
         "llm_calls": budget.call_count, "total_tokens": budget.tokens, "verify_retries": retries,
     }

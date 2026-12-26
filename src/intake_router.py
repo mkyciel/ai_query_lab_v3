@@ -44,6 +44,9 @@ def _checklist(raw=None):
     for section in _OBJECT_LISTS:
         items = raw.get(section)
         result[section] = [dict(item) for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+    for dimension in result["group_by"]:
+        if dimension.get("point_in_time") is False:
+            dimension["point_in_time"] = None
     for section in ("policy_questions", "unmapped_terms"):
         items = raw.get(section)
         result[section] = [item for item in items if isinstance(item, str) and item.strip()] if isinstance(items, list) else []
@@ -156,15 +159,17 @@ def _candidate_digest(question, catalog, scope, guard):
 def _intake_messages(question, as_of, catalog, scope, guard):
     schema = {name: f"对象数组，每项字段为 {', '.join(keys)}" for name, keys in _OBJECT_LISTS.items()}
     schema[_REJECTION_KEY] = "拒答规则 ID 或 null"
-    schema.update(intent=list(_INTENTS),
+    schema.update(intent="|".join(_INTENTS),
                   requested_source="明确指定的物理来源，含 raw_text、table，或 null",
                   sort_limit="含 raw_text、by、order、limit，或 null", result_shape="结果形态简述",
                   policy_questions="制度子问字符串数组", unmapped_terms="未映射实义词字符串数组")
     return [
         {"role": "system", "content": (
             "你负责从问句提取查询清单。只返回一个 JSON 对象。保留各项原文，未指定的内容用空数组或 null。"
+            "intent 必须是一个字符串枚举值，从竖线分隔的候选中选择一项，不能用数组。"
             "物理字段写成表.字段，时间字段仅在问句明确时间事件时填写。同一时间或筛选可用 applies_to_metrics 指向指标 id。"
-            "维度粒度用 raw、month、quarter 或 year，历史时点分组填写 point_in_time。"
+            "维度粒度用 raw、month、quarter 或 year。point_in_time 在历史时点分组时填写字符串，否则用 null，不能用布尔值。"
+            "同一问句包含查数和制度解释时使用 hybrid_query，并将解释子问填入 policy_questions。"
             "区分查询未来已登记计划与预测未来实际结果。制度解释中的概念提及与索取敏感明细属于不同意图。"
             "目录匹配和执行路径由程序确定。\n"
             + dump_json(schema)
@@ -409,14 +414,16 @@ def _time_events(checklist, question, metric_by_id, tables, catalog):
     named_tables = [table for table in known_tables.values() if any(
         _term(alias, question) for alias in (table.get("name"), *table.get("search_aliases", ()))
     )]
+    has_metric_conflict = any(item["ambiguity_type"] == "metric_conflict" for item in checklist["ambiguities"])
     for condition in checklist["time_conditions"]:
         applies = condition.get("applies_to_metrics")
         chosen = [metric_by_id[item["metric_id"]] for item in metrics
                   if item["metric_id"] in metric_by_id and (not applies or item["id"] in applies)]
         defaults = {metric.get("default_time_field") for metric in chosen} - {None}
+        metric_default = next(iter(defaults)) if len(defaults) == 1 else None
         hint = condition.get("time_event") or ""
         table_name = ((source or {}).get("table")
-                      or (next(iter(defaults)).rpartition(".")[0] if len(defaults) == 1 else None)
+                      or (metric_default or "").rpartition(".")[0]
                       or str(hint).rpartition(".")[0])
         if not table_name and len(named_tables) == 1:
             table_name = named_tables[0]["table"]
@@ -433,13 +440,18 @@ def _time_events(checklist, question, metric_by_id, tables, catalog):
         matches = _matching(fields, event_text, field=True)
         hinted = next((field for field in fields if _qualified(field) == hint), None)
         candidates = [field for field in fields if field.get("clarify_candidate")]
+        period_requires_event = (
+            not has_metric_conflict and not matches and _term(raw, question)
+            and condition.get("time_mode") in {"range", "up_to_as_of"}
+            and condition.get("start") and condition.get("end_exclusive")
+        )
         if len(matches) == 1:
             condition["time_event"] = _qualified(matches[0])
         elif hinted in matches:
             condition["time_event"] = _qualified(hinted)
-        elif len(defaults) == 1 and not source and not any(field.get("clarify_note") for field in candidates):
-            condition["time_event"] = next(iter(defaults))
-        elif table and len(candidates) > 1:
+        elif metric_default and not source and not any(field.get("clarify_note") for field in candidates):
+            condition["time_event"] = metric_default
+        elif period_requires_event and table and len(candidates) > 1:
             checklist["ambiguities"].append({
                 "raw_text": condition.get("raw_text"), "ambiguity_type": "time_field_conflict",
                 "conflict_group": table_name,
@@ -448,9 +460,13 @@ def _time_events(checklist, question, metric_by_id, tables, catalog):
                                for field in candidates],
             })
             condition["time_event"] = None
+        elif hinted:
+            condition["time_event"] = _qualified(hinted)
+        elif metric_default and metric_default.rpartition(".")[0] == table_name:
+            condition["time_event"] = metric_default
         else:
             default = (table or {}).get("default_time_field")
-            condition["time_event"] = _qualified(hinted) if hinted else f"{table_name}.{default}" if default else None
+            condition["time_event"] = f"{table_name}.{default}" if default else None
 
 
 def _semantic_rejection(question, checklist, guard, rules, resolved):
@@ -532,9 +548,14 @@ def analyze_and_route(
             break
         try:
             raw = parse_json(response.get("content"))
-            if not isinstance(raw, dict) or raw.get("intent") not in _INTENTS:
+            if not isinstance(raw, dict):
+                raise ValueError("查询清单必须为 JSON 对象")
+            intent = raw.get("intent")
+            if isinstance(intent, list) and intent:
+                intent = intent[0]
+            if not isinstance(intent, str) or intent not in _INTENTS:
                 raise ValueError("查询清单缺少有效意图")
-            checklist = _checklist(raw)
+            checklist = _checklist({**raw, "intent": intent})
             break
         except (ValueError, TypeError, AttributeError):
             messages.append({"role": "user", "content": "请重新返回一个合法的查询清单 JSON 对象，包含有效意图。"})
@@ -574,7 +595,7 @@ def analyze_and_route(
     if checklist["intent"] == "clarify_needed" and not checklist["ambiguities"]:
         checklist["ambiguities"] = model_ambiguities
         if primary_metric and not model_ambiguities:
-            checklist["intent"] = "hybrid_query" if checklist["policy_questions"] else "data_query"
+            checklist["intent"] = "data_query"
     if checklist["ambiguities"] or checklist["intent"] == "clarify_needed":
         checklist["intent"] = "clarify_needed"
         options = [candidate for item in checklist["ambiguities"] for candidate in item.get("candidates") or []
@@ -585,5 +606,7 @@ def analyze_and_route(
         return result("clarify", "存在需要用户确认的查询口径。", clarification={
             "answer_text": reply, "options": options, "ambiguities": checklist["ambiguities"],
         })
+    if checklist["policy_questions"]:
+        checklist["intent"] = "hybrid_query"
     route, reason = _route(checklist, primary_metric, fields, catalog, question)
     return result(route, reason)

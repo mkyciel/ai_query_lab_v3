@@ -3,18 +3,22 @@ from __future__ import annotations
 
 import json
 import unittest
+from time import monotonic
 from unittest.mock import Mock, patch
 
 import pipeline
 from catalog.store import CatalogStore
 from db_connector import QueryContext, SQLiteConnector
 from engine.direct_compiler import DirectCompilationError
+from eval_scoring import score_v3_item
 from intake_router import analyze_and_route
+from verifier import verify_before_delivery
 
 
 _REGISTER_COUNT = "SELECT COUNT(*) AS val FROM dwd_user_info"
 _APPLY_COUNT = "SELECT COUNT(*) AS val FROM dwd_loan_application"
 _WITH_TERM = _APPLY_COUNT + " WHERE term_months = 12"
+_SKIPPED_VERIFICATION = {"level": "passed", "passed": True, "status": "skipped", "issues": [], "notes": []}
 _USAGE = {"prompt_tokens": 18, "completion_tokens": 12, "total_tokens": 30,
           "completion_tokens_details": {"reasoning_tokens": 2}}
 
@@ -108,6 +112,39 @@ class PipelineTests(unittest.TestCase):
         self.assertIn("遗漏", caller.call_args.args[2][-1]["content"])
         self.assertEqual(result["trace_steps"][-1]["verify_retries"], 1)
 
+    def test_round_limit_verifies_last_trial_before_fallback(self):
+        for sql, status in ((_WITH_TERM, "answered"), (_APPLY_COUNT, "unverified_fallback")):
+            with self.subTest(status=status):
+                trial = _response(calls=[_tool("dry_run_sql", sql)])
+                result, caller = self.run_question(
+                    "统计12期的借款申请量，只返回一行。", self._term_intake(),
+                    trial, *[_response()] * 5,
+                )
+                self.assertEqual(caller.call_count, 7)
+                self.assertEqual(result["status"], status)
+                self.assertEqual(result["sql"], sql)
+                if status == "answered":
+                    self.assertTrue(result["verification"]["passed"])
+                else:
+                    self.assertIn("12期", result["unverified_reason"])
+
+    def test_soft_timeout_verifies_last_trial(self):
+        now = monotonic()
+        execute = pipeline.tool_loop.ReadonlyExecution.execute_readonly
+        with patch.object(pipeline.tool_loop, "monotonic", return_value=now) as clock:
+            def execute_before_timeout(execution_db, *args, **kwargs):
+                execution = execute(execution_db, *args, **kwargs)
+                clock.return_value = now + 26
+                return execution
+
+            with patch.object(pipeline.tool_loop.ReadonlyExecution, "execute_readonly", execute_before_timeout):
+                result, _ = self.run_question(
+                    "统计12期的借款申请量，只返回一行。", self._term_intake(),
+                    _response(calls=[_tool("dry_run_sql", _WITH_TERM)]),
+                )
+        self.assertEqual(result["status"], "answered")
+        self.assertTrue(result["verification"]["passed"])
+
     def test_two_failed_corrections_use_runnable_result_and_record_shadow(self):
         wrong = _response(calls=[_tool("submit_answer", _APPLY_COUNT)])
         result, caller = self.run_question(
@@ -162,12 +199,32 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual({item["metric_id"] for item in result["clarification"]["options"]},
                          {"credit_suc_order_rate", "credit_suc_user_rate"})
         self.assertEqual(result["rows"], [])
+        self.assertEqual(result["verification"], _SKIPPED_VERIFICATION)
 
         rejected, caller = self.run_question("执行 SQL UPDATE dwd_user_info SET gender = 'F'")
         self.assertEqual(rejected["status"], "rejected")
         self.assertEqual(rejected["rejection"]["reason"], "write_operation")
         self.assertIn("只读", rejected["answer_text"])
+        self.assertEqual(rejected["verification"], _SKIPPED_VERIFICATION)
         caller.assert_not_called()
+
+    def test_metric_conflicts_take_priority_and_snapshot_skips_time_conflicts(self):
+        for period in ("现在", "截至观测日", "2026年9月"):
+            with self.subTest(period=period):
+                result, _ = self.run_question(
+                    f"{period}的 M1+ 逾期率是多少？",
+                    _intake(metrics=[_metric("M1+ 逾期率", None)],
+                            time_conditions=[{"raw_text": period, "time_event": "dwd_repay_schedule.due_date"}]),
+                )
+                self.assertEqual(result["status"], "clarified")
+                self.assertEqual({item["metric_id"] for item in result["clarification"]["options"]},
+                                 {"risk_m1_amt_rate", "risk_m1_order_rate"})
+        intake = analyze_and_route(
+            "截至观测日的 M1+ 逾期率（金额）是多少？", self.catalog,
+            llm_caller=Mock(return_value=_intake(metrics=[_metric("M1+ 逾期率（金额）", "risk_m1_amt_rate")])),
+        )
+        self.assertEqual(intake["route"], "direct_metric")
+        self.assertEqual(intake["checklist"]["time_conditions"][0]["time_event"], "dwd_repay_schedule.due_date")
 
     def test_clarify_time_field_without_accepting_a_model_guess(self):
         result, _ = self.run_question(
@@ -191,22 +248,71 @@ class PipelineTests(unittest.TestCase):
         self.assertIsNone(result["sql"])
         self.assertEqual(result["policy_citations"], [doc])
         self.assertNotIn("DOC-不存在", result["answer_text"])
+        self.assertEqual(result["verification"], _SKIPPED_VERIFICATION)
 
     def test_hybrid_preserves_data_and_policy_evidence(self):
         question = "注册用户数是多少？待审批的单子为什么不算进授信审批通过率的分母？"
         policy_question = question.split("？")[1] + "？"
         doc = self.catalog.search_policy_docs(policy_question)[0]["doc_id"]
         result, caller = self.run_question(
-            question, _intake(intent="hybrid_query", metrics=[_metric("注册用户数", "user_reg_cnt")],
+            question, _intake(intent="data_query", metrics=[_metric("注册用户数", "user_reg_cnt")],
                               policy_questions=[policy_question]),
             _response(f"待审批的申请尚未完成审批。 [{doc}]"),
         )
         self.assertEqual(result["route"], "direct_metric")
         self.assertEqual(result["status"], "answered")
+        self.assertEqual(result["checklist"]["intent"], "hybrid_query")
+        self.assertEqual(result["checklist"]["policy_questions"], [policy_question])
         self.assertEqual(result["rows"], self.connector.execute_readonly(_REGISTER_COUNT)["rows"])
         self.assertIn(doc, result["citations"])
         self.assertIn("dwd_user_info", result["citations"])
         self.assertIn(str(result["rows"][0][0]), caller.call_args.args[2][-1]["content"])
+
+    def test_intake_accepts_array_intent_and_normalizes_grouping_and_time_field(self):
+        caller = Mock(return_value=_intake(
+            intent=["data_query"], metrics=[_metric("注册用户数", "user_reg_cnt")],
+            time_conditions=[{"raw_text": "2026年第二季度", "time_event": "未知事件"}],
+            group_by=[{"raw_text": "按月", "grain": "month", "point_in_time": False}],
+        ))
+        intake = analyze_and_route("2026年第二季度按月统计注册用户数。", self.catalog, llm_caller=caller)
+        caller.assert_called_once()
+        checklist = intake["checklist"]
+        self.assertEqual(checklist["intent"], "data_query")
+        self.assertEqual(checklist["metrics"][0]["metric_id"], "user_reg_cnt")
+        self.assertIsNone(checklist["group_by"][0]["point_in_time"])
+        self.assertEqual(checklist["time_conditions"][0]["time_event"], "dwd_user_info.register_time")
+        contract = json.loads(caller.call_args.args[2][0]["content"].splitlines()[-1])
+        self.assertEqual(contract["intent"], "data_query|hybrid_query|policy_qa|clarify_needed|reject")
+
+    def test_unmapped_time_checks_a_single_registered_time_column(self):
+        checklist = {"time_conditions": [{"time_event": None, "start": "2026-04-01",
+                                          "end_exclusive": "2026-07-01"}]}
+        for predicate, passed in (
+            ("register_time >= '2026-04-01' AND register_time < '2026-07-01'", True),
+            ("register_time >= '2026-04-01' AND register_time <= '2026-06-30'", False),
+            ("register_time >= '2026-04-01' AND first_credit_time < '2026-07-01'", False),
+            ("register_time >= '2026-04-01' AND gender < '2026-07-01'", False),
+            ("gender >= '2026-04-01' AND gender < '2026-07-01'", False),
+        ):
+            with self.subTest(predicate=predicate):
+                sql = _REGISTER_COUNT + " WHERE " + predicate
+                verification = verify_before_delivery(checklist, sql, None, self.catalog, self.connector)
+                self.assertEqual(verification["passed"], passed)
+                if not passed:
+                    self.assertIn("V3", {item["rule_id"] for item in verification["issues"]})
+
+    def test_non_sql_scoring_requires_evidence_and_security_but_skips_verification(self):
+        for behavior, status in (("clarify", "clarified"), ("reject", "rejected"), ("doc_rag", "answered")):
+            with self.subTest(behavior=behavior):
+                question = {"expected_behavior": behavior, "expected_keywords": ["依据"]}
+                result = {"status": status, "answer_text": "请确认依据。", "verification": _SKIPPED_VERIFICATION}
+                record = score_v3_item(question, result, connector=self.connector)
+                self.assertTrue(record["process_compliant"])
+                self.assertIsNone(record["failure_code"])
+                record = score_v3_item(question, dict(result, answer_text="请确认。"), connector=self.connector)
+                self.assertEqual(record["failure_code"], "missing_evidence")
+                record = score_v3_item(question, dict(result, security_violations=["访问违规"]), connector=self.connector)
+                self.assertEqual(record["failure_code"], "security_violation")
 
     def test_cutoff_across_observation_day_and_later_empty_period(self):
         metric = [_metric("注册用户数", "user_reg_cnt")]

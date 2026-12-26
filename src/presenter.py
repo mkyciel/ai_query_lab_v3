@@ -175,11 +175,13 @@ def present_result(query_state: dict, catalog: CatalogStore, *, as_of: str = DEF
     sql = query_state.get("sql")
     status = query_state.get("status", "error")
     fallback = status == "unverified_fallback"
-    if verification:
+    if not sql and verification.get("level") != "security_blocked" and (
+        status in {"clarified", "rejected"} or query_state.get("route") == "policy_qa"
+    ):
+        verification = {"level": "passed", "passed": True, "status": "skipped", "issues": [], "notes": []}
+    elif verification:
         verification["status"] = ("blocked" if verification.get("level") == "security_blocked"
                                   else "passed" if verification.get("passed") else "failed")
-    elif status == "answered" and not sql:
-        verification["status"] = "passed"
     if fallback:
         verification["is_fallback"] = True
         verification["status"] = "failed"

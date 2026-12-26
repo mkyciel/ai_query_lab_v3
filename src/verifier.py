@@ -458,13 +458,6 @@ def _check_times(checklist, analysis, result, as_of):
         ref = _field_ref(analysis, event)
         start, end = condition.get("start"), condition.get("end_exclusive")
         mode = condition.get("time_mode") or "range"
-        if not event:
-            metrics = [analysis.catalog.get_metric(item.get("metric_id")) or {}
-                       for item in _checklist_metrics(checklist, condition)]
-            fields = {metric.get("default_time_field") for metric in metrics}
-            if len(fields) == 1:
-                event = next(iter(fields))
-                ref = _field_ref(analysis, event)
         if not (start or end) and condition.get("raw_text") and mode != "as_of_snapshot":
             bounds = normalize_period_bounds(condition["raw_text"], condition.get("as_of") or as_of) or {}
             start, end = bounds.get("start"), bounds.get("end_exclusive")
@@ -475,6 +468,13 @@ def _check_times(checklist, analysis, result, as_of):
         if mode == "up_to_as_of" and end is None:
             reference = _day(condition.get("as_of") or as_of)
             end_day = reference + timedelta(days=1) if reference else None
+        find_time_column = not event and start_day is not None and end_day is not None
+        if not event and not find_time_column:
+            fields = {(analysis.catalog.get_metric(item.get("metric_id")) or {}).get("default_time_field")
+                      for item in _checklist_metrics(checklist, condition)}
+            if len(fields) == 1:
+                event = next(iter(fields))
+                ref = _field_ref(analysis, event)
         windows = {"prev_1_month": -1, "prev_1_year": -12}
         metrics = condition.get("applies_to_metrics")
         starts = {start_day}
@@ -483,18 +483,28 @@ def _check_times(checklist, analysis, result, as_of):
                           for item in checklist.get("derived_calcs") or []
                           if item.get("extra_window_needed") in windows
                           and (not metrics or item.get("base_metric") in metrics))
-        metadata = analysis.catalog.get_field(*ref) if ref else None
-        native_grain = (metadata or {}).get("time_grain")
-        timestamp = native_grain in {"timestamp", "datetime"}
         wrong_end, accepted = False, False
         for scope, terms in conditions_by_scope.items():
-            lower, upper = [], []
+            bounds_by_column = {}
             for term in terms:
                 predicate = _predicate(term)
                 if not predicate:
                     continue
                 operand, op, values = predicate
-                if len(values) != 1 or not _time_operand(analysis, scope, operand, ref):
+                if len(values) != 1 or op not in {">=", ">", "<", "<="}:
+                    continue
+                column = ref
+                if find_time_column:
+                    refs = analysis.refs(scope, operand)
+                    if len(refs) != 1:
+                        continue
+                    column = next(iter(refs))
+                if column is None or not _time_operand(analysis, scope, operand, column):
+                    continue
+                metadata = analysis.catalog.get_field(*column) or {}
+                native_grain = metadata.get("time_grain")
+                if find_time_column and (not native_grain or metadata.get("time_role") == "technical"
+                                         or metadata.get("status") == "deprecated"):
                     continue
                 value = values[0]
                 boundary = _midnight_boundary(value)
@@ -507,20 +517,20 @@ def _check_times(checklist, analysis, result, as_of):
                     continue
                 if grain == "year" or grain == "month" and boundary.day != 1:
                     continue
-                if op == "<=" and timestamp and isinstance(origin, exp.Column) and len(value) == 10:
+                if (op == "<=" and native_grain in {"timestamp", "datetime"}
+                        and isinstance(origin, exp.Column) and len(value) == 10):
                     wrong_end = True
-                if op in {">=", ">"}:
-                    lower.append((boundary, op))
-                if op in {"<", "<="}:
-                    upper.append((boundary, op))
-            lower_ok = start is None and mode == "up_to_as_of" or (
-                bool(lower) and start_day is not None and max(lower) in {(day, ">=") for day in starts}
-                and all(op != ">" or boundary < max(lower)[0] for boundary, op in lower)
-            )
-            upper_ok = bool(upper) and end_day is not None and min(upper) == (end_day, "<")
-            accepted |= lower_ok and upper_ok
+                lower, upper = bounds_by_column.setdefault(column, ([], []))
+                (lower if op in {">=", ">"} else upper).append((boundary, op))
+            for lower, upper in bounds_by_column.values():
+                lower_ok = start is None and mode == "up_to_as_of" or (
+                    bool(lower) and start_day is not None and max(lower) in {(day, ">=") for day in starts}
+                    and all(op != ">" or boundary < max(lower)[0] for boundary, op in lower)
+                )
+                upper_ok = bool(upper) and end_day is not None and min(upper) == (end_day, "<")
+                accepted |= lower_ok and upper_ok
         if not accepted or wrong_end:
-            label = event or "未映射时间字段"
+            label = event or ("目录中的时间字段" if find_time_column else "未映射时间字段")
             result.add("V3", f"SQL 中的时间条件与查询清单不一致：清单要求「{label}」范围为 "
                        f"[{start or '不限'}, {end or (end_day.isoformat() if end_day else '待确认')})，"
                        "请修正时间起止条件（注意带时分秒字段须用小于结束次日）。")

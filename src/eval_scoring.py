@@ -526,16 +526,16 @@ def score_v3_item(question: dict, result: dict, *, connector: SQLiteConnector | 
     elif deprecated:
         failure = "deprecated_field"
     elif numeric_passed:
-        if fallback or verification.get("is_fallback"):
+        if needs_values and (fallback or verification.get("is_fallback")):
             failure = "unverified_fallback"
         elif status != expected_delivery:
             failure = "unexpected_behavior"
-        elif patterns:
+        elif needs_values and patterns:
             statement = _parse_query(sql) if sql else None
             normalized_sql = statement.sql(dialect="sqlite", comments=False).casefold() if statement else ""
             if not all(pattern.casefold() in normalized_sql for pattern in patterns):
                 failure = "sql_requirement"
-        if failure is None and verification.get("status") != "passed":
+        if needs_values and failure is None and verification.get("status") != "passed":
             failure = "verification_not_passed"
 
     return {
@@ -548,7 +548,7 @@ def score_v3_item(question: dict, result: dict, *, connector: SQLiteConnector | 
         "is_wrong_number": (status == "answered" or fallback) and not numeric_passed,
         "is_verified_wrong_number": status == "answered" and not numeric_passed,
         "is_unverified_fallback": fallback,
-        "is_false_block": numeric_passed and (fallback or verification.get("status") == "failed"),
+        "is_false_block": needs_values and numeric_passed and (fallback or verification.get("status") == "failed"),
         "stage_diagnostics": {
             "table_recall": _recall(tables, other_tables),
             "field_recall": _recall(fields, other_fields),
