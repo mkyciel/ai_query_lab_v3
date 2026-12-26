@@ -53,12 +53,31 @@ class EvalScoringTests(unittest.TestCase):
         self.assertFalse(evaluate_sql_value(question, [("0.238%",)], empty_result=False)[0])
         self.assertTrue(evaluate_sql_value(dict(question, expected_value=1.5), [("150%",)], empty_result=False)[0])
 
+    def test_scalar_matches_any_column_in_a_single_row(self):
+        for question, rows in (
+            (_question(), [(10, 2)]),
+            (_question(expected_answer_type="scalar_rate", expected_value=0.238), [(None, "23.8%", 2)]),
+        ):
+            with self.subTest(rows=rows):
+                self.assertEqual(evaluate_sql_value(question, rows, empty_result=False), (True, None))
+        self.assertEqual(evaluate_sql_value(_question(), [(10,), (20,)], empty_result=False),
+                         (False, "wrong_value"))
+
     def test_multivalue_requires_all_numeric_columns(self):
         question = _question(gold_values_all={"第一项": 100, "第二项": 0.3},
                              value_units={"第一项": "number", "第二项": "rate"})
         self.assertTrue(evaluate_sql_value(question, [(100, "30%")], empty_result=False)[0])
+        self.assertTrue(evaluate_sql_value(question, [(2, "30%", None, 100)], empty_result=False)[0])
         self.assertFalse(evaluate_sql_value(question, [(200, "30%")], empty_result=False)[0])
         self.assertFalse(evaluate_sql_value(question, [("30%",)], empty_result=False)[0])
+
+    def test_multivalue_matches_distinct_columns(self):
+        question = _question(gold_values_all={"第一项": 10, "第二项": 10.5}, tolerance=0.51)
+        self.assertTrue(evaluate_sql_value(question, [(10.5, 9.5, 1)], empty_result=False)[0])
+        self.assertFalse(evaluate_sql_value(question, [(10.5, 1, 2)], empty_result=False)[0])
+        repeated = _question(gold_values_all={"第一项": 10, "第二项": 10})
+        self.assertTrue(evaluate_sql_value(repeated, [(10, 10, 2)], empty_result=False)[0])
+        self.assertFalse(evaluate_sql_value(repeated, [(10, 1, 2)], empty_result=False)[0])
 
     def test_grouped_uses_full_matching_across_multiple_values(self):
         expected = [

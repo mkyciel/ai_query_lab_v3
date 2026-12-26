@@ -301,16 +301,18 @@ def evaluate_sql_value(question: dict, actual_rows: list[tuple], *, empty_result
             return False, "wrong_value"
         row = actual_rows[0]
         if all_values:
-            if len(row) != len(all_values):
+            if len(row) < len(all_values):
                 return False, "wrong_value"
-            pairs = [(actual, value, _is_rate(units.get(key)))
-                     for (key, value), actual in zip(all_values.items(), row)]
+            targets = [(value, _is_rate(units.get(key))) for key, value in all_values.items()]
         else:
-            # 公开开发集用最后一列作为单值题的答案列。
-            pairs = [(row[-1], expected, kind == "scalar_rate" or _is_rate(units.get("value")))]
-        if any(_number(actual, rate=rate) is None for actual, _, rate in pairs):
+            targets = [(expected, kind == "scalar_rate" or _is_rate(units.get("value")))]
+        edges = [
+            [index for index, actual in enumerate(row) if _match_number(actual, value, tolerance, rate=rate)]
+            for value, rate in targets
+        ]
+        passed = _full_matching(edges) is not None
+        if not passed and any(all(_number(actual, rate=rate) is None for actual in row) for _, rate in targets):
             return False, "non_numeric"
-        passed = all(_match_number(actual, value, tolerance, rate=rate) for actual, value, rate in pairs)
     else:
         return False, "unsupported_answer_type"
     return (True, None) if passed else (False, "wrong_value")
