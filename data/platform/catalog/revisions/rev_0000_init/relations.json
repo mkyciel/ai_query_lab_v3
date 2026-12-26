@@ -1,0 +1,1561 @@
+{
+  "relations": [
+    {
+      "relation_id": "DimLoanProduct_has_DimLoanPricingTier_via_product_id",
+      "from_table": "dim_loan_product",
+      "to_table": "dim_loan_pricing_tier",
+      "from_column": "product_id",
+      "to_column": "product_id",
+      "join_columns": [
+        {
+          "from_column": "product_id",
+          "to_column": "product_id"
+        }
+      ],
+      "cardinality": "1:N",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": true,
+      "fanout_note": "一个产品配置可对应多条产品定价配置。汇总父表量值前按父表键去重或先汇总子表。",
+      "label": "产品配置关联产品定价配置",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DimLoanPricingTier_belongs_to_DimLoanProduct_via_product_id",
+      "from_table": "dim_loan_pricing_tier",
+      "to_table": "dim_loan_product",
+      "from_column": "product_id",
+      "to_column": "product_id",
+      "join_columns": [
+        {
+          "from_column": "product_id",
+          "to_column": "product_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": false,
+      "fanout_note": "子记录至多命中一条父记录；汇总父表量值时，仍需按父表键去重。",
+      "label": "产品定价配置所属产品配置",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DimLoanProduct_has_DimMktCampaign_via_product_id",
+      "from_table": "dim_loan_product",
+      "to_table": "dim_mkt_campaign",
+      "from_column": "product_id",
+      "to_column": "product_id",
+      "join_columns": [
+        {
+          "from_column": "product_id",
+          "to_column": "product_id"
+        }
+      ],
+      "cardinality": "1:N",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": true,
+      "fanout_note": "一个产品配置可对应多条营销活动。汇总父表量值前按父表键去重或先汇总子表。",
+      "label": "产品配置关联营销活动",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": true
+    },
+    {
+      "relation_id": "DimMktCampaign_belongs_to_DimLoanProduct_via_product_id",
+      "from_table": "dim_mkt_campaign",
+      "to_table": "dim_loan_product",
+      "from_column": "product_id",
+      "to_column": "product_id",
+      "join_columns": [
+        {
+          "from_column": "product_id",
+          "to_column": "product_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": false,
+      "fanout_note": "子记录至多命中一条父记录；汇总父表量值时，仍需按父表键去重。",
+      "label": "营销活动所属产品配置",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": true
+    },
+    {
+      "relation_id": "DwdCollCase_has_DwdCollAction_via_case_id",
+      "from_table": "dwd_coll_case",
+      "to_table": "dwd_coll_action",
+      "from_column": "case_id",
+      "to_column": "case_id",
+      "join_columns": [
+        {
+          "from_column": "case_id",
+          "to_column": "case_id"
+        }
+      ],
+      "cardinality": "1:N",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": true,
+      "fanout_note": "一个催收案件可对应多条催收作业。汇总父表量值前按父表键去重或先汇总子表。",
+      "label": "催收案件关联催收作业",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdCollAction_belongs_to_DwdCollCase_via_case_id",
+      "from_table": "dwd_coll_action",
+      "to_table": "dwd_coll_case",
+      "from_column": "case_id",
+      "to_column": "case_id",
+      "join_columns": [
+        {
+          "from_column": "case_id",
+          "to_column": "case_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": false,
+      "fanout_note": "子记录至多命中一条父记录；汇总父表量值时，仍需按父表键去重。",
+      "label": "催收作业所属催收案件",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdLoanApplication_has_DwdCollCase_via_loan_apply_id",
+      "from_table": "dwd_loan_application",
+      "to_table": "dwd_coll_case",
+      "from_column": "loan_apply_id",
+      "to_column": "loan_apply_id",
+      "join_columns": [
+        {
+          "from_column": "loan_apply_id",
+          "to_column": "loan_apply_id"
+        }
+      ],
+      "cardinality": "1:N",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": true,
+      "fanout_note": "一个借款申请可对应多条催收案件。汇总父表量值前按父表键去重或先汇总子表。",
+      "label": "借款申请关联催收案件",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdCollCase_belongs_to_DwdLoanApplication_via_loan_apply_id",
+      "from_table": "dwd_coll_case",
+      "to_table": "dwd_loan_application",
+      "from_column": "loan_apply_id",
+      "to_column": "loan_apply_id",
+      "join_columns": [
+        {
+          "from_column": "loan_apply_id",
+          "to_column": "loan_apply_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": false,
+      "fanout_note": "子记录至多命中一条父记录；汇总父表量值时，仍需按父表键去重。",
+      "label": "催收案件所属借款申请",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdRepaySchedule_has_DwdCollCase_via_repayment_id",
+      "from_table": "dwd_repay_schedule",
+      "to_table": "dwd_coll_case",
+      "from_column": "repayment_id",
+      "to_column": "repayment_id",
+      "join_columns": [
+        {
+          "from_column": "repayment_id",
+          "to_column": "repayment_id"
+        }
+      ],
+      "cardinality": "1:N",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": true,
+      "fanout_note": "子表外键受唯一键约束，单独关联时至多命中一条；与其他明细并联时仍按指标粒度去重。",
+      "label": "还款计划关联催收案件",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdCollCase_belongs_to_DwdRepaySchedule_via_repayment_id",
+      "from_table": "dwd_coll_case",
+      "to_table": "dwd_repay_schedule",
+      "from_column": "repayment_id",
+      "to_column": "repayment_id",
+      "join_columns": [
+        {
+          "from_column": "repayment_id",
+          "to_column": "repayment_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": false,
+      "fanout_note": "子记录至多命中一条父记录；汇总父表量值时，仍需按父表键去重。",
+      "label": "催收案件所属还款计划",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdUserInfo_has_DwdCollCase_via_user_id",
+      "from_table": "dwd_user_info",
+      "to_table": "dwd_coll_case",
+      "from_column": "user_id",
+      "to_column": "user_id",
+      "join_columns": [
+        {
+          "from_column": "user_id",
+          "to_column": "user_id"
+        }
+      ],
+      "cardinality": "1:N",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": true,
+      "fanout_note": "一个用户可对应多条催收案件。汇总父表量值前按父表键去重或先汇总子表。",
+      "label": "用户关联催收案件",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdCollCase_belongs_to_DwdUserInfo_via_user_id",
+      "from_table": "dwd_coll_case",
+      "to_table": "dwd_user_info",
+      "from_column": "user_id",
+      "to_column": "user_id",
+      "join_columns": [
+        {
+          "from_column": "user_id",
+          "to_column": "user_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": false,
+      "fanout_note": "子记录至多命中一条父记录；汇总父表量值时，仍需按父表键去重。",
+      "label": "催收案件所属用户",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdCollAction_has_DwdCollPtp_via_action_id",
+      "from_table": "dwd_coll_action",
+      "to_table": "dwd_coll_ptp",
+      "from_column": "action_id",
+      "to_column": "action_id",
+      "join_columns": [
+        {
+          "from_column": "action_id",
+          "to_column": "action_id"
+        }
+      ],
+      "cardinality": "1:N",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": true,
+      "fanout_note": "一个催收作业可对应多条还款承诺。汇总父表量值前按父表键去重或先汇总子表。",
+      "label": "催收作业关联还款承诺",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdCollPtp_belongs_to_DwdCollAction_via_action_id",
+      "from_table": "dwd_coll_ptp",
+      "to_table": "dwd_coll_action",
+      "from_column": "action_id",
+      "to_column": "action_id",
+      "join_columns": [
+        {
+          "from_column": "action_id",
+          "to_column": "action_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": false,
+      "fanout_note": "子记录至多命中一条父记录；汇总父表量值时，仍需按父表键去重。",
+      "label": "还款承诺所属催收作业",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdCollCase_has_DwdCollPtp_via_case_id",
+      "from_table": "dwd_coll_case",
+      "to_table": "dwd_coll_ptp",
+      "from_column": "case_id",
+      "to_column": "case_id",
+      "join_columns": [
+        {
+          "from_column": "case_id",
+          "to_column": "case_id"
+        }
+      ],
+      "cardinality": "1:N",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": true,
+      "fanout_note": "子表外键受唯一键约束，单独关联时至多命中一条；与其他明细并联时仍按指标粒度去重。",
+      "label": "催收案件关联还款承诺",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdCollPtp_belongs_to_DwdCollCase_via_case_id",
+      "from_table": "dwd_coll_ptp",
+      "to_table": "dwd_coll_case",
+      "from_column": "case_id",
+      "to_column": "case_id",
+      "join_columns": [
+        {
+          "from_column": "case_id",
+          "to_column": "case_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": false,
+      "fanout_note": "子记录至多命中一条父记录；汇总父表量值时，仍需按父表键去重。",
+      "label": "还款承诺所属催收案件",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdUserInfo_has_DwdCollPtp_via_user_id",
+      "from_table": "dwd_user_info",
+      "to_table": "dwd_coll_ptp",
+      "from_column": "user_id",
+      "to_column": "user_id",
+      "join_columns": [
+        {
+          "from_column": "user_id",
+          "to_column": "user_id"
+        }
+      ],
+      "cardinality": "1:N",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": true,
+      "fanout_note": "一个用户可对应多条还款承诺。汇总父表量值前按父表键去重或先汇总子表。",
+      "label": "用户关联还款承诺",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdCollPtp_belongs_to_DwdUserInfo_via_user_id",
+      "from_table": "dwd_coll_ptp",
+      "to_table": "dwd_user_info",
+      "from_column": "user_id",
+      "to_column": "user_id",
+      "join_columns": [
+        {
+          "from_column": "user_id",
+          "to_column": "user_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": false,
+      "fanout_note": "子记录至多命中一条父记录；汇总父表量值时，仍需按父表键去重。",
+      "label": "还款承诺所属用户",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdCreditBureauSnapshot_has_DwdCreditApplication_via_bureau_snapshot_id",
+      "from_table": "dwd_credit_bureau_snapshot",
+      "to_table": "dwd_credit_application",
+      "from_column": "bureau_snapshot_id",
+      "to_column": "bureau_snapshot_id",
+      "join_columns": [
+        {
+          "from_column": "bureau_snapshot_id",
+          "to_column": "bureau_snapshot_id"
+        }
+      ],
+      "cardinality": "1:N",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": true,
+      "fanout_note": "子表外键受唯一键约束，单独关联时至多命中一条；与其他明细并联时仍按指标粒度去重。",
+      "label": "征信快照关联授信申请",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdCreditApplication_belongs_to_DwdCreditBureauSnapshot_via_bureau_snapshot_id",
+      "from_table": "dwd_credit_application",
+      "to_table": "dwd_credit_bureau_snapshot",
+      "from_column": "bureau_snapshot_id",
+      "to_column": "bureau_snapshot_id",
+      "join_columns": [
+        {
+          "from_column": "bureau_snapshot_id",
+          "to_column": "bureau_snapshot_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": false,
+      "fanout_note": "子记录至多命中一条父记录；汇总父表量值时，仍需按父表键去重。",
+      "label": "授信申请所属征信快照",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DimMktCampaign_has_DwdCreditApplication_via_campaign_id",
+      "from_table": "dim_mkt_campaign",
+      "to_table": "dwd_credit_application",
+      "from_column": "campaign_id",
+      "to_column": "campaign_id",
+      "join_columns": [
+        {
+          "from_column": "campaign_id",
+          "to_column": "campaign_id"
+        }
+      ],
+      "cardinality": "1:N",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": true,
+      "fanout_note": "一个营销活动可对应多条授信申请。汇总父表量值前按父表键去重或先汇总子表。",
+      "label": "营销活动关联授信申请",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": true
+    },
+    {
+      "relation_id": "DwdCreditApplication_belongs_to_DimMktCampaign_via_campaign_id",
+      "from_table": "dwd_credit_application",
+      "to_table": "dim_mkt_campaign",
+      "from_column": "campaign_id",
+      "to_column": "campaign_id",
+      "join_columns": [
+        {
+          "from_column": "campaign_id",
+          "to_column": "campaign_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": false,
+      "fanout_note": "子记录至多命中一条父记录；汇总父表量值时，仍需按父表键去重。",
+      "label": "授信申请所属营销活动",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": true
+    },
+    {
+      "relation_id": "DimLoanProduct_has_DwdCreditApplication_via_product_id",
+      "from_table": "dim_loan_product",
+      "to_table": "dwd_credit_application",
+      "from_column": "product_id",
+      "to_column": "product_id",
+      "join_columns": [
+        {
+          "from_column": "product_id",
+          "to_column": "product_id"
+        }
+      ],
+      "cardinality": "1:N",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": true,
+      "fanout_note": "一个产品配置可对应多条授信申请。汇总父表量值前按父表键去重或先汇总子表。",
+      "label": "产品配置关联授信申请",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdCreditApplication_belongs_to_DimLoanProduct_via_product_id",
+      "from_table": "dwd_credit_application",
+      "to_table": "dim_loan_product",
+      "from_column": "product_id",
+      "to_column": "product_id",
+      "join_columns": [
+        {
+          "from_column": "product_id",
+          "to_column": "product_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": false,
+      "fanout_note": "子记录至多命中一条父记录；汇总父表量值时，仍需按父表键去重。",
+      "label": "授信申请所属产品配置",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdUserInfo_has_DwdCreditApplication_via_user_id",
+      "from_table": "dwd_user_info",
+      "to_table": "dwd_credit_application",
+      "from_column": "user_id",
+      "to_column": "user_id",
+      "join_columns": [
+        {
+          "from_column": "user_id",
+          "to_column": "user_id"
+        }
+      ],
+      "cardinality": "1:N",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": true,
+      "fanout_note": "一个用户可对应多条授信申请。汇总父表量值前按父表键去重或先汇总子表。",
+      "label": "用户关联授信申请",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdCreditApplication_belongs_to_DwdUserInfo_via_user_id",
+      "from_table": "dwd_credit_application",
+      "to_table": "dwd_user_info",
+      "from_column": "user_id",
+      "to_column": "user_id",
+      "join_columns": [
+        {
+          "from_column": "user_id",
+          "to_column": "user_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": false,
+      "fanout_note": "子记录至多命中一条父记录；汇总父表量值时，仍需按父表键去重。",
+      "label": "授信申请所属用户",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdUserInfo_has_DwdCreditBureauSnapshot_via_user_id",
+      "from_table": "dwd_user_info",
+      "to_table": "dwd_credit_bureau_snapshot",
+      "from_column": "user_id",
+      "to_column": "user_id",
+      "join_columns": [
+        {
+          "from_column": "user_id",
+          "to_column": "user_id"
+        }
+      ],
+      "cardinality": "1:N",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": true,
+      "fanout_note": "一个用户可对应多条征信快照。汇总父表量值前按父表键去重或先汇总子表。",
+      "label": "用户关联征信快照",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdCreditBureauSnapshot_belongs_to_DwdUserInfo_via_user_id",
+      "from_table": "dwd_credit_bureau_snapshot",
+      "to_table": "dwd_user_info",
+      "from_column": "user_id",
+      "to_column": "user_id",
+      "join_columns": [
+        {
+          "from_column": "user_id",
+          "to_column": "user_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": false,
+      "fanout_note": "子记录至多命中一条父记录；汇总父表量值时，仍需按父表键去重。",
+      "label": "征信快照所属用户",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DimMktCampaign_has_DwdLoanApplication_via_campaign_id",
+      "from_table": "dim_mkt_campaign",
+      "to_table": "dwd_loan_application",
+      "from_column": "campaign_id",
+      "to_column": "campaign_id",
+      "join_columns": [
+        {
+          "from_column": "campaign_id",
+          "to_column": "campaign_id"
+        }
+      ],
+      "cardinality": "1:N",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": true,
+      "fanout_note": "一个营销活动可对应多条借款申请。汇总父表量值前按父表键去重或先汇总子表。",
+      "label": "营销活动关联借款申请",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": true
+    },
+    {
+      "relation_id": "DwdLoanApplication_belongs_to_DimMktCampaign_via_campaign_id",
+      "from_table": "dwd_loan_application",
+      "to_table": "dim_mkt_campaign",
+      "from_column": "campaign_id",
+      "to_column": "campaign_id",
+      "join_columns": [
+        {
+          "from_column": "campaign_id",
+          "to_column": "campaign_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": false,
+      "fanout_note": "子记录至多命中一条父记录；汇总父表量值时，仍需按父表键去重。",
+      "label": "借款申请所属营销活动",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": true
+    },
+    {
+      "relation_id": "DwdCreditApplication_has_DwdLoanApplication_via_credit_apply_id",
+      "from_table": "dwd_credit_application",
+      "to_table": "dwd_loan_application",
+      "from_column": "credit_apply_id",
+      "to_column": "credit_apply_id",
+      "join_columns": [
+        {
+          "from_column": "credit_apply_id",
+          "to_column": "credit_apply_id"
+        }
+      ],
+      "cardinality": "1:N",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": true,
+      "fanout_note": "一个授信申请可对应多条借款申请。汇总父表量值前按父表键去重或先汇总子表。",
+      "label": "授信申请关联借款申请",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdLoanApplication_belongs_to_DwdCreditApplication_via_credit_apply_id",
+      "from_table": "dwd_loan_application",
+      "to_table": "dwd_credit_application",
+      "from_column": "credit_apply_id",
+      "to_column": "credit_apply_id",
+      "join_columns": [
+        {
+          "from_column": "credit_apply_id",
+          "to_column": "credit_apply_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": false,
+      "fanout_note": "子记录至多命中一条父记录；汇总父表量值时，仍需按父表键去重。",
+      "label": "借款申请所属授信申请",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DimLoanPricingTier_has_DwdLoanApplication_via_pricing_id",
+      "from_table": "dim_loan_pricing_tier",
+      "to_table": "dwd_loan_application",
+      "from_column": "pricing_id",
+      "to_column": "pricing_id",
+      "join_columns": [
+        {
+          "from_column": "pricing_id",
+          "to_column": "pricing_id"
+        }
+      ],
+      "cardinality": "1:N",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": true,
+      "fanout_note": "一个产品定价配置可对应多条借款申请。汇总父表量值前按父表键去重或先汇总子表。",
+      "label": "产品定价配置关联借款申请",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdLoanApplication_belongs_to_DimLoanPricingTier_via_pricing_id",
+      "from_table": "dwd_loan_application",
+      "to_table": "dim_loan_pricing_tier",
+      "from_column": "pricing_id",
+      "to_column": "pricing_id",
+      "join_columns": [
+        {
+          "from_column": "pricing_id",
+          "to_column": "pricing_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": false,
+      "fanout_note": "子记录至多命中一条父记录；汇总父表量值时，仍需按父表键去重。",
+      "label": "借款申请所属产品定价配置",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DimLoanProduct_has_DwdLoanApplication_via_product_id",
+      "from_table": "dim_loan_product",
+      "to_table": "dwd_loan_application",
+      "from_column": "product_id",
+      "to_column": "product_id",
+      "join_columns": [
+        {
+          "from_column": "product_id",
+          "to_column": "product_id"
+        }
+      ],
+      "cardinality": "1:N",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": true,
+      "fanout_note": "一个产品配置可对应多条借款申请。汇总父表量值前按父表键去重或先汇总子表。",
+      "label": "产品配置关联借款申请",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdLoanApplication_belongs_to_DimLoanProduct_via_product_id",
+      "from_table": "dwd_loan_application",
+      "to_table": "dim_loan_product",
+      "from_column": "product_id",
+      "to_column": "product_id",
+      "join_columns": [
+        {
+          "from_column": "product_id",
+          "to_column": "product_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": false,
+      "fanout_note": "子记录至多命中一条父记录；汇总父表量值时，仍需按父表键去重。",
+      "label": "借款申请所属产品配置",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdUserInfo_has_DwdLoanApplication_via_user_id",
+      "from_table": "dwd_user_info",
+      "to_table": "dwd_loan_application",
+      "from_column": "user_id",
+      "to_column": "user_id",
+      "join_columns": [
+        {
+          "from_column": "user_id",
+          "to_column": "user_id"
+        }
+      ],
+      "cardinality": "1:N",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": true,
+      "fanout_note": "一个用户可对应多条借款申请。汇总父表量值前按父表键去重或先汇总子表。",
+      "label": "用户关联借款申请",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdLoanApplication_belongs_to_DwdUserInfo_via_user_id",
+      "from_table": "dwd_loan_application",
+      "to_table": "dwd_user_info",
+      "from_column": "user_id",
+      "to_column": "user_id",
+      "join_columns": [
+        {
+          "from_column": "user_id",
+          "to_column": "user_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": false,
+      "fanout_note": "子记录至多命中一条父记录；汇总父表量值时，仍需按父表键去重。",
+      "label": "借款申请所属用户",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DimMktCampaign_has_DwdMktCouponGrant_via_campaign_id",
+      "from_table": "dim_mkt_campaign",
+      "to_table": "dwd_mkt_coupon_grant",
+      "from_column": "campaign_id",
+      "to_column": "campaign_id",
+      "join_columns": [
+        {
+          "from_column": "campaign_id",
+          "to_column": "campaign_id"
+        }
+      ],
+      "cardinality": "1:N",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": true,
+      "fanout_note": "一个营销活动可对应多条优惠券发放。汇总父表量值前按父表键去重或先汇总子表。",
+      "label": "营销活动关联优惠券发放",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdMktCouponGrant_belongs_to_DimMktCampaign_via_campaign_id",
+      "from_table": "dwd_mkt_coupon_grant",
+      "to_table": "dim_mkt_campaign",
+      "from_column": "campaign_id",
+      "to_column": "campaign_id",
+      "join_columns": [
+        {
+          "from_column": "campaign_id",
+          "to_column": "campaign_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": false,
+      "fanout_note": "子记录至多命中一条父记录；汇总父表量值时，仍需按父表键去重。",
+      "label": "优惠券发放所属营销活动",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdLoanApplication_has_DwdMktCouponGrant_via_loan_apply_id",
+      "from_table": "dwd_loan_application",
+      "to_table": "dwd_mkt_coupon_grant",
+      "from_column": "loan_apply_id",
+      "to_column": "loan_apply_id",
+      "join_columns": [
+        {
+          "from_column": "loan_apply_id",
+          "to_column": "loan_apply_id"
+        }
+      ],
+      "cardinality": "1:N",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": true,
+      "fanout_note": "一个借款申请可对应多条优惠券发放。汇总父表量值前按父表键去重或先汇总子表。",
+      "label": "借款申请关联优惠券发放",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": true
+    },
+    {
+      "relation_id": "DwdMktCouponGrant_belongs_to_DwdLoanApplication_via_loan_apply_id",
+      "from_table": "dwd_mkt_coupon_grant",
+      "to_table": "dwd_loan_application",
+      "from_column": "loan_apply_id",
+      "to_column": "loan_apply_id",
+      "join_columns": [
+        {
+          "from_column": "loan_apply_id",
+          "to_column": "loan_apply_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": false,
+      "fanout_note": "子记录至多命中一条父记录；汇总父表量值时，仍需按父表键去重。",
+      "label": "优惠券发放所属借款申请",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": true
+    },
+    {
+      "relation_id": "DwdUserInfo_has_DwdMktCouponGrant_via_user_id",
+      "from_table": "dwd_user_info",
+      "to_table": "dwd_mkt_coupon_grant",
+      "from_column": "user_id",
+      "to_column": "user_id",
+      "join_columns": [
+        {
+          "from_column": "user_id",
+          "to_column": "user_id"
+        }
+      ],
+      "cardinality": "1:N",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": true,
+      "fanout_note": "一个用户可对应多条优惠券发放。汇总父表量值前按父表键去重或先汇总子表。",
+      "label": "用户关联优惠券发放",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdMktCouponGrant_belongs_to_DwdUserInfo_via_user_id",
+      "from_table": "dwd_mkt_coupon_grant",
+      "to_table": "dwd_user_info",
+      "from_column": "user_id",
+      "to_column": "user_id",
+      "join_columns": [
+        {
+          "from_column": "user_id",
+          "to_column": "user_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": false,
+      "fanout_note": "子记录至多命中一条父记录；汇总父表量值时，仍需按父表键去重。",
+      "label": "优惠券发放所属用户",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdLoanApplication_has_DwdRepayEarlySettlement_via_loan_apply_id",
+      "from_table": "dwd_loan_application",
+      "to_table": "dwd_repay_early_settlement",
+      "from_column": "loan_apply_id",
+      "to_column": "loan_apply_id",
+      "join_columns": [
+        {
+          "from_column": "loan_apply_id",
+          "to_column": "loan_apply_id"
+        }
+      ],
+      "cardinality": "1:N",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": true,
+      "fanout_note": "子表外键受唯一键约束，单独关联时至多命中一条；与其他明细并联时仍按指标粒度去重。",
+      "label": "借款申请关联提前结清",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdRepayEarlySettlement_belongs_to_DwdLoanApplication_via_loan_apply_id",
+      "from_table": "dwd_repay_early_settlement",
+      "to_table": "dwd_loan_application",
+      "from_column": "loan_apply_id",
+      "to_column": "loan_apply_id",
+      "join_columns": [
+        {
+          "from_column": "loan_apply_id",
+          "to_column": "loan_apply_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": false,
+      "fanout_note": "子记录至多命中一条父记录；汇总父表量值时，仍需按父表键去重。",
+      "label": "提前结清所属借款申请",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdUserInfo_has_DwdRepayEarlySettlement_via_user_id",
+      "from_table": "dwd_user_info",
+      "to_table": "dwd_repay_early_settlement",
+      "from_column": "user_id",
+      "to_column": "user_id",
+      "join_columns": [
+        {
+          "from_column": "user_id",
+          "to_column": "user_id"
+        }
+      ],
+      "cardinality": "1:N",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": true,
+      "fanout_note": "一个用户可对应多条提前结清。汇总父表量值前按父表键去重或先汇总子表。",
+      "label": "用户关联提前结清",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdRepayEarlySettlement_belongs_to_DwdUserInfo_via_user_id",
+      "from_table": "dwd_repay_early_settlement",
+      "to_table": "dwd_user_info",
+      "from_column": "user_id",
+      "to_column": "user_id",
+      "join_columns": [
+        {
+          "from_column": "user_id",
+          "to_column": "user_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": false,
+      "fanout_note": "子记录至多命中一条父记录；汇总父表量值时，仍需按父表键去重。",
+      "label": "提前结清所属用户",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdLoanApplication_has_DwdRepayLoanExtension_via_loan_apply_id",
+      "from_table": "dwd_loan_application",
+      "to_table": "dwd_repay_loan_extension",
+      "from_column": "loan_apply_id",
+      "to_column": "loan_apply_id",
+      "join_columns": [
+        {
+          "from_column": "loan_apply_id",
+          "to_column": "loan_apply_id"
+        }
+      ],
+      "cardinality": "1:N",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": true,
+      "fanout_note": "子表外键受唯一键约束，单独关联时至多命中一条；与其他明细并联时仍按指标粒度去重。",
+      "label": "借款申请关联借款展期",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdRepayLoanExtension_belongs_to_DwdLoanApplication_via_loan_apply_id",
+      "from_table": "dwd_repay_loan_extension",
+      "to_table": "dwd_loan_application",
+      "from_column": "loan_apply_id",
+      "to_column": "loan_apply_id",
+      "join_columns": [
+        {
+          "from_column": "loan_apply_id",
+          "to_column": "loan_apply_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": false,
+      "fanout_note": "子记录至多命中一条父记录；汇总父表量值时，仍需按父表键去重。",
+      "label": "借款展期所属借款申请",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdUserInfo_has_DwdRepayLoanExtension_via_user_id",
+      "from_table": "dwd_user_info",
+      "to_table": "dwd_repay_loan_extension",
+      "from_column": "user_id",
+      "to_column": "user_id",
+      "join_columns": [
+        {
+          "from_column": "user_id",
+          "to_column": "user_id"
+        }
+      ],
+      "cardinality": "1:N",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": true,
+      "fanout_note": "一个用户可对应多条借款展期。汇总父表量值前按父表键去重或先汇总子表。",
+      "label": "用户关联借款展期",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdRepayLoanExtension_belongs_to_DwdUserInfo_via_user_id",
+      "from_table": "dwd_repay_loan_extension",
+      "to_table": "dwd_user_info",
+      "from_column": "user_id",
+      "to_column": "user_id",
+      "join_columns": [
+        {
+          "from_column": "user_id",
+          "to_column": "user_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": false,
+      "fanout_note": "子记录至多命中一条父记录；汇总父表量值时，仍需按父表键去重。",
+      "label": "借款展期所属用户",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdLoanApplication_has_DwdRepaySchedule_via_loan_apply_id",
+      "from_table": "dwd_loan_application",
+      "to_table": "dwd_repay_schedule",
+      "from_column": "loan_apply_id",
+      "to_column": "loan_apply_id",
+      "join_columns": [
+        {
+          "from_column": "loan_apply_id",
+          "to_column": "loan_apply_id"
+        }
+      ],
+      "cardinality": "1:N",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": true,
+      "fanout_note": "一个借款申请可对应多条还款计划。汇总父表量值前按父表键去重或先汇总子表。",
+      "label": "借款申请关联还款计划",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdRepaySchedule_belongs_to_DwdLoanApplication_via_loan_apply_id",
+      "from_table": "dwd_repay_schedule",
+      "to_table": "dwd_loan_application",
+      "from_column": "loan_apply_id",
+      "to_column": "loan_apply_id",
+      "join_columns": [
+        {
+          "from_column": "loan_apply_id",
+          "to_column": "loan_apply_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": false,
+      "fanout_note": "子记录至多命中一条父记录；汇总父表量值时，仍需按父表键去重。",
+      "label": "还款计划所属借款申请",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdUserInfo_has_DwdUserCityLevelHist_via_user_id",
+      "from_table": "dwd_user_info",
+      "to_table": "dwd_user_city_level_hist",
+      "from_column": "user_id",
+      "to_column": "user_id",
+      "join_columns": [
+        {
+          "from_column": "user_id",
+          "to_column": "user_id"
+        }
+      ],
+      "cardinality": "1:N",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": true,
+      "fanout_note": "一个用户可对应多条用户城市拉链。汇总父表量值前按父表键去重或先汇总子表。",
+      "label": "用户关联用户城市拉链",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdUserCityLevelHist_belongs_to_DwdUserInfo_via_user_id",
+      "from_table": "dwd_user_city_level_hist",
+      "to_table": "dwd_user_info",
+      "from_column": "user_id",
+      "to_column": "user_id",
+      "join_columns": [
+        {
+          "from_column": "user_id",
+          "to_column": "user_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": false,
+      "fanout_note": "子记录至多命中一条父记录；汇总父表量值时，仍需按父表键去重。",
+      "label": "用户城市拉链所属用户",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdUserInfo_has_DwdUserRiskLevelHist_via_user_id",
+      "from_table": "dwd_user_info",
+      "to_table": "dwd_user_risk_level_hist",
+      "from_column": "user_id",
+      "to_column": "user_id",
+      "join_columns": [
+        {
+          "from_column": "user_id",
+          "to_column": "user_id"
+        }
+      ],
+      "cardinality": "1:N",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": true,
+      "fanout_note": "一个用户可对应多条用户风险拉链。汇总父表量值前按父表键去重或先汇总子表。",
+      "label": "用户关联用户风险拉链",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdUserRiskLevelHist_belongs_to_DwdUserInfo_via_user_id",
+      "from_table": "dwd_user_risk_level_hist",
+      "to_table": "dwd_user_info",
+      "from_column": "user_id",
+      "to_column": "user_id",
+      "join_columns": [
+        {
+          "from_column": "user_id",
+          "to_column": "user_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": false,
+      "fanout_note": "子记录至多命中一条父记录；汇总父表量值时，仍需按父表键去重。",
+      "label": "用户风险拉链所属用户",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdUserInfo_has_DwdUserTag_via_user_id",
+      "from_table": "dwd_user_info",
+      "to_table": "dwd_user_tag",
+      "from_column": "user_id",
+      "to_column": "user_id",
+      "join_columns": [
+        {
+          "from_column": "user_id",
+          "to_column": "user_id"
+        }
+      ],
+      "cardinality": "1:N",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": true,
+      "fanout_note": "子表外键受唯一键约束，单独关联时至多命中一条；与其他明细并联时仍按指标粒度去重。",
+      "label": "用户关联用户标签",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdUserTag_belongs_to_DwdUserInfo_via_user_id",
+      "from_table": "dwd_user_tag",
+      "to_table": "dwd_user_info",
+      "from_column": "user_id",
+      "to_column": "user_id",
+      "join_columns": [
+        {
+          "from_column": "user_id",
+          "to_column": "user_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "foreign_key_1n",
+      "fanout_risk": false,
+      "fanout_note": "子记录至多命中一条父记录；汇总父表量值时，仍需按父表键去重。",
+      "label": "用户标签所属用户",
+      "source": "physical_fk",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": false
+    },
+    {
+      "relation_id": "DwdCreditApplication_DwdUserRiskLevelHist_at_apply_time",
+      "from_table": "dwd_credit_application",
+      "to_table": "dwd_user_risk_level_hist",
+      "from_column": "user_id",
+      "to_column": "user_id",
+      "join_columns": [
+        {
+          "from_column": "user_id",
+          "to_column": "user_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "temporal_scd2",
+      "fanout_risk": true,
+      "fanout_note": "按用户编号和业务日期关联，取生效日含当天、失效日不含当天的唯一版本。",
+      "label": "授信申请业务时间对应的用户风险拉链",
+      "source": "custom",
+      "time_field": "apply_time",
+      "valid_interval": {
+        "valid_from": "valid_from",
+        "valid_to": "valid_to",
+        "from_inclusive": true,
+        "to_inclusive": false
+      },
+      "nullable": null
+    },
+    {
+      "relation_id": "DwdCreditApplication_DwdUserCityLevelHist_at_apply_time",
+      "from_table": "dwd_credit_application",
+      "to_table": "dwd_user_city_level_hist",
+      "from_column": "user_id",
+      "to_column": "user_id",
+      "join_columns": [
+        {
+          "from_column": "user_id",
+          "to_column": "user_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "temporal_scd2",
+      "fanout_risk": true,
+      "fanout_note": "按用户编号和业务日期关联，取生效日含当天、失效日不含当天的唯一版本。",
+      "label": "授信申请业务时间对应的用户城市拉链",
+      "source": "custom",
+      "time_field": "apply_time",
+      "valid_interval": {
+        "valid_from": "valid_from",
+        "valid_to": "valid_to",
+        "from_inclusive": true,
+        "to_inclusive": false
+      },
+      "nullable": null
+    },
+    {
+      "relation_id": "DwdLoanApplication_DwdUserRiskLevelHist_at_apply_time",
+      "from_table": "dwd_loan_application",
+      "to_table": "dwd_user_risk_level_hist",
+      "from_column": "user_id",
+      "to_column": "user_id",
+      "join_columns": [
+        {
+          "from_column": "user_id",
+          "to_column": "user_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "temporal_scd2",
+      "fanout_risk": true,
+      "fanout_note": "按用户编号和业务日期关联，取生效日含当天、失效日不含当天的唯一版本。",
+      "label": "提交借款申请的业务时间对应的用户风险拉链",
+      "source": "custom",
+      "time_field": "apply_time",
+      "valid_interval": {
+        "valid_from": "valid_from",
+        "valid_to": "valid_to",
+        "from_inclusive": true,
+        "to_inclusive": false
+      },
+      "nullable": null
+    },
+    {
+      "relation_id": "DwdLoanApplication_DwdUserCityLevelHist_at_apply_time",
+      "from_table": "dwd_loan_application",
+      "to_table": "dwd_user_city_level_hist",
+      "from_column": "user_id",
+      "to_column": "user_id",
+      "join_columns": [
+        {
+          "from_column": "user_id",
+          "to_column": "user_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "temporal_scd2",
+      "fanout_risk": true,
+      "fanout_note": "按用户编号和业务日期关联，取生效日含当天、失效日不含当天的唯一版本。",
+      "label": "提交借款申请的业务时间对应的用户城市拉链",
+      "source": "custom",
+      "time_field": "apply_time",
+      "valid_interval": {
+        "valid_from": "valid_from",
+        "valid_to": "valid_to",
+        "from_inclusive": true,
+        "to_inclusive": false
+      },
+      "nullable": null
+    },
+    {
+      "relation_id": "DwdLoanApplication_DwdUserRiskLevelHist_at_disbursement_time",
+      "from_table": "dwd_loan_application",
+      "to_table": "dwd_user_risk_level_hist",
+      "from_column": "user_id",
+      "to_column": "user_id",
+      "join_columns": [
+        {
+          "from_column": "user_id",
+          "to_column": "user_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "temporal_scd2",
+      "fanout_risk": true,
+      "fanout_note": "按用户编号和业务日期关联，取生效日含当天、失效日不含当天的唯一版本。",
+      "label": "成功放款的业务时间对应的用户风险拉链",
+      "source": "custom",
+      "time_field": "disbursement_time",
+      "valid_interval": {
+        "valid_from": "valid_from",
+        "valid_to": "valid_to",
+        "from_inclusive": true,
+        "to_inclusive": false
+      },
+      "nullable": null
+    },
+    {
+      "relation_id": "DwdLoanApplication_DwdUserCityLevelHist_at_disbursement_time",
+      "from_table": "dwd_loan_application",
+      "to_table": "dwd_user_city_level_hist",
+      "from_column": "user_id",
+      "to_column": "user_id",
+      "join_columns": [
+        {
+          "from_column": "user_id",
+          "to_column": "user_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "temporal_scd2",
+      "fanout_risk": true,
+      "fanout_note": "按用户编号和业务日期关联，取生效日含当天、失效日不含当天的唯一版本。",
+      "label": "成功放款的业务时间对应的用户城市拉链",
+      "source": "custom",
+      "time_field": "disbursement_time",
+      "valid_interval": {
+        "valid_from": "valid_from",
+        "valid_to": "valid_to",
+        "from_inclusive": true,
+        "to_inclusive": false
+      },
+      "nullable": null
+    },
+    {
+      "relation_id": "DwdCreditApplication_aggregates_to_DwsLoanSummaryDaily",
+      "from_table": "dwd_credit_application",
+      "to_table": "dws_loan_summary_daily",
+      "from_column": null,
+      "to_column": null,
+      "join_columns": [],
+      "cardinality": "DWS",
+      "relation_kind": "dws_aggregation",
+      "fanout_risk": true,
+      "fanout_note": "先按授信统计日、动作渠道、产品类别、大区汇总，再按同粒度对账，避免把汇总金额回连逐笔后重复加总。",
+      "label": "授信申请汇总至T+1 经营日报",
+      "source": "custom",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": null,
+      "join_grain": "授信统计日、动作渠道、产品类别、大区"
+    },
+    {
+      "relation_id": "DwdLoanApplication_aggregates_to_DwsLoanSummaryDaily",
+      "from_table": "dwd_loan_application",
+      "to_table": "dws_loan_summary_daily",
+      "from_column": null,
+      "to_column": null,
+      "join_columns": [],
+      "cardinality": "DWS",
+      "relation_kind": "dws_aggregation",
+      "fanout_risk": true,
+      "fanout_note": "先按借款统计日、动作渠道、产品类别、大区汇总，再按同粒度对账，避免把汇总金额回连逐笔后重复加总。",
+      "label": "借款申请汇总至T+1 经营日报",
+      "source": "custom",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": null,
+      "join_grain": "借款统计日、动作渠道、产品类别、大区"
+    },
+    {
+      "relation_id": "DwdLoanApplication_aggregates_to_DwsRiskVintageMonthly",
+      "from_table": "dwd_loan_application",
+      "to_table": "dws_risk_vintage_monthly",
+      "from_column": null,
+      "to_column": null,
+      "join_columns": [],
+      "cardinality": "DWS",
+      "relation_kind": "dws_aggregation",
+      "fanout_risk": true,
+      "fanout_note": "先按放款自然月、MOB、产品类别、风险等级汇总，再按同粒度对账，避免把汇总金额回连逐笔后重复加总。",
+      "label": "借款申请汇总至放款批次风险汇总",
+      "source": "custom",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": null,
+      "join_grain": "放款自然月、MOB、产品类别、风险等级"
+    },
+    {
+      "relation_id": "DwdRepaySchedule_aggregates_to_DwsRiskVintageMonthly",
+      "from_table": "dwd_repay_schedule",
+      "to_table": "dws_risk_vintage_monthly",
+      "from_column": null,
+      "to_column": null,
+      "join_columns": [],
+      "cardinality": "DWS",
+      "relation_kind": "dws_aggregation",
+      "fanout_risk": true,
+      "fanout_note": "先按所属借款的放款自然月、MOB、产品类别、风险等级汇总，再按同粒度对账，避免把汇总金额回连逐笔后重复加总。",
+      "label": "还款计划汇总至放款批次风险汇总",
+      "source": "custom",
+      "time_field": null,
+      "valid_interval": null,
+      "nullable": null,
+      "join_grain": "所属借款的放款自然月、MOB、产品类别、风险等级"
+    }
+  ],
+  "version": 1,
+  "revision": 1,
+  "updated_at": "2026-12-26T18:38:25+00:00"
+}

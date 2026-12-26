@@ -1,0 +1,776 @@
+{
+  "total_metrics": 95,
+  "phase1_metrics": 66,
+  "matched_count": 95,
+  "mismatched_count": 0,
+  "mismatches": [],
+  "errors": [],
+  "parameters": {
+    "as_of": "2027-01-15",
+    "period_start": "2025-01-01",
+    "period_end": "2026-12-31"
+  },
+  "comparisons": [
+    {
+      "metric_id": "user_reg_cnt",
+      "name": "注册用户数",
+      "phase1": true,
+      "compiled_value": 6000,
+      "reference_value": 6000,
+      "matched": true
+    },
+    {
+      "metric_id": "mkt_ad_impression_cnt",
+      "name": "投放总曝光",
+      "phase1": false,
+      "compiled_value": 3982882,
+      "reference_value": 3982882,
+      "matched": true
+    },
+    {
+      "metric_id": "mkt_ad_click_cnt",
+      "name": "投放总点击",
+      "phase1": false,
+      "compiled_value": 279566,
+      "reference_value": 279566,
+      "matched": true
+    },
+    {
+      "metric_id": "mkt_ad_click_rate",
+      "name": "投放点击率",
+      "phase1": false,
+      "compiled_value": 0.07019188617689402,
+      "reference_value": 0.07019188617689402,
+      "matched": true
+    },
+    {
+      "metric_id": "mkt_acq_cost_amt",
+      "name": "广告与渠道总花费",
+      "phase1": false,
+      "compiled_value": 4365566.92,
+      "reference_value": 4365566.92,
+      "matched": true
+    },
+    {
+      "metric_id": "mkt_ad_reg_user_cnt",
+      "name": "投放归因注册用户数",
+      "phase1": false,
+      "compiled_value": 6000,
+      "reference_value": 6000,
+      "matched": true
+    },
+    {
+      "metric_id": "mkt_reg_cost_avg_amt",
+      "name": "每新注册用户获客成本",
+      "phase1": false,
+      "compiled_value": 727.59,
+      "reference_value": 727.59,
+      "matched": true
+    },
+    {
+      "metric_id": "mkt_coupon_grant_cnt",
+      "name": "发放优惠券数",
+      "phase1": false,
+      "compiled_value": 9000,
+      "reference_value": 9000,
+      "matched": true
+    },
+    {
+      "metric_id": "mkt_coupon_redeem_cnt",
+      "name": "核销优惠券数",
+      "phase1": false,
+      "compiled_value": 657,
+      "reference_value": 657,
+      "matched": true
+    },
+    {
+      "metric_id": "mkt_coupon_redeem_rate",
+      "name": "优惠券核销率",
+      "phase1": false,
+      "compiled_value": 0.073,
+      "reference_value": 0.073,
+      "matched": true
+    },
+    {
+      "metric_id": "mkt_campaign_loan_suc_user_cnt",
+      "name": "活动归因放款用户数",
+      "phase1": true,
+      "compiled_value": 765,
+      "reference_value": 765,
+      "matched": true
+    },
+    {
+      "metric_id": "credit_to_loan_user_rate",
+      "name": "授信到放款转化率（用户口径）",
+      "phase1": true,
+      "compiled_value": 0.923863162286191,
+      "reference_value": 0.923863162286191,
+      "matched": true
+    },
+    {
+      "metric_id": "credit_apply_user_cnt",
+      "name": "申请授信用户数",
+      "phase1": true,
+      "compiled_value": 5200,
+      "reference_value": 5200,
+      "matched": true
+    },
+    {
+      "metric_id": "credit_audit_user_cnt",
+      "name": "授信审批用户数",
+      "phase1": true,
+      "compiled_value": 5040,
+      "reference_value": 5040,
+      "matched": true
+    },
+    {
+      "metric_id": "credit_suc_user_cnt",
+      "name": "授信通过用户数",
+      "phase1": true,
+      "compiled_value": 4794,
+      "reference_value": 4794,
+      "matched": true
+    },
+    {
+      "metric_id": "credit_audit_user_rate",
+      "name": "授信审核率（用户）",
+      "phase1": true,
+      "compiled_value": 0.9692307692307692,
+      "reference_value": 0.9692307692307692,
+      "matched": true
+    },
+    {
+      "metric_id": "credit_audit_suc_user_rate",
+      "name": "授信审批通过率（用户）",
+      "phase1": true,
+      "compiled_value": 0.9511904761904761,
+      "reference_value": 0.9511904761904761,
+      "matched": true
+    },
+    {
+      "metric_id": "credit_suc_user_rate",
+      "name": "授信通过率（用户）",
+      "phase1": true,
+      "compiled_value": 0.921923076923077,
+      "reference_value": 0.921923076923077,
+      "matched": true
+    },
+    {
+      "metric_id": "credit_apply_order_cnt",
+      "name": "授信申请量",
+      "phase1": true,
+      "compiled_value": 14062,
+      "reference_value": 14062,
+      "matched": true
+    },
+    {
+      "metric_id": "credit_audit_order_cnt",
+      "name": "已审批授信笔数",
+      "phase1": true,
+      "compiled_value": 13474,
+      "reference_value": 13474,
+      "matched": true
+    },
+    {
+      "metric_id": "credit_suc_order_cnt",
+      "name": "获批授信笔数",
+      "phase1": true,
+      "compiled_value": 11049,
+      "reference_value": 11049,
+      "matched": true
+    },
+    {
+      "metric_id": "credit_audit_order_rate",
+      "name": "授信审核率（订单）",
+      "phase1": true,
+      "compiled_value": 0.9581851799175082,
+      "reference_value": 0.9581851799175082,
+      "matched": true
+    },
+    {
+      "metric_id": "credit_audit_suc_order_rate",
+      "name": "授信审批通过率（订单）",
+      "phase1": true,
+      "compiled_value": 0.8200237494433724,
+      "reference_value": 0.8200237494433724,
+      "matched": true
+    },
+    {
+      "metric_id": "credit_suc_order_rate",
+      "name": "授信通过率（订单）",
+      "phase1": true,
+      "compiled_value": 0.7857346038970274,
+      "reference_value": 0.7857346038970274,
+      "matched": true
+    },
+    {
+      "metric_id": "credit_suc_amt",
+      "name": "授信通过金额",
+      "phase1": true,
+      "compiled_value": 155333900.0,
+      "reference_value": 155333900.0,
+      "matched": true
+    },
+    {
+      "metric_id": "credit_avg_amt",
+      "name": "授信件均",
+      "phase1": true,
+      "compiled_value": 14058.64,
+      "reference_value": 14058.64,
+      "matched": true
+    },
+    {
+      "metric_id": "credit_to_loan_order_rate",
+      "name": "授信到放款转化率（进件口径）",
+      "phase1": true,
+      "compiled_value": 0.7765408634265545,
+      "reference_value": 0.7765408634265545,
+      "matched": true
+    },
+    {
+      "metric_id": "credit_high_risk_apply_rate",
+      "name": "授信进件高风险占比（申请时点）",
+      "phase1": true,
+      "compiled_value": 0.42305504195704735,
+      "reference_value": 0.42305504195704735,
+      "matched": true
+    },
+    {
+      "metric_id": "credit_high_risk_curr_rate",
+      "name": "授信进件高风险占比（当前等级）",
+      "phase1": true,
+      "compiled_value": 0.4606030436637747,
+      "reference_value": 0.4606030436637747,
+      "matched": true
+    },
+    {
+      "metric_id": "loan_apply_user_cnt",
+      "name": "申请借款用户数",
+      "phase1": true,
+      "compiled_value": 4658,
+      "reference_value": 4658,
+      "matched": true
+    },
+    {
+      "metric_id": "loan_audit_user_cnt",
+      "name": "借款审批用户数",
+      "phase1": true,
+      "compiled_value": 4545,
+      "reference_value": 4545,
+      "matched": true
+    },
+    {
+      "metric_id": "loan_audit_suc_user_cnt",
+      "name": "借款审批通过用户数",
+      "phase1": true,
+      "compiled_value": 4503,
+      "reference_value": 4503,
+      "matched": true
+    },
+    {
+      "metric_id": "loan_suc_user_cnt",
+      "name": "放款成功用户数",
+      "phase1": true,
+      "compiled_value": 4429,
+      "reference_value": 4429,
+      "matched": true
+    },
+    {
+      "metric_id": "loan_audit_user_rate",
+      "name": "借款审核率（用户）",
+      "phase1": true,
+      "compiled_value": 0.9757406612279949,
+      "reference_value": 0.9757406612279949,
+      "matched": true
+    },
+    {
+      "metric_id": "loan_audit_suc_user_rate",
+      "name": "借款审核通过率（用户）",
+      "phase1": true,
+      "compiled_value": 0.9907590759075907,
+      "reference_value": 0.9907590759075907,
+      "matched": true
+    },
+    {
+      "metric_id": "loan_suc_user_rate",
+      "name": "借款通过率（用户）",
+      "phase1": true,
+      "compiled_value": 0.950837269214255,
+      "reference_value": 0.950837269214255,
+      "matched": true
+    },
+    {
+      "metric_id": "loan_apply_order_cnt",
+      "name": "借款申请量",
+      "phase1": true,
+      "compiled_value": 12271,
+      "reference_value": 12271,
+      "matched": true
+    },
+    {
+      "metric_id": "loan_audit_order_cnt",
+      "name": "借款审批订单数",
+      "phase1": true,
+      "compiled_value": 11740,
+      "reference_value": 11740,
+      "matched": true
+    },
+    {
+      "metric_id": "loan_audit_suc_order_cnt",
+      "name": "借款审批通过订单数",
+      "phase1": true,
+      "compiled_value": 11196,
+      "reference_value": 11196,
+      "matched": true
+    },
+    {
+      "metric_id": "loan_suc_order_cnt",
+      "name": "成功放款笔数",
+      "phase1": true,
+      "compiled_value": 10408,
+      "reference_value": 10408,
+      "matched": true
+    },
+    {
+      "metric_id": "loan_audit_order_rate",
+      "name": "借款审核率（订单）",
+      "phase1": true,
+      "compiled_value": 0.9567272430934725,
+      "reference_value": 0.9567272430934725,
+      "matched": true
+    },
+    {
+      "metric_id": "loan_audit_suc_order_rate",
+      "name": "借款审核通过率（订单）",
+      "phase1": true,
+      "compiled_value": 0.9536626916524702,
+      "reference_value": 0.9536626916524702,
+      "matched": true
+    },
+    {
+      "metric_id": "loan_suc_order_rate",
+      "name": "放款通过率（订单）",
+      "phase1": true,
+      "compiled_value": 0.8481786325482846,
+      "reference_value": 0.8481786325482846,
+      "matched": true
+    },
+    {
+      "metric_id": "loan_suc_amt",
+      "name": "放款本金",
+      "phase1": true,
+      "compiled_value": 64752500.0,
+      "reference_value": 64752500.0,
+      "matched": true
+    },
+    {
+      "metric_id": "loan_net_arrival_amt",
+      "name": "净到账金额",
+      "phase1": true,
+      "compiled_value": 64201354.55,
+      "reference_value": 64201354.55,
+      "matched": true
+    },
+    {
+      "metric_id": "loan_avg_amt",
+      "name": "平均单笔放款本金",
+      "phase1": true,
+      "compiled_value": 6221.42,
+      "reference_value": 6221.42,
+      "matched": true
+    },
+    {
+      "metric_id": "loan_first_user_cnt",
+      "name": "首借用户数",
+      "phase1": true,
+      "compiled_value": 4429,
+      "reference_value": 4429,
+      "matched": true
+    },
+    {
+      "metric_id": "risk_open_principal_amt",
+      "name": "在贷本金余额",
+      "phase1": true,
+      "compiled_value": 10862649.17,
+      "reference_value": 10862649.17,
+      "matched": true
+    },
+    {
+      "metric_id": "risk_overdue_principal_amt",
+      "name": "逾期本金余额",
+      "phase1": true,
+      "compiled_value": 2936230.76,
+      "reference_value": 2936230.76,
+      "matched": true
+    },
+    {
+      "metric_id": "risk_m1_overdue_amt",
+      "name": "M1+ 未偿逾期本金",
+      "phase1": true,
+      "compiled_value": 2824587.48,
+      "reference_value": 2824587.48,
+      "matched": true
+    },
+    {
+      "metric_id": "risk_m3_overdue_amt",
+      "name": "M3+ 未偿逾期本金",
+      "phase1": true,
+      "compiled_value": 2271864.85,
+      "reference_value": 2271864.85,
+      "matched": true
+    },
+    {
+      "metric_id": "risk_m1_amt_rate",
+      "name": "M1+ 逾期率（金额）",
+      "phase1": true,
+      "compiled_value": 0.26002749750961535,
+      "reference_value": 0.26002749750961535,
+      "matched": true
+    },
+    {
+      "metric_id": "risk_m1_order_rate",
+      "name": "M1+ 逾期率（借款笔数）",
+      "phase1": true,
+      "compiled_value": 0.4828425407641762,
+      "reference_value": 0.4828425407641762,
+      "matched": true
+    },
+    {
+      "metric_id": "risk_m3_amt_rate",
+      "name": "M3+ 逾期率（金额）",
+      "phase1": true,
+      "compiled_value": 0.20914463999024652,
+      "reference_value": 0.20914463999024652,
+      "matched": true
+    },
+    {
+      "metric_id": "risk_m3_order_rate",
+      "name": "M3+ 逾期率（借款笔数）",
+      "phase1": true,
+      "compiled_value": 0.41859333171087854,
+      "reference_value": 0.41859333171087854,
+      "matched": true
+    },
+    {
+      "metric_id": "risk_fpd7_order_rate",
+      "name": "FPD7 首逾率（笔数）",
+      "phase1": true,
+      "compiled_value": 0.163441905687895,
+      "reference_value": 0.163441905687895,
+      "matched": true
+    },
+    {
+      "metric_id": "risk_fpd30_amt_rate",
+      "name": "FPD30 首逾率（放款金额）",
+      "phase1": true,
+      "compiled_value": 0.07492808256313108,
+      "reference_value": 0.07492808256313108,
+      "matched": true
+    },
+    {
+      "metric_id": "risk_ever_overdue_order_rate",
+      "name": "历史曾逾期率",
+      "phase1": true,
+      "compiled_value": 0.6192229435132255,
+      "reference_value": 0.6192229435132255,
+      "matched": true
+    },
+    {
+      "metric_id": "risk_roll_m0_m1_rate",
+      "name": "M0 → M1 月度迁徙率",
+      "phase1": true,
+      "compiled_value": 0.03909982611044519,
+      "reference_value": 0.03909982611044519,
+      "matched": true
+    },
+    {
+      "metric_id": "risk_roll_m1_m2_rate",
+      "name": "M1 → M2 月度迁徙率",
+      "phase1": true,
+      "compiled_value": 0.8429276315789473,
+      "reference_value": 0.8429276315789473,
+      "matched": true
+    },
+    {
+      "metric_id": "risk_vintage_mob3_m1_amt",
+      "name": "MOB3 M1+ 逾期本金",
+      "phase1": false,
+      "compiled_value": 1296016.28,
+      "reference_value": 1296016.28,
+      "matched": true
+    },
+    {
+      "metric_id": "risk_vintage_mob3_loan_amt",
+      "name": "MOB3 放款本金",
+      "phase1": false,
+      "compiled_value": 59325100.0,
+      "reference_value": 59325100.0,
+      "matched": true
+    },
+    {
+      "metric_id": "risk_vintage_mob3_m1_rate",
+      "name": "Vintage MOB3 M1+ 本金率",
+      "phase1": false,
+      "compiled_value": 0.021846002450901895,
+      "reference_value": 0.021846002450901895,
+      "matched": true
+    },
+    {
+      "metric_id": "risk_vintage_mob6_m1_amt",
+      "name": "MOB6 M1+ 逾期本金",
+      "phase1": false,
+      "compiled_value": 2183509.44,
+      "reference_value": 2183509.44,
+      "matched": true
+    },
+    {
+      "metric_id": "risk_vintage_mob6_loan_amt",
+      "name": "MOB6 放款本金",
+      "phase1": false,
+      "compiled_value": 51268400.0,
+      "reference_value": 51268400.0,
+      "matched": true
+    },
+    {
+      "metric_id": "risk_vintage_mob6_m1_rate",
+      "name": "Vintage MOB6 M1+ 本金率",
+      "phase1": false,
+      "compiled_value": 0.04258977147716722,
+      "reference_value": 0.04258977147716722,
+      "matched": true
+    },
+    {
+      "metric_id": "repay_principal_amt",
+      "name": "已收回本金",
+      "phase1": true,
+      "compiled_value": 53889850.83,
+      "reference_value": 53889850.83,
+      "matched": true
+    },
+    {
+      "metric_id": "repay_ontime_inst_cnt",
+      "name": "按时还清分期数",
+      "phase1": true,
+      "compiled_value": 54198,
+      "reference_value": 54198,
+      "matched": true
+    },
+    {
+      "metric_id": "repay_due_inst_cnt",
+      "name": "已到期分期总数",
+      "phase1": true,
+      "compiled_value": 67731,
+      "reference_value": 67731,
+      "matched": true
+    },
+    {
+      "metric_id": "repay_ontime_inst_rate",
+      "name": "到期分期按时还清率",
+      "phase1": true,
+      "compiled_value": 0.800194888603446,
+      "reference_value": 0.800194888603446,
+      "matched": true
+    },
+    {
+      "metric_id": "repay_early_settle_order_rate",
+      "name": "提前结清率",
+      "phase1": false,
+      "compiled_value": 0.12129934210526316,
+      "reference_value": 0.12129934210526316,
+      "matched": true
+    },
+    {
+      "metric_id": "repay_early_settle_amt",
+      "name": "提前结清金额",
+      "phase1": false,
+      "compiled_value": 3366524.95,
+      "reference_value": 3366524.95,
+      "matched": true
+    },
+    {
+      "metric_id": "repay_extension_order_rate",
+      "name": "展期率",
+      "phase1": false,
+      "compiled_value": 0.07216609303874764,
+      "reference_value": 0.07216609303874764,
+      "matched": true
+    },
+    {
+      "metric_id": "repay_extension_amt",
+      "name": "展期金额",
+      "phase1": false,
+      "compiled_value": 1911352.96,
+      "reference_value": 1911352.96,
+      "matched": true
+    },
+    {
+      "metric_id": "coll_entry_principal_amt",
+      "name": "入催本金",
+      "phase1": true,
+      "compiled_value": 4593848.16,
+      "reference_value": 4593848.16,
+      "matched": true
+    },
+    {
+      "metric_id": "coll_recovered_principal_amt",
+      "name": "催回本金",
+      "phase1": true,
+      "compiled_value": 2038779.78,
+      "reference_value": 2038779.78,
+      "matched": true
+    },
+    {
+      "metric_id": "coll_recovery_amt_rate",
+      "name": "催回率（金额）",
+      "phase1": true,
+      "compiled_value": 0.4438065232003663,
+      "reference_value": 0.4438065232003663,
+      "matched": true
+    },
+    {
+      "metric_id": "coll_recovered_case_cnt",
+      "name": "全额催回结案数",
+      "phase1": true,
+      "compiled_value": 1900,
+      "reference_value": 1900,
+      "matched": true
+    },
+    {
+      "metric_id": "coll_entry_case_cnt",
+      "name": "入催总案件数",
+      "phase1": true,
+      "compiled_value": 5403,
+      "reference_value": 5403,
+      "matched": true
+    },
+    {
+      "metric_id": "coll_recovery_case_rate",
+      "name": "催回率（案件数）",
+      "phase1": true,
+      "compiled_value": 0.3516564871367759,
+      "reference_value": 0.3516564871367759,
+      "matched": true
+    },
+    {
+      "metric_id": "coll_entry_order_rate",
+      "name": "借款入催率",
+      "phase1": true,
+      "compiled_value": 0.20619170470331416,
+      "reference_value": 0.20619170470331416,
+      "matched": true
+    },
+    {
+      "metric_id": "coll_ptp_kept_cnt",
+      "name": "足额履约 PTP 数",
+      "phase1": false,
+      "compiled_value": 1469,
+      "reference_value": 1469,
+      "matched": true
+    },
+    {
+      "metric_id": "coll_ptp_mature_cnt",
+      "name": "到期已定果 PTP 总数",
+      "phase1": false,
+      "compiled_value": 4074,
+      "reference_value": 4074,
+      "matched": true
+    },
+    {
+      "metric_id": "coll_ptp_kept_rate",
+      "name": "PTP 履约率",
+      "phase1": false,
+      "compiled_value": 0.3605792832596956,
+      "reference_value": 0.3605792832596956,
+      "matched": true
+    },
+    {
+      "metric_id": "coll_call_connected_cnt",
+      "name": "电话外呼接通次数",
+      "phase1": false,
+      "compiled_value": 9785,
+      "reference_value": 9785,
+      "matched": true
+    },
+    {
+      "metric_id": "coll_call_completed_cnt",
+      "name": "已执行电话外呼总次数",
+      "phase1": false,
+      "compiled_value": 17308,
+      "reference_value": 17308,
+      "matched": true
+    },
+    {
+      "metric_id": "coll_call_connect_rate",
+      "name": "催收外呼接通率",
+      "phase1": false,
+      "compiled_value": 0.5653455049688005,
+      "reference_value": 0.5653455049688005,
+      "matched": true
+    },
+    {
+      "metric_id": "rev_loan_weighted_rate_amt",
+      "name": "放款本金乘年化利率合计",
+      "phase1": true,
+      "compiled_value": 9616632.2,
+      "reference_value": 9616632.2,
+      "matched": true
+    },
+    {
+      "metric_id": "rev_loan_weighted_annual_rate",
+      "name": "放款加权平均年化利率",
+      "phase1": true,
+      "compiled_value": 0.1485136820972163,
+      "reference_value": 0.1485136820972163,
+      "matched": true
+    },
+    {
+      "metric_id": "rev_upfront_fee_amt",
+      "name": "放款实收前置费",
+      "phase1": true,
+      "compiled_value": 551145.45,
+      "reference_value": 551145.45,
+      "matched": true
+    },
+    {
+      "metric_id": "rev_repay_charge_amt",
+      "name": "还款实收利息费用及罚息",
+      "phase1": true,
+      "compiled_value": 3377737.76,
+      "reference_value": 3377737.76,
+      "matched": true
+    },
+    {
+      "metric_id": "rev_settle_penalty_amt",
+      "name": "提前结清实收违约金",
+      "phase1": false,
+      "compiled_value": 44249.09,
+      "reference_value": 44249.09,
+      "matched": true
+    },
+    {
+      "metric_id": "rev_coupon_subsidy_amt",
+      "name": "核销补贴金额",
+      "phase1": false,
+      "compiled_value": 26678.11,
+      "reference_value": 26678.11,
+      "matched": true
+    },
+    {
+      "metric_id": "rev_all_in_charge_rate",
+      "name": "综合费率（实收）",
+      "phase1": false,
+      "compiled_value": 0.06094674630323153,
+      "reference_value": 0.06094674630323153,
+      "matched": true
+    },
+    {
+      "metric_id": "rev_coupon_subsidy_rate",
+      "name": "优惠券补贴率",
+      "phase1": false,
+      "compiled_value": 0.00041200123547353385,
+      "reference_value": 0.00041200123547353385,
+      "matched": true
+    }
+  ],
+  "ok": true
+}

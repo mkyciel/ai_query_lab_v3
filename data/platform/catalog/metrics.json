@@ -1,0 +1,3209 @@
+{
+  "version": 1,
+  "business_period": {
+    "start_date": "2025-01-01",
+    "end_date": "2026-12-31"
+  },
+  "domains": [
+    "获客营销",
+    "授信准入",
+    "放款规模",
+    "存量与资产质量",
+    "账龄迁徙",
+    "还款结清展期",
+    "催收作业",
+    "收益与定价"
+  ],
+  "conflict_groups": {
+    "delinquency_grain": "资金财务按未偿分期本金，资产风控按在贷借款笔数",
+    "first_payment_default": "资金财务按 FPD30 放款金额，资产风控按 FPD7 借款笔数",
+    "conversion_grain": "增长运营按用户去重，授信风控按获批授信申请笔数",
+    "collection_recovery_grain": "资金财务按催回本金，催收运营按全额催回案件数",
+    "customer_risk_asof": "授信风控按申请日风险拉链，客户运营按快照日最新等级",
+    "credit_audit_grain": "授信审核率按完成审批的用户数或订单数除以授信申请规模",
+    "credit_approval_grain": "授信审批通过率按获批用户数或订单数除以已审批规模",
+    "credit_pass_grain": "授信通过率按获批用户数或订单数除以授信申请规模",
+    "loan_audit_grain": "借款审核率按完成审批的用户数或订单数除以借款申请规模",
+    "loan_approval_grain": "借款审核通过率按审批通过的用户数或订单数除以已审批规模",
+    "loan_pass_grain": "借款或放款通过率按放款成功的用户数或订单数除以借款申请规模"
+  },
+  "revision": 1,
+  "updated_at": "2026-12-26T18:38:25+00:00",
+  "metrics": [
+    {
+      "metric_id": "user_reg_cnt",
+      "name": "注册用户数",
+      "department_owner": "增长运营",
+      "unit": "人",
+      "business_definition": "以注册时间归属，一位用户计一次。",
+      "default_time_field": "dwd_user_info.register_time",
+      "metric_type": "atomic",
+      "aliases": [
+        "注册量",
+        "拉新人数",
+        "注册入口新增人数"
+      ],
+      "domain": "获客营销",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_user_info"
+      ],
+      "conflict_group": null,
+      "aggregation": "COUNT",
+      "base_where": [],
+      "measure_expr": "*",
+      "source_table": "dwd_user_info",
+      "compiled_sql": "SELECT COUNT(*) AS val FROM \"dwd_user_info\"",
+      "last_preview_value": 6000,
+      "sql_tables": [
+        "dwd_user_info"
+      ],
+      "calculation_notes": "重复登录、后续授信及借款均不增加注册人数。",
+      "as_of_mode": "point_in_time"
+    },
+    {
+      "metric_id": "mkt_ad_impression_cnt",
+      "name": "投放总曝光",
+      "department_owner": "增长运营",
+      "unit": "次",
+      "business_definition": "按投放统计日加总广告曝光次数。",
+      "default_time_field": "dws_mkt_channel_cost_daily.stat_date",
+      "metric_type": "atomic",
+      "aliases": [
+        "投放曝光次数",
+        "广告曝光量"
+      ],
+      "domain": "获客营销",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dws_mkt_channel_cost_daily"
+      ],
+      "conflict_group": null,
+      "aggregation": "SUM",
+      "base_where": [],
+      "measure_expr": "impressions",
+      "source_table": "dws_mkt_channel_cost_daily",
+      "compiled_sql": "SELECT SUM(impressions) AS val FROM \"dws_mkt_channel_cost_daily\"",
+      "last_preview_value": 3982882,
+      "sql_tables": [
+        "dws_mkt_channel_cost_daily"
+      ],
+      "calculation_notes": "投放规模按曝光次数累计，同一用户可能贡献多次曝光。",
+      "as_of_mode": "point_in_time"
+    },
+    {
+      "metric_id": "mkt_ad_click_cnt",
+      "name": "投放总点击",
+      "department_owner": "增长运营",
+      "unit": "次",
+      "business_definition": "按投放统计日加总广告点击次数。",
+      "default_time_field": "dws_mkt_channel_cost_daily.stat_date",
+      "metric_type": "atomic",
+      "aliases": [
+        "投放点击次数",
+        "广告点击量"
+      ],
+      "domain": "获客营销",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dws_mkt_channel_cost_daily"
+      ],
+      "conflict_group": null,
+      "aggregation": "SUM",
+      "base_where": [],
+      "measure_expr": "clicks",
+      "source_table": "dws_mkt_channel_cost_daily",
+      "compiled_sql": "SELECT SUM(clicks) AS val FROM \"dws_mkt_channel_cost_daily\"",
+      "last_preview_value": 279566,
+      "sql_tables": [
+        "dws_mkt_channel_cost_daily"
+      ],
+      "calculation_notes": "投放规模按点击次数累计，与去重点击用户数区分。",
+      "as_of_mode": "point_in_time"
+    },
+    {
+      "metric_id": "mkt_ad_click_rate",
+      "name": "投放点击率",
+      "department_owner": "增长运营",
+      "unit": "%",
+      "business_definition": "按日和注册渠道加总投放点击数，再除以总曝光数。",
+      "default_time_field": "dws_mkt_channel_cost_daily.stat_date",
+      "metric_type": "composite",
+      "aliases": [
+        "CTR",
+        "广告点击率",
+        "曝光点击比"
+      ],
+      "domain": "获客营销",
+      "answer_type": "scalar_rate",
+      "primary_tables": [
+        "dws_mkt_channel_cost_daily"
+      ],
+      "conflict_group": null,
+      "compose_mode": "ratio",
+      "denominator_id": "mkt_ad_impression_cnt",
+      "depends_on": [
+        "mkt_ad_click_cnt",
+        "mkt_ad_impression_cnt"
+      ],
+      "numerator_id": "mkt_ad_click_cnt",
+      "compiled_sql": "WITH _num(val) AS (\nSELECT SUM(clicks) AS val FROM \"dws_mkt_channel_cost_daily\"\n), _den(val) AS (\nSELECT SUM(impressions) AS val FROM \"dws_mkt_channel_cost_daily\"\n)\nSELECT 1.0 * (SELECT val FROM _num) / NULLIF((SELECT val FROM _den), 0) AS val",
+      "last_preview_value": 0.07019188617689402,
+      "sql_tables": [
+        "dws_mkt_channel_cost_daily"
+      ],
+      "calculation_notes": "跨投放日或渠道比较时，先分别加总曝光和点击，再求总量之比。",
+      "as_of_mode": "point_in_time"
+    },
+    {
+      "metric_id": "mkt_acq_cost_amt",
+      "name": "广告与渠道总花费",
+      "department_owner": "增长运营",
+      "unit": "元",
+      "business_definition": "按注册归因渠道和统计日加总广告费与渠道费。",
+      "default_time_field": "dws_mkt_channel_cost_daily.stat_date",
+      "metric_type": "atomic",
+      "aliases": [
+        "广告与渠道支出",
+        "投放总成本"
+      ],
+      "domain": "获客营销",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dws_mkt_channel_cost_daily"
+      ],
+      "conflict_group": null,
+      "aggregation": "SUM",
+      "base_where": [],
+      "measure_expr": "total_cost",
+      "source_table": "dws_mkt_channel_cost_daily",
+      "compiled_sql": "SELECT SUM(total_cost) AS val FROM \"dws_mkt_channel_cost_daily\"",
+      "last_preview_value": 4365566.92,
+      "sql_tables": [
+        "dws_mkt_channel_cost_daily"
+      ],
+      "calculation_notes": "费用按日投放归因统计，活动维表累计值不能拆分为期间费用。",
+      "as_of_mode": "point_in_time"
+    },
+    {
+      "metric_id": "mkt_ad_reg_user_cnt",
+      "name": "投放归因注册用户数",
+      "department_owner": "增长运营",
+      "unit": "人",
+      "business_definition": "按日期及注册归因渠道加总已去重的注册人数。",
+      "default_time_field": "dws_mkt_channel_cost_daily.stat_date",
+      "metric_type": "atomic",
+      "aliases": [
+        "归因注册人数",
+        "投放归因拉新人数"
+      ],
+      "domain": "获客营销",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dws_mkt_channel_cost_daily"
+      ],
+      "conflict_group": null,
+      "aggregation": "SUM",
+      "base_where": [],
+      "measure_expr": "registered_users",
+      "source_table": "dws_mkt_channel_cost_daily",
+      "compiled_sql": "SELECT SUM(registered_users) AS val FROM \"dws_mkt_channel_cost_daily\"",
+      "last_preview_value": 6000,
+      "sql_tables": [
+        "dws_mkt_channel_cost_daily"
+      ],
+      "calculation_notes": "按日及注册归因渠道使用已去重汇总。涉及跨组人级核对时回到注册明细。",
+      "as_of_mode": "point_in_time"
+    },
+    {
+      "metric_id": "mkt_reg_cost_avg_amt",
+      "name": "每新注册用户获客成本",
+      "department_owner": "增长运营",
+      "unit": "元/人",
+      "business_definition": "广告费和渠道费合计除以去重注册用户数，按注册归因渠道统计。",
+      "default_time_field": "dws_mkt_channel_cost_daily.stat_date",
+      "metric_type": "composite",
+      "aliases": [
+        "CAC",
+        "获客费用",
+        "注册成本",
+        "注册获客成本"
+      ],
+      "domain": "获客营销",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dws_mkt_channel_cost_daily"
+      ],
+      "conflict_group": null,
+      "compose_mode": "formula",
+      "depends_on": [
+        "mkt_acq_cost_amt",
+        "mkt_ad_reg_user_cnt"
+      ],
+      "formula": "ROUND(1.0 * {mkt_acq_cost_amt} / NULLIF({mkt_ad_reg_user_cnt}, 0), 2)",
+      "compiled_sql": "WITH _ref_0(val) AS (\nSELECT SUM(total_cost) AS val FROM \"dws_mkt_channel_cost_daily\"\n), _ref_1(val) AS (\nSELECT SUM(registered_users) AS val FROM \"dws_mkt_channel_cost_daily\"\n)\nSELECT ROUND ( 1.0 * CAST((SELECT val FROM _ref_0) AS REAL) / NULLIF ( CAST((SELECT val FROM _ref_1) AS REAL) , 0 ) , 2 ) AS val",
+      "last_preview_value": 727.59,
+      "sql_tables": [
+        "dws_mkt_channel_cost_daily"
+      ],
+      "calculation_notes": "仅含广告费的获客口径应单列，避免与含渠道费的全成本比较。",
+      "as_of_mode": "point_in_time"
+    },
+    {
+      "metric_id": "mkt_coupon_grant_cnt",
+      "name": "发放优惠券数",
+      "department_owner": "增长运营",
+      "unit": "张",
+      "business_definition": "统计所有发放记录，包括尚未领取的券。",
+      "default_time_field": "dwd_mkt_coupon_grant.grant_time",
+      "metric_type": "atomic",
+      "aliases": [
+        "发券量",
+        "发券张数"
+      ],
+      "domain": "获客营销",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_mkt_coupon_grant"
+      ],
+      "conflict_group": null,
+      "aggregation": "COUNT",
+      "base_where": [],
+      "measure_expr": "*",
+      "source_table": "dwd_mkt_coupon_grant",
+      "compiled_sql": "SELECT COUNT(*) AS val FROM \"dwd_mkt_coupon_grant\"",
+      "last_preview_value": 9000,
+      "sql_tables": [
+        "dwd_mkt_coupon_grant"
+      ],
+      "calculation_notes": "以发放记录为粒度，未领取券也计一张。",
+      "as_of_mode": "point_in_time"
+    },
+    {
+      "metric_id": "mkt_coupon_redeem_cnt",
+      "name": "核销优惠券数",
+      "department_owner": "增长运营",
+      "unit": "张",
+      "business_definition": "按发放时间归属，统计已核销的券数。",
+      "default_time_field": "dwd_mkt_coupon_grant.grant_time",
+      "metric_type": "atomic",
+      "aliases": [
+        "用券张数",
+        "发券批次核销量"
+      ],
+      "domain": "获客营销",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_mkt_coupon_grant"
+      ],
+      "conflict_group": null,
+      "aggregation": "COUNT",
+      "base_where": [
+        "coupon_status = 'redeemed'"
+      ],
+      "measure_expr": "*",
+      "source_table": "dwd_mkt_coupon_grant",
+      "compiled_sql": "SELECT COUNT(*) AS val FROM \"dwd_mkt_coupon_grant\" WHERE (coupon_status = 'redeemed')",
+      "last_preview_value": 657,
+      "sql_tables": [
+        "dwd_mkt_coupon_grant"
+      ],
+      "calculation_notes": "按发券批次观察核销结果。核销发生期的补贴金额另按核销时间统计。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "mkt_coupon_redeem_rate",
+      "name": "优惠券核销率",
+      "department_owner": "增长运营",
+      "unit": "%",
+      "business_definition": "按优惠券发放时间归属。已核销券数除以全部已发放券数，含未领取券。",
+      "default_time_field": "dwd_mkt_coupon_grant.grant_time",
+      "metric_type": "composite",
+      "aliases": [
+        "用券率",
+        "优惠券核销比例",
+        "发券核销率"
+      ],
+      "domain": "获客营销",
+      "answer_type": "scalar_rate",
+      "primary_tables": [
+        "dwd_mkt_coupon_grant"
+      ],
+      "conflict_group": null,
+      "compose_mode": "ratio",
+      "denominator_id": "mkt_coupon_grant_cnt",
+      "depends_on": [
+        "mkt_coupon_redeem_cnt",
+        "mkt_coupon_grant_cnt"
+      ],
+      "numerator_id": "mkt_coupon_redeem_cnt",
+      "compiled_sql": "WITH _num(val) AS (\nSELECT COUNT(*) AS val FROM \"dwd_mkt_coupon_grant\" WHERE (coupon_status = 'redeemed')\n), _den(val) AS (\nSELECT COUNT(*) AS val FROM \"dwd_mkt_coupon_grant\"\n)\nSELECT 1.0 * (SELECT val FROM _num) / NULLIF((SELECT val FROM _den), 0) AS val",
+      "last_preview_value": 0.073,
+      "sql_tables": [
+        "dwd_mkt_coupon_grant"
+      ],
+      "calculation_notes": "按发放时间划批，全部已发券作分母，包含未领取、已领取未用及过期券。比较发券批次时统一观察窗口。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "mkt_campaign_loan_suc_user_cnt",
+      "name": "活动归因放款用户数",
+      "department_owner": "增长运营",
+      "unit": "人",
+      "business_definition": "计成功放款且有活动归因的去重用户，同一用户跨活动仅计一次。",
+      "default_time_field": "dwd_loan_application.disbursement_time",
+      "metric_type": "atomic",
+      "aliases": [
+        "活动贡献借款人数",
+        "活动归因放款客户数"
+      ],
+      "domain": "获客营销",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_loan_application"
+      ],
+      "conflict_group": null,
+      "aggregation": "COUNT_DISTINCT",
+      "base_where": [
+        "loan_status = 'disbursed'",
+        "campaign_id IS NOT NULL"
+      ],
+      "measure_expr": "user_id",
+      "source_table": "dwd_loan_application",
+      "compiled_sql": "SELECT COUNT(DISTINCT user_id) AS val FROM \"dwd_loan_application\" WHERE (loan_status = 'disbursed') AND (campaign_id IS NOT NULL)",
+      "last_preview_value": 765,
+      "sql_tables": [
+        "dwd_loan_application"
+      ],
+      "calculation_notes": "按放款发生时段取有归因的借款明细，跨活动合计须重新按用户去重。",
+      "as_of_mode": "point_in_time"
+    },
+    {
+      "metric_id": "credit_to_loan_user_rate",
+      "name": "授信到放款转化率（用户口径）",
+      "department_owner": "增长运营",
+      "unit": "%",
+      "business_definition": "以获批授信的申请时间归属。至少一笔获批授信发生成交放款的去重用户数，除以有获批授信的去重用户数。",
+      "default_time_field": "dwd_credit_application.apply_time",
+      "metric_type": "composite",
+      "aliases": [
+        "授信到放款转化率",
+        "获批用户支用转化率",
+        "授信转化率（用户去重）"
+      ],
+      "domain": "获客营销",
+      "answer_type": "scalar_rate",
+      "primary_tables": [
+        "dwd_credit_application",
+        "dwd_loan_application"
+      ],
+      "conflict_group": "conversion_grain",
+      "compose_mode": "custom_sql",
+      "custom_sql": "SELECT 1.0 * COUNT(DISTINCT l.user_id) / NULLIF(COUNT(DISTINCT c.user_id), 0)\nFROM dwd_credit_application c\nLEFT JOIN dwd_loan_application l ON l.credit_apply_id = c.credit_apply_id AND l.loan_status = 'disbursed'\nWHERE c.credit_status = 'approved'",
+      "depends_on": [
+        "credit_suc_user_cnt",
+        "loan_suc_user_cnt"
+      ],
+      "compiled_sql": "SELECT 1.0 * COUNT(DISTINCT l.user_id) / NULLIF(COUNT(DISTINCT c.user_id), 0)\nFROM dwd_credit_application c\nLEFT JOIN dwd_loan_application l ON l.credit_apply_id = c.credit_apply_id AND l.loan_status = 'disbursed'\nWHERE c.credit_status = 'approved'",
+      "last_preview_value": 0.923863162286191,
+      "sql_tables": [
+        "dwd_credit_application",
+        "dwd_loan_application"
+      ],
+      "calculation_notes": "用额度按成功放款认定。同一用户多笔授信或支用仍只计一人。",
+      "as_of_mode": "current_only",
+      "spans_entities": true
+    },
+    {
+      "metric_id": "credit_apply_user_cnt",
+      "name": "申请授信用户数",
+      "department_owner": "授信风控",
+      "unit": "人",
+      "business_definition": "按申请时间统计有授信申请的去重用户。",
+      "default_time_field": "dwd_credit_application.apply_time",
+      "metric_type": "atomic",
+      "aliases": [
+        "授信申请人数",
+        "授信进件客户数"
+      ],
+      "domain": "授信准入",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_credit_application"
+      ],
+      "conflict_group": null,
+      "aggregation": "COUNT_DISTINCT",
+      "base_where": [],
+      "measure_expr": "user_id",
+      "source_table": "dwd_credit_application",
+      "compiled_sql": "SELECT COUNT(DISTINCT user_id) AS val FROM \"dwd_credit_application\"",
+      "last_preview_value": 5200,
+      "sql_tables": [
+        "dwd_credit_application"
+      ],
+      "calculation_notes": "同一用户提交多笔申请只计一人，待审申请也能使用户进入申请人群。",
+      "as_of_mode": "point_in_time"
+    },
+    {
+      "metric_id": "credit_audit_user_cnt",
+      "name": "授信审批用户数",
+      "department_owner": "授信风控",
+      "unit": "人",
+      "business_definition": "按申请时间统计至少一笔授信完成审批的去重用户。",
+      "default_time_field": "dwd_credit_application.apply_time",
+      "metric_type": "atomic",
+      "aliases": [
+        "授信已审人数",
+        "授信审核客户数"
+      ],
+      "domain": "授信准入",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_credit_application"
+      ],
+      "conflict_group": null,
+      "aggregation": "COUNT_DISTINCT",
+      "base_where": [
+        "credit_status IN ('approved', 'rejected')"
+      ],
+      "measure_expr": "user_id",
+      "source_table": "dwd_credit_application",
+      "compiled_sql": "SELECT COUNT(DISTINCT user_id) AS val FROM \"dwd_credit_application\" WHERE (credit_status IN ('approved', 'rejected'))",
+      "last_preview_value": 5040,
+      "sql_tables": [
+        "dwd_credit_application"
+      ],
+      "calculation_notes": "至少一笔通过或拒绝的用户计入。仅有待审申请的用户不计。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "credit_suc_user_cnt",
+      "name": "授信通过用户数",
+      "department_owner": "授信风控",
+      "unit": "人",
+      "business_definition": "按申请时间统计至少一笔授信获批的去重用户。",
+      "default_time_field": "dwd_credit_application.apply_time",
+      "metric_type": "atomic",
+      "aliases": [
+        "授信获批人数",
+        "获批授信客户数"
+      ],
+      "domain": "授信准入",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_credit_application"
+      ],
+      "conflict_group": null,
+      "aggregation": "COUNT_DISTINCT",
+      "base_where": [
+        "credit_status = 'approved'"
+      ],
+      "measure_expr": "user_id",
+      "source_table": "dwd_credit_application",
+      "compiled_sql": "SELECT COUNT(DISTINCT user_id) AS val FROM \"dwd_credit_application\" WHERE (credit_status = 'approved')",
+      "last_preview_value": 4794,
+      "sql_tables": [
+        "dwd_credit_application"
+      ],
+      "calculation_notes": "用户只须有一笔通过即可计入，多次获批按一人计算。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "credit_audit_user_rate",
+      "name": "授信审核率（用户）",
+      "department_owner": "授信风控",
+      "unit": "%",
+      "business_definition": "衡量提交授信申请后完成审核的比例。分子和分母分别按用户去重。",
+      "default_time_field": "dwd_credit_application.apply_time",
+      "metric_type": "composite",
+      "aliases": [
+        "授信审核率",
+        "授信审核覆盖率（用户）"
+      ],
+      "domain": "授信准入",
+      "answer_type": "scalar_rate",
+      "primary_tables": [
+        "dwd_credit_application"
+      ],
+      "conflict_group": "credit_audit_grain",
+      "compose_mode": "ratio",
+      "denominator_id": "credit_apply_user_cnt",
+      "depends_on": [
+        "credit_audit_user_cnt",
+        "credit_apply_user_cnt"
+      ],
+      "numerator_id": "credit_audit_user_cnt",
+      "compiled_sql": "WITH _num(val) AS (\nSELECT COUNT(DISTINCT user_id) AS val FROM \"dwd_credit_application\" WHERE (credit_status IN ('approved', 'rejected'))\n), _den(val) AS (\nSELECT COUNT(DISTINCT user_id) AS val FROM \"dwd_credit_application\"\n)\nSELECT 1.0 * (SELECT val FROM _num) / NULLIF((SELECT val FROM _den), 0) AS val",
+      "last_preview_value": 0.9692307692307692,
+      "sql_tables": [
+        "dwd_credit_application"
+      ],
+      "calculation_notes": "分子和分母各自按用户去重。用户只要有一笔完成审批，就进入已审核人群。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "credit_audit_suc_user_rate",
+      "name": "授信审批通过率（用户）",
+      "department_owner": "授信风控",
+      "unit": "%",
+      "business_definition": "衡量风控审批本身的通过率。分子和分母分别按用户去重。",
+      "default_time_field": "dwd_credit_application.apply_time",
+      "metric_type": "composite",
+      "aliases": [
+        "授信审批通过率",
+        "授信批核率（用户）"
+      ],
+      "domain": "授信准入",
+      "answer_type": "scalar_rate",
+      "primary_tables": [
+        "dwd_credit_application"
+      ],
+      "conflict_group": "credit_approval_grain",
+      "compose_mode": "ratio",
+      "denominator_id": "credit_audit_user_cnt",
+      "depends_on": [
+        "credit_suc_user_cnt",
+        "credit_audit_user_cnt"
+      ],
+      "numerator_id": "credit_suc_user_cnt",
+      "compiled_sql": "WITH _num(val) AS (\nSELECT COUNT(DISTINCT user_id) AS val FROM \"dwd_credit_application\" WHERE (credit_status = 'approved')\n), _den(val) AS (\nSELECT COUNT(DISTINCT user_id) AS val FROM \"dwd_credit_application\" WHERE (credit_status IN ('approved', 'rejected'))\n)\nSELECT 1.0 * (SELECT val FROM _num) / NULLIF((SELECT val FROM _den), 0) AS val",
+      "last_preview_value": 0.9511904761904761,
+      "sql_tables": [
+        "dwd_credit_application"
+      ],
+      "calculation_notes": "分母只计已完成审批的去重用户。仅有待审记录的用户排除。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "credit_suc_user_rate",
+      "name": "授信通过率（用户）",
+      "department_owner": "授信风控",
+      "unit": "%",
+      "business_definition": "衡量从提交申请到获批的完整流程转化。分子和分母分别按用户去重。",
+      "default_time_field": "dwd_credit_application.apply_time",
+      "metric_type": "composite",
+      "aliases": [
+        "授信通过率",
+        "授信获批率（用户）"
+      ],
+      "domain": "授信准入",
+      "answer_type": "scalar_rate",
+      "primary_tables": [
+        "dwd_credit_application"
+      ],
+      "conflict_group": "credit_pass_grain",
+      "compose_mode": "ratio",
+      "denominator_id": "credit_apply_user_cnt",
+      "depends_on": [
+        "credit_suc_user_cnt",
+        "credit_apply_user_cnt"
+      ],
+      "numerator_id": "credit_suc_user_cnt",
+      "compiled_sql": "WITH _num(val) AS (\nSELECT COUNT(DISTINCT user_id) AS val FROM \"dwd_credit_application\" WHERE (credit_status = 'approved')\n), _den(val) AS (\nSELECT COUNT(DISTINCT user_id) AS val FROM \"dwd_credit_application\"\n)\nSELECT 1.0 * (SELECT val FROM _num) / NULLIF((SELECT val FROM _den), 0) AS val",
+      "last_preview_value": 0.921923076923077,
+      "sql_tables": [
+        "dwd_credit_application"
+      ],
+      "calculation_notes": "以所有申请用户为母集，覆盖仅有待审申请的用户。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "credit_apply_order_cnt",
+      "name": "授信申请量",
+      "department_owner": "授信风控",
+      "unit": "笔",
+      "business_definition": "按授信申请时间统计所有进件，含待审批进件。",
+      "default_time_field": "dwd_credit_application.apply_time",
+      "metric_type": "atomic",
+      "aliases": [
+        "授信进件量",
+        "授信申请笔数"
+      ],
+      "domain": "授信准入",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_credit_application"
+      ],
+      "conflict_group": null,
+      "aggregation": "COUNT",
+      "base_where": [],
+      "measure_expr": "*",
+      "source_table": "dwd_credit_application",
+      "compiled_sql": "SELECT COUNT(*) AS val FROM \"dwd_credit_application\"",
+      "last_preview_value": 14062,
+      "sql_tables": [
+        "dwd_credit_application"
+      ],
+      "calculation_notes": "衡量进件工作量，审批积压的待审件计入总量，已审量另看。",
+      "as_of_mode": "point_in_time"
+    },
+    {
+      "metric_id": "credit_audit_order_cnt",
+      "name": "已审批授信笔数",
+      "department_owner": "授信风控",
+      "unit": "笔",
+      "business_definition": "按授信申请时间归属，统计已通过或拒绝的授信申请。",
+      "default_time_field": "dwd_credit_application.apply_time",
+      "metric_type": "atomic",
+      "aliases": [
+        "已审授信单量",
+        "授信审核笔数"
+      ],
+      "domain": "授信准入",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_credit_application"
+      ],
+      "conflict_group": null,
+      "aggregation": "COUNT",
+      "base_where": [
+        "credit_status IN ('approved', 'rejected')"
+      ],
+      "measure_expr": "*",
+      "source_table": "dwd_credit_application",
+      "compiled_sql": "SELECT COUNT(*) AS val FROM \"dwd_credit_application\" WHERE (credit_status IN ('approved', 'rejected'))",
+      "last_preview_value": 13474,
+      "sql_tables": [
+        "dwd_credit_application"
+      ],
+      "calculation_notes": "已审合并已通过和已拒绝，待审批件排除。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "credit_suc_order_cnt",
+      "name": "获批授信笔数",
+      "department_owner": "授信风控",
+      "unit": "笔",
+      "business_definition": "按授信申请时间归属，统计审批通过的授信申请。",
+      "default_time_field": "dwd_credit_application.apply_time",
+      "metric_type": "atomic",
+      "aliases": [
+        "授信获批单量",
+        "授信通过笔数"
+      ],
+      "domain": "授信准入",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_credit_application"
+      ],
+      "conflict_group": null,
+      "aggregation": "COUNT",
+      "base_where": [
+        "credit_status = 'approved'"
+      ],
+      "measure_expr": "*",
+      "source_table": "dwd_credit_application",
+      "compiled_sql": "SELECT COUNT(*) AS val FROM \"dwd_credit_application\" WHERE (credit_status = 'approved')",
+      "last_preview_value": 11049,
+      "sql_tables": [
+        "dwd_credit_application"
+      ],
+      "calculation_notes": "以申请时间划批，只计算已获批的申请单。按审批期间算件均时须另用审批时间划批。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "credit_audit_order_rate",
+      "name": "授信审核率（订单）",
+      "department_owner": "授信风控",
+      "unit": "%",
+      "business_definition": "衡量提交授信申请后完成审核的比例。分子和分母均按申请单计数。",
+      "default_time_field": "dwd_credit_application.apply_time",
+      "metric_type": "composite",
+      "aliases": [
+        "授信审核率",
+        "授信审核覆盖率（订单）"
+      ],
+      "domain": "授信准入",
+      "answer_type": "scalar_rate",
+      "primary_tables": [
+        "dwd_credit_application"
+      ],
+      "conflict_group": "credit_audit_grain",
+      "compose_mode": "ratio",
+      "denominator_id": "credit_apply_order_cnt",
+      "depends_on": [
+        "credit_audit_order_cnt",
+        "credit_apply_order_cnt"
+      ],
+      "numerator_id": "credit_audit_order_cnt",
+      "compiled_sql": "WITH _num(val) AS (\nSELECT COUNT(*) AS val FROM \"dwd_credit_application\" WHERE (credit_status IN ('approved', 'rejected'))\n), _den(val) AS (\nSELECT COUNT(*) AS val FROM \"dwd_credit_application\"\n)\nSELECT 1.0 * (SELECT val FROM _num) / NULLIF((SELECT val FROM _den), 0) AS val",
+      "last_preview_value": 0.9581851799175082,
+      "sql_tables": [
+        "dwd_credit_application"
+      ],
+      "calculation_notes": "每笔进件独立计数，已审范围为通过与拒绝。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "credit_audit_suc_order_rate",
+      "name": "授信审批通过率（订单）",
+      "department_owner": "授信风控",
+      "unit": "%",
+      "business_definition": "衡量风控审批本身的通过率。分子和分母均按申请单计数。",
+      "default_time_field": "dwd_credit_application.apply_time",
+      "metric_type": "composite",
+      "aliases": [
+        "授信审批通过率",
+        "授信批核率（订单）",
+        "授信审批批核率（笔数）"
+      ],
+      "domain": "授信准入",
+      "answer_type": "scalar_rate",
+      "primary_tables": [
+        "dwd_credit_application"
+      ],
+      "conflict_group": "credit_approval_grain",
+      "compose_mode": "ratio",
+      "denominator_id": "credit_audit_order_cnt",
+      "depends_on": [
+        "credit_suc_order_cnt",
+        "credit_audit_order_cnt"
+      ],
+      "numerator_id": "credit_suc_order_cnt",
+      "compiled_sql": "WITH _num(val) AS (\nSELECT COUNT(*) AS val FROM \"dwd_credit_application\" WHERE (credit_status = 'approved')\n), _den(val) AS (\nSELECT COUNT(*) AS val FROM \"dwd_credit_application\" WHERE (credit_status IN ('approved', 'rejected'))\n)\nSELECT 1.0 * (SELECT val FROM _num) / NULLIF((SELECT val FROM _den), 0) AS val",
+      "last_preview_value": 0.8200237494433724,
+      "sql_tables": [
+        "dwd_credit_application"
+      ],
+      "calculation_notes": "按申请批次观察审批结果，待审排除于分母。衡量当期完成审批时切换到审批时间并标注。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "credit_suc_order_rate",
+      "name": "授信通过率（订单）",
+      "department_owner": "授信风控",
+      "unit": "%",
+      "business_definition": "衡量从提交申请到获批的完整流程转化。分子和分母均按申请单计数。",
+      "default_time_field": "dwd_credit_application.apply_time",
+      "metric_type": "composite",
+      "aliases": [
+        "授信通过率",
+        "授信获批率（订单）"
+      ],
+      "domain": "授信准入",
+      "answer_type": "scalar_rate",
+      "primary_tables": [
+        "dwd_credit_application"
+      ],
+      "conflict_group": "credit_pass_grain",
+      "compose_mode": "ratio",
+      "denominator_id": "credit_apply_order_cnt",
+      "depends_on": [
+        "credit_suc_order_cnt",
+        "credit_apply_order_cnt"
+      ],
+      "numerator_id": "credit_suc_order_cnt",
+      "compiled_sql": "WITH _num(val) AS (\nSELECT COUNT(*) AS val FROM \"dwd_credit_application\" WHERE (credit_status = 'approved')\n), _den(val) AS (\nSELECT COUNT(*) AS val FROM \"dwd_credit_application\"\n)\nSELECT 1.0 * (SELECT val FROM _num) / NULLIF((SELECT val FROM _den), 0) AS val",
+      "last_preview_value": 0.7857346038970274,
+      "sql_tables": [
+        "dwd_credit_application"
+      ],
+      "calculation_notes": "以全部申请作分母，待审批保留在分母。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "credit_suc_amt",
+      "name": "授信通过金额",
+      "department_owner": "授信风控",
+      "unit": "元",
+      "business_definition": "加总获批授信的最终批准额度。",
+      "default_time_field": "dwd_credit_application.decision_time",
+      "metric_type": "atomic",
+      "aliases": [
+        "获批授信额度",
+        "批下来的额度",
+        "授信额",
+        "信用额度"
+      ],
+      "domain": "授信准入",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_credit_application"
+      ],
+      "conflict_group": null,
+      "aggregation": "SUM",
+      "base_where": [
+        "credit_status = 'approved'"
+      ],
+      "measure_expr": "approved_amount",
+      "source_table": "dwd_credit_application",
+      "compiled_sql": "SELECT SUM(approved_amount) AS val FROM \"dwd_credit_application\" WHERE (credit_status = 'approved')",
+      "last_preview_value": 155333900.0,
+      "sql_tables": [
+        "dwd_credit_application"
+      ],
+      "calculation_notes": "按审批时间统计实际批准额度。经借款筛选后按授信 ID 去重，和实放金额分开报告。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "credit_avg_amt",
+      "name": "授信件均",
+      "department_owner": "授信风控",
+      "unit": "元/笔",
+      "business_definition": "以授信审批时间归属，获批金额合计除以获批授信笔数，四舍五入到分。问“平均授信额度”或“平均授信金额”时，默认按授信件均（按笔平均）直接回答，无需澄清。",
+      "default_time_field": "dwd_credit_application.decision_time",
+      "metric_type": "composite",
+      "aliases": [
+        "平均授信金额",
+        "平均授信额度"
+      ],
+      "domain": "授信准入",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_credit_application"
+      ],
+      "conflict_group": null,
+      "compose_mode": "formula",
+      "depends_on": [
+        "credit_suc_amt",
+        "credit_suc_order_cnt"
+      ],
+      "formula": "ROUND(1.0 * {credit_suc_amt} / NULLIF({credit_suc_order_cnt}, 0), 2)",
+      "compiled_sql": "WITH _ref_0(val) AS (\nSELECT SUM(approved_amount) AS val FROM \"dwd_credit_application\" WHERE (credit_status = 'approved')\n), _ref_1(val) AS (\nSELECT COUNT(*) AS val FROM \"dwd_credit_application\" WHERE (credit_status = 'approved')\n)\nSELECT ROUND ( 1.0 * CAST((SELECT val FROM _ref_0) AS REAL) / NULLIF ( CAST((SELECT val FROM _ref_1) AS REAL) , 0 ) , 2 ) AS val",
+      "last_preview_value": 14058.64,
+      "sql_tables": [
+        "dwd_credit_application"
+      ],
+      "is_default": true,
+      "calculation_notes": "金额与获批笔数使用同一审批期间。“平均授信额度”按获批笔数平均并四舍五入到分。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "credit_to_loan_order_rate",
+      "name": "授信到放款转化率（进件口径）",
+      "department_owner": "授信风控",
+      "unit": "%",
+      "business_definition": "以获批授信的申请时间归属。至少有一笔成功支用的获批授信进件数除以获批授信进件总数，多次支用仍计一笔授信进件。",
+      "default_time_field": "dwd_credit_application.apply_time",
+      "metric_type": "composite",
+      "aliases": [
+        "授信到放款转化率",
+        "进件使用率",
+        "获批申请支用转化率"
+      ],
+      "domain": "授信准入",
+      "answer_type": "scalar_rate",
+      "primary_tables": [
+        "dwd_credit_application",
+        "dwd_loan_application"
+      ],
+      "conflict_group": "conversion_grain",
+      "compose_mode": "custom_sql",
+      "custom_sql": "SELECT AVG(1.0 * EXISTS (\n    SELECT 1 FROM dwd_loan_application l\n    WHERE l.credit_apply_id = c.credit_apply_id AND l.loan_status = 'disbursed'\n))\nFROM dwd_credit_application c WHERE c.credit_status = 'approved'",
+      "depends_on": [
+        "credit_suc_order_cnt",
+        "loan_suc_order_cnt"
+      ],
+      "compiled_sql": "SELECT AVG(1.0 * EXISTS (\n    SELECT 1 FROM dwd_loan_application l\n    WHERE l.credit_apply_id = c.credit_apply_id AND l.loan_status = 'disbursed'\n))\nFROM dwd_credit_application c WHERE c.credit_status = 'approved'",
+      "last_preview_value": 0.7765408634265545,
+      "sql_tables": [
+        "dwd_credit_application",
+        "dwd_loan_application"
+      ],
+      "calculation_notes": "按获批进件衡量实际使用。同一进件多次借款只计一笔成功支用。",
+      "as_of_mode": "current_only",
+      "spans_entities": true
+    },
+    {
+      "metric_id": "credit_high_risk_apply_rate",
+      "name": "授信进件高风险占比（申请时点）",
+      "department_owner": "授信风控",
+      "unit": "%",
+      "business_definition": "以进件日落入的用户风险拉链区间为准，统计 C/D 等级进件占全部进件的比例。",
+      "default_time_field": "dwd_credit_application.apply_time",
+      "metric_type": "composite",
+      "aliases": [
+        "授信进件高风险占比",
+        "授信进件高风险占比（历史拉链）",
+        "申请时点高风险进件占比"
+      ],
+      "domain": "授信准入",
+      "answer_type": "scalar_rate",
+      "primary_tables": [
+        "dwd_credit_application",
+        "dwd_user_risk_level_hist"
+      ],
+      "conflict_group": "customer_risk_asof",
+      "compose_mode": "custom_sql",
+      "custom_sql": "SELECT AVG(1.0 * (h.risk_level IN ('C', 'D')))\nFROM dwd_credit_application c\nJOIN dwd_user_risk_level_hist h ON h.user_id = c.user_id\n  AND date(c.apply_time) >= h.valid_from AND date(c.apply_time) < h.valid_to",
+      "depends_on": [
+        "credit_apply_order_cnt"
+      ],
+      "compiled_sql": "SELECT AVG(1.0 * (h.risk_level IN ('C', 'D')))\nFROM dwd_credit_application c\nJOIN dwd_user_risk_level_hist h ON h.user_id = c.user_id\n  AND date(c.apply_time) >= h.valid_from AND date(c.apply_time) < h.valid_to",
+      "last_preview_value": 0.42305504195704735,
+      "sql_tables": [
+        "dwd_credit_application",
+        "dwd_user_risk_level_hist"
+      ],
+      "calculation_notes": "还原进件当时的客户结构，按申请日关联有效区间。审批评级是另一项风险信息。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "credit_high_risk_curr_rate",
+      "name": "授信进件高风险占比（当前等级）",
+      "department_owner": "客户运营",
+      "unit": "%",
+      "business_definition": "用观测日用户最新风险等级回标所有授信进件，统计当前 C/D 等级对应的进件比例。",
+      "default_time_field": "dwd_credit_application.apply_time",
+      "metric_type": "composite",
+      "aliases": [
+        "授信进件高风险占比",
+        "授信进件高风险占比（最新分层）",
+        "当前等级高风险进件占比"
+      ],
+      "domain": "授信准入",
+      "answer_type": "scalar_rate",
+      "primary_tables": [
+        "dwd_credit_application",
+        "dwd_user_info"
+      ],
+      "conflict_group": "customer_risk_asof",
+      "compose_mode": "custom_sql",
+      "custom_sql": "SELECT AVG(1.0 * (u.risk_level IN ('C', 'D')))\nFROM dwd_credit_application c JOIN dwd_user_info u ON c.user_id = u.user_id",
+      "depends_on": [
+        "credit_apply_order_cnt"
+      ],
+      "compiled_sql": "SELECT AVG(1.0 * (u.risk_level IN ('C', 'D')))\nFROM dwd_credit_application c JOIN dwd_user_info u ON c.user_id = u.user_id",
+      "last_preview_value": 0.4606030436637747,
+      "sql_tables": [
+        "dwd_credit_application",
+        "dwd_user_info"
+      ],
+      "calculation_notes": "用观测日当前风险等级回标历史进件。按进件计数，同一客户可有多笔。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "loan_apply_user_cnt",
+      "name": "申请借款用户数",
+      "department_owner": "资产风控",
+      "unit": "人",
+      "business_definition": "按申请时间统计有借款申请的去重用户。",
+      "default_time_field": "dwd_loan_application.apply_time",
+      "metric_type": "atomic",
+      "aliases": [
+        "借款申请人数",
+        "支用申请客户数"
+      ],
+      "domain": "放款规模",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_loan_application"
+      ],
+      "conflict_group": null,
+      "aggregation": "COUNT_DISTINCT",
+      "base_where": [],
+      "measure_expr": "user_id",
+      "source_table": "dwd_loan_application",
+      "compiled_sql": "SELECT COUNT(DISTINCT user_id) AS val FROM \"dwd_loan_application\"",
+      "last_preview_value": 4658,
+      "sql_tables": [
+        "dwd_loan_application"
+      ],
+      "calculation_notes": "按申请时间归属，待审批、未通过或未放款的申请人也计入。",
+      "as_of_mode": "point_in_time"
+    },
+    {
+      "metric_id": "loan_audit_user_cnt",
+      "name": "借款审批用户数",
+      "department_owner": "资产风控",
+      "unit": "人",
+      "business_definition": "按申请时间统计至少一笔借款完成审批的去重用户。",
+      "default_time_field": "dwd_loan_application.apply_time",
+      "metric_type": "atomic",
+      "aliases": [
+        "借款已审人数",
+        "借款审核客户数"
+      ],
+      "domain": "放款规模",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_loan_application"
+      ],
+      "conflict_group": null,
+      "aggregation": "COUNT_DISTINCT",
+      "base_where": [
+        "decision_status IN ('approved', 'rejected')"
+      ],
+      "measure_expr": "user_id",
+      "source_table": "dwd_loan_application",
+      "compiled_sql": "SELECT COUNT(DISTINCT user_id) AS val FROM \"dwd_loan_application\" WHERE (decision_status IN ('approved', 'rejected'))",
+      "last_preview_value": 4545,
+      "sql_tables": [
+        "dwd_loan_application"
+      ],
+      "calculation_notes": "有一笔完成审批即可进入已审人群。仅有待审申请的借款人排除。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "loan_audit_suc_user_cnt",
+      "name": "借款审批通过用户数",
+      "department_owner": "资产风控",
+      "unit": "人",
+      "business_definition": "按申请时间统计至少一笔借款审批通过的去重用户。",
+      "default_time_field": "dwd_loan_application.apply_time",
+      "metric_type": "atomic",
+      "aliases": [
+        "借款审批通过人数",
+        "借款获批客户数"
+      ],
+      "domain": "放款规模",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_loan_application"
+      ],
+      "conflict_group": null,
+      "aggregation": "COUNT_DISTINCT",
+      "base_where": [
+        "decision_status = 'approved'"
+      ],
+      "measure_expr": "user_id",
+      "source_table": "dwd_loan_application",
+      "compiled_sql": "SELECT COUNT(DISTINCT user_id) AS val FROM \"dwd_loan_application\" WHERE (decision_status = 'approved')",
+      "last_preview_value": 4503,
+      "sql_tables": [
+        "dwd_loan_application"
+      ],
+      "calculation_notes": "只要求至少一笔借款获批。成功放款属于后续状态。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "loan_suc_user_cnt",
+      "name": "放款成功用户数",
+      "department_owner": "资产风控",
+      "unit": "人",
+      "business_definition": "按放款时间统计至少一笔实际放款成功的去重用户。",
+      "default_time_field": "dwd_loan_application.disbursement_time",
+      "metric_type": "atomic",
+      "aliases": [
+        "实放人数",
+        "实际放款客户数"
+      ],
+      "domain": "放款规模",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_loan_application"
+      ],
+      "conflict_group": null,
+      "aggregation": "COUNT_DISTINCT",
+      "base_where": [
+        "loan_status = 'disbursed'"
+      ],
+      "measure_expr": "user_id",
+      "source_table": "dwd_loan_application",
+      "compiled_sql": "SELECT COUNT(DISTINCT user_id) AS val FROM \"dwd_loan_application\" WHERE (loan_status = 'disbursed')",
+      "last_preview_value": 4429,
+      "sql_tables": [
+        "dwd_loan_application"
+      ],
+      "calculation_notes": "按实际放款时间归属，同一人在期间内多次成功放款仍计一人。",
+      "as_of_mode": "point_in_time"
+    },
+    {
+      "metric_id": "loan_audit_user_rate",
+      "name": "借款审核率（用户）",
+      "department_owner": "资产风控",
+      "unit": "%",
+      "business_definition": "衡量提交借款申请后完成审核的比例。分子和分母分别按用户去重。",
+      "default_time_field": "dwd_loan_application.apply_time",
+      "metric_type": "composite",
+      "aliases": [
+        "借款审核率",
+        "借款审核覆盖率（用户）"
+      ],
+      "domain": "放款规模",
+      "answer_type": "scalar_rate",
+      "primary_tables": [
+        "dwd_loan_application"
+      ],
+      "conflict_group": "loan_audit_grain",
+      "compose_mode": "ratio",
+      "denominator_id": "loan_apply_user_cnt",
+      "depends_on": [
+        "loan_audit_user_cnt",
+        "loan_apply_user_cnt"
+      ],
+      "numerator_id": "loan_audit_user_cnt",
+      "compiled_sql": "WITH _num(val) AS (\nSELECT COUNT(DISTINCT user_id) AS val FROM \"dwd_loan_application\" WHERE (decision_status IN ('approved', 'rejected'))\n), _den(val) AS (\nSELECT COUNT(DISTINCT user_id) AS val FROM \"dwd_loan_application\"\n)\nSELECT 1.0 * (SELECT val FROM _num) / NULLIF((SELECT val FROM _den), 0) AS val",
+      "last_preview_value": 0.9757406612279949,
+      "sql_tables": [
+        "dwd_loan_application"
+      ],
+      "calculation_notes": "分子分母各自去重，已审核人群包括至少有一笔申请已通过或被拒绝的客户。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "loan_audit_suc_user_rate",
+      "name": "借款审核通过率（用户）",
+      "department_owner": "资产风控",
+      "unit": "%",
+      "business_definition": "衡量风控审批本身的通过率。分子和分母分别按用户去重。",
+      "default_time_field": "dwd_loan_application.apply_time",
+      "metric_type": "composite",
+      "aliases": [
+        "借款审核通过率",
+        "借款批核率（用户）"
+      ],
+      "domain": "放款规模",
+      "answer_type": "scalar_rate",
+      "primary_tables": [
+        "dwd_loan_application"
+      ],
+      "conflict_group": "loan_approval_grain",
+      "compose_mode": "ratio",
+      "denominator_id": "loan_audit_user_cnt",
+      "depends_on": [
+        "loan_audit_suc_user_cnt",
+        "loan_audit_user_cnt"
+      ],
+      "numerator_id": "loan_audit_suc_user_cnt",
+      "compiled_sql": "WITH _num(val) AS (\nSELECT COUNT(DISTINCT user_id) AS val FROM \"dwd_loan_application\" WHERE (decision_status = 'approved')\n), _den(val) AS (\nSELECT COUNT(DISTINCT user_id) AS val FROM \"dwd_loan_application\" WHERE (decision_status IN ('approved', 'rejected'))\n)\nSELECT 1.0 * (SELECT val FROM _num) / NULLIF((SELECT val FROM _den), 0) AS val",
+      "last_preview_value": 0.9907590759075907,
+      "sql_tables": [
+        "dwd_loan_application"
+      ],
+      "calculation_notes": "仅有待审申请的用户不计入分母。获批用户即使尚未放款也计入分子。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "loan_suc_user_rate",
+      "name": "借款通过率（用户）",
+      "department_owner": "资产风控",
+      "unit": "%",
+      "business_definition": "衡量借款申请到实际放款的完整流程转化。分子和分母分别按用户去重。",
+      "default_time_field": "dwd_loan_application.apply_time",
+      "metric_type": "composite",
+      "aliases": [
+        "借款通过率",
+        "放款通过率",
+        "借款实放转化率（用户）"
+      ],
+      "domain": "放款规模",
+      "answer_type": "scalar_rate",
+      "primary_tables": [
+        "dwd_loan_application"
+      ],
+      "conflict_group": "loan_pass_grain",
+      "compose_mode": "ratio",
+      "denominator_id": "loan_apply_user_cnt",
+      "depends_on": [
+        "loan_suc_user_cnt",
+        "loan_apply_user_cnt"
+      ],
+      "numerator_id": "loan_suc_user_cnt",
+      "compiled_sql": "WITH _num(val) AS (\nSELECT COUNT(DISTINCT user_id) AS val FROM \"dwd_loan_application\" WHERE (loan_status = 'disbursed')\n), _den(val) AS (\nSELECT COUNT(DISTINCT user_id) AS val FROM \"dwd_loan_application\"\n)\nSELECT 1.0 * (SELECT val FROM _num) / NULLIF((SELECT val FROM _den), 0) AS val",
+      "last_preview_value": 0.950837269214255,
+      "sql_tables": [
+        "dwd_loan_application"
+      ],
+      "calculation_notes": "分子以成功放款为准，分母为申请用户全量。按申请批次分别去重。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "loan_apply_order_cnt",
+      "name": "借款申请量",
+      "department_owner": "信贷经营",
+      "unit": "笔",
+      "business_definition": "按借款申请时间统计全部支用申请，含获批、拒绝和取消。",
+      "default_time_field": "dwd_loan_application.apply_time",
+      "metric_type": "atomic",
+      "aliases": [
+        "支用申请量",
+        "借款申请笔数",
+        "借款进件量"
+      ],
+      "domain": "放款规模",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_loan_application"
+      ],
+      "conflict_group": null,
+      "aggregation": "COUNT",
+      "base_where": [],
+      "measure_expr": "*",
+      "source_table": "dwd_loan_application",
+      "compiled_sql": "SELECT COUNT(*) AS val FROM \"dwd_loan_application\"",
+      "last_preview_value": 12271,
+      "sql_tables": [
+        "dwd_loan_application"
+      ],
+      "calculation_notes": "观察借款需求时同时纳入待审、拒绝、取消、已批待放和已放。",
+      "as_of_mode": "point_in_time"
+    },
+    {
+      "metric_id": "loan_audit_order_cnt",
+      "name": "借款审批订单数",
+      "department_owner": "资产风控",
+      "unit": "笔",
+      "business_definition": "按申请时间统计已审批通过或拒绝的借款申请。",
+      "default_time_field": "dwd_loan_application.apply_time",
+      "metric_type": "atomic",
+      "aliases": [
+        "已审借款笔数",
+        "借款审核单量"
+      ],
+      "domain": "放款规模",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_loan_application"
+      ],
+      "conflict_group": null,
+      "aggregation": "COUNT",
+      "base_where": [
+        "decision_status IN ('approved', 'rejected')"
+      ],
+      "measure_expr": "*",
+      "source_table": "dwd_loan_application",
+      "compiled_sql": "SELECT COUNT(*) AS val FROM \"dwd_loan_application\" WHERE (decision_status IN ('approved', 'rejected'))",
+      "last_preview_value": 11740,
+      "sql_tables": [
+        "dwd_loan_application"
+      ],
+      "calculation_notes": "已审批包含通过和拒绝，待审批件排除。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "loan_audit_suc_order_cnt",
+      "name": "借款审批通过订单数",
+      "department_owner": "资产风控",
+      "unit": "笔",
+      "business_definition": "按申请时间统计审批通过的借款申请。",
+      "default_time_field": "dwd_loan_application.apply_time",
+      "metric_type": "atomic",
+      "aliases": [
+        "获批借款笔数",
+        "借款审批通过单量"
+      ],
+      "domain": "放款规模",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_loan_application"
+      ],
+      "conflict_group": null,
+      "aggregation": "COUNT",
+      "base_where": [
+        "decision_status = 'approved'"
+      ],
+      "measure_expr": "*",
+      "source_table": "dwd_loan_application",
+      "compiled_sql": "SELECT COUNT(*) AS val FROM \"dwd_loan_application\" WHERE (decision_status = 'approved')",
+      "last_preview_value": 11196,
+      "sql_tables": [
+        "dwd_loan_application"
+      ],
+      "calculation_notes": "以审批通过为准，已批待放和已实放是不同的后续状态。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "loan_suc_order_cnt",
+      "name": "成功放款笔数",
+      "department_owner": "信贷经营",
+      "unit": "笔",
+      "business_definition": "按放款时间统计已成功放款的借款明细笔数。",
+      "default_time_field": "dwd_loan_application.disbursement_time",
+      "metric_type": "atomic",
+      "aliases": [
+        "放款量",
+        "实放笔数",
+        "放款交易笔数"
+      ],
+      "domain": "放款规模",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_loan_application"
+      ],
+      "conflict_group": null,
+      "aggregation": "COUNT",
+      "base_where": [
+        "loan_status = 'disbursed'"
+      ],
+      "measure_expr": "*",
+      "source_table": "dwd_loan_application",
+      "compiled_sql": "SELECT COUNT(*) AS val FROM \"dwd_loan_application\" WHERE (loan_status = 'disbursed')",
+      "last_preview_value": 10408,
+      "sql_tables": [
+        "dwd_loan_application"
+      ],
+      "calculation_notes": "跨渠道核对时以借款 ID 保证一笔只计一次。经营日报口径另见数仓与本体管理。",
+      "as_of_mode": "point_in_time"
+    },
+    {
+      "metric_id": "loan_audit_order_rate",
+      "name": "借款审核率（订单）",
+      "department_owner": "资产风控",
+      "unit": "%",
+      "business_definition": "衡量提交借款申请后完成审核的比例。分子和分母均按申请单计数。",
+      "default_time_field": "dwd_loan_application.apply_time",
+      "metric_type": "composite",
+      "aliases": [
+        "借款审核率",
+        "借款审核覆盖率（订单）"
+      ],
+      "domain": "放款规模",
+      "answer_type": "scalar_rate",
+      "primary_tables": [
+        "dwd_loan_application"
+      ],
+      "conflict_group": "loan_audit_grain",
+      "compose_mode": "ratio",
+      "denominator_id": "loan_apply_order_cnt",
+      "depends_on": [
+        "loan_audit_order_cnt",
+        "loan_apply_order_cnt"
+      ],
+      "numerator_id": "loan_audit_order_cnt",
+      "compiled_sql": "WITH _num(val) AS (\nSELECT COUNT(*) AS val FROM \"dwd_loan_application\" WHERE (decision_status IN ('approved', 'rejected'))\n), _den(val) AS (\nSELECT COUNT(*) AS val FROM \"dwd_loan_application\"\n)\nSELECT 1.0 * (SELECT val FROM _num) / NULLIF((SELECT val FROM _den), 0) AS val",
+      "last_preview_value": 0.9567272430934725,
+      "sql_tables": [
+        "dwd_loan_application"
+      ],
+      "calculation_notes": "分母包含待审申请。衡量审核作业覆盖范围，同一人多单分别计数。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "loan_audit_suc_order_rate",
+      "name": "借款审核通过率（订单）",
+      "department_owner": "资产风控",
+      "unit": "%",
+      "business_definition": "衡量风控审批本身的通过率。分子和分母均按申请单计数。",
+      "default_time_field": "dwd_loan_application.apply_time",
+      "metric_type": "composite",
+      "aliases": [
+        "借款审核通过率",
+        "借款批核率（订单）"
+      ],
+      "domain": "放款规模",
+      "answer_type": "scalar_rate",
+      "primary_tables": [
+        "dwd_loan_application"
+      ],
+      "conflict_group": "loan_approval_grain",
+      "compose_mode": "ratio",
+      "denominator_id": "loan_audit_order_cnt",
+      "depends_on": [
+        "loan_audit_suc_order_cnt",
+        "loan_audit_order_cnt"
+      ],
+      "numerator_id": "loan_audit_suc_order_cnt",
+      "compiled_sql": "WITH _num(val) AS (\nSELECT COUNT(*) AS val FROM \"dwd_loan_application\" WHERE (decision_status = 'approved')\n), _den(val) AS (\nSELECT COUNT(*) AS val FROM \"dwd_loan_application\" WHERE (decision_status IN ('approved', 'rejected'))\n)\nSELECT 1.0 * (SELECT val FROM _num) / NULLIF((SELECT val FROM _den), 0) AS val",
+      "last_preview_value": 0.9536626916524702,
+      "sql_tables": [
+        "dwd_loan_application"
+      ],
+      "calculation_notes": "以已审批订单为分母，按审批结果计获批件。用于看风控审批本身。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "loan_suc_order_rate",
+      "name": "放款通过率（订单）",
+      "department_owner": "信贷经营",
+      "unit": "%",
+      "business_definition": "衡量借款申请到实际放款的完整流程转化。分子和分母均按申请单计数。",
+      "default_time_field": "dwd_loan_application.apply_time",
+      "metric_type": "composite",
+      "aliases": [
+        "放款通过率",
+        "借款通过率",
+        "借款实放转化率（订单）"
+      ],
+      "domain": "放款规模",
+      "answer_type": "scalar_rate",
+      "primary_tables": [
+        "dwd_loan_application"
+      ],
+      "conflict_group": "loan_pass_grain",
+      "compose_mode": "ratio",
+      "denominator_id": "loan_apply_order_cnt",
+      "depends_on": [
+        "loan_suc_order_cnt",
+        "loan_apply_order_cnt"
+      ],
+      "numerator_id": "loan_suc_order_cnt",
+      "compiled_sql": "WITH _num(val) AS (\nSELECT COUNT(*) AS val FROM \"dwd_loan_application\" WHERE (loan_status = 'disbursed')\n), _den(val) AS (\nSELECT COUNT(*) AS val FROM \"dwd_loan_application\"\n)\nSELECT 1.0 * (SELECT val FROM _num) / NULLIF((SELECT val FROM _den), 0) AS val",
+      "last_preview_value": 0.8481786325482846,
+      "sql_tables": [
+        "dwd_loan_application"
+      ],
+      "calculation_notes": "以申请时间圈同批进件，只将实际成功放款的订单计入分子，已批待放仍留在分母。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "loan_suc_amt",
+      "name": "放款本金",
+      "department_owner": "信贷经营",
+      "unit": "元",
+      "business_definition": "以放款时间归属，加总成功放款合同本金，采用扣除前置费用前的金额。",
+      "default_time_field": "dwd_loan_application.disbursement_time",
+      "metric_type": "atomic",
+      "aliases": [
+        "放款金额",
+        "实放额",
+        "合同放款本金",
+        "实际发放本金"
+      ],
+      "domain": "放款规模",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_loan_application"
+      ],
+      "conflict_group": null,
+      "aggregation": "SUM",
+      "base_where": [
+        "loan_status = 'disbursed'"
+      ],
+      "measure_expr": "disbursed_amount",
+      "source_table": "dwd_loan_application",
+      "compiled_sql": "SELECT SUM(disbursed_amount) AS val FROM \"dwd_loan_application\" WHERE (loan_status = 'disbursed')",
+      "last_preview_value": 64752500.0,
+      "sql_tables": [
+        "dwd_loan_application"
+      ],
+      "calculation_notes": "常规按 DWD 成功放款明细的合同本金统计。经营日报口径另见数仓与本体管理中的 T+1 口径。",
+      "as_of_mode": "point_in_time"
+    },
+    {
+      "metric_id": "loan_net_arrival_amt",
+      "name": "净到账金额",
+      "department_owner": "资金财务",
+      "unit": "元",
+      "business_definition": "按资金到账时间归属，加总成功放款记录的实际转账金额。",
+      "default_time_field": "dwd_loan_application.fund_arrival_time",
+      "metric_type": "atomic",
+      "aliases": [
+        "到卡金额",
+        "实际净划款",
+        "扣费后到账金额"
+      ],
+      "domain": "放款规模",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_loan_application"
+      ],
+      "conflict_group": null,
+      "aggregation": "SUM",
+      "base_where": [
+        "loan_status = 'disbursed'"
+      ],
+      "measure_expr": "actual_transfer_amt",
+      "source_table": "dwd_loan_application",
+      "compiled_sql": "SELECT SUM(actual_transfer_amt) AS val FROM \"dwd_loan_application\" WHERE (loan_status = 'disbursed')",
+      "last_preview_value": 64201354.55,
+      "sql_tables": [
+        "dwd_loan_application"
+      ],
+      "calculation_notes": "按实际到账时间归属，跨月以到账当月为准。使用成功放款的 actual_transfer_amt。",
+      "as_of_mode": "point_in_time"
+    },
+    {
+      "metric_id": "loan_avg_amt",
+      "name": "平均单笔放款本金",
+      "department_owner": "信贷经营",
+      "unit": "元/笔",
+      "business_definition": "成功放款合同本金合计除以成功放款笔数。",
+      "default_time_field": "dwd_loan_application.disbursement_time",
+      "metric_type": "composite",
+      "aliases": [
+        "放款件均",
+        "单笔放款均额",
+        "一笔放多少",
+        "平均放款本金"
+      ],
+      "domain": "放款规模",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_loan_application"
+      ],
+      "conflict_group": null,
+      "compose_mode": "formula",
+      "depends_on": [
+        "loan_suc_amt",
+        "loan_suc_order_cnt"
+      ],
+      "formula": "ROUND(1.0 * {loan_suc_amt} / NULLIF({loan_suc_order_cnt}, 0), 2)",
+      "compiled_sql": "WITH _ref_0(val) AS (\nSELECT SUM(disbursed_amount) AS val FROM \"dwd_loan_application\" WHERE (loan_status = 'disbursed')\n), _ref_1(val) AS (\nSELECT COUNT(*) AS val FROM \"dwd_loan_application\" WHERE (loan_status = 'disbursed')\n)\nSELECT ROUND ( 1.0 * CAST((SELECT val FROM _ref_0) AS REAL) / NULLIF ( CAST((SELECT val FROM _ref_1) AS REAL) , 0 ) , 2 ) AS val",
+      "last_preview_value": 6221.42,
+      "sql_tables": [
+        "dwd_loan_application"
+      ],
+      "calculation_notes": "同一客户多笔已放款分别计入，件均以借款笔数作分母。",
+      "as_of_mode": "point_in_time"
+    },
+    {
+      "metric_id": "loan_first_user_cnt",
+      "name": "首借用户数",
+      "department_owner": "信贷经营",
+      "unit": "人",
+      "business_definition": "按用户首次实际放款时间归属，每个用户最多计一次。",
+      "default_time_field": "dwd_loan_application.disbursement_time",
+      "metric_type": "atomic",
+      "aliases": [
+        "首贷人数",
+        "首借人数",
+        "借款新客数"
+      ],
+      "domain": "放款规模",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_loan_application"
+      ],
+      "conflict_group": null,
+      "aggregation": "COUNT",
+      "base_where": [
+        "loan_status = 'disbursed'",
+        "is_first_loan = 1"
+      ],
+      "measure_expr": "*",
+      "source_table": "dwd_loan_application",
+      "compiled_sql": "SELECT COUNT(*) AS val FROM \"dwd_loan_application\" WHERE (loan_status = 'disbursed') AND (is_first_loan = 1)",
+      "last_preview_value": 4429,
+      "sql_tables": [
+        "dwd_loan_application"
+      ],
+      "calculation_notes": "以首次成功放款标记确认新客，只有注册或获批尚不构成首借。",
+      "as_of_mode": "point_in_time"
+    },
+    {
+      "metric_id": "risk_open_principal_amt",
+      "name": "在贷本金余额",
+      "department_owner": "资金财务",
+      "unit": "元",
+      "business_definition": "在观测日按分期加总应还本金减实还本金。",
+      "default_time_field": "dwd_repay_schedule.due_date",
+      "metric_type": "atomic",
+      "aliases": [
+        "在贷未偿本金合计",
+        "在贷本金",
+        "在贷剩余余额"
+      ],
+      "domain": "存量与资产质量",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_repay_schedule"
+      ],
+      "conflict_group": null,
+      "aggregation": "SUM",
+      "base_where": [],
+      "measure_expr": "principal_due - paid_principal",
+      "source_table": "dwd_repay_schedule",
+      "compiled_sql": "SELECT SUM(principal_due - paid_principal) AS val FROM \"dwd_repay_schedule\"",
+      "last_preview_value": 10862649.17,
+      "sql_tables": [
+        "dwd_repay_schedule"
+      ],
+      "calculation_notes": "包含未到期与逾期余额。扣除已发生的提前结清本金及部分回款，息费另计。",
+      "as_of_mode": "point_in_time",
+      "linked_dimensions": {
+        "join_table": "dwd_loan_application",
+        "join_alias": "l",
+        "join_on": "\"dwd_repay_schedule\".\"loan_apply_id\" = l.\"loan_apply_id\"",
+        "dimensions": [
+          "product_type"
+        ],
+        "historical_snapshot": {
+          "expected_measure_expr": "principal_due - paid_principal",
+          "require_empty_base_where": true,
+          "extra_where": [
+            "l.disbursement_time < date(:as_of, '+1 day')"
+          ],
+          "measure_expr": "SUM(principal_due - CASE WHEN paid_date <= :as_of THEN paid_principal WHEN partial_paid_date <= :as_of THEN partial_paid_principal ELSE 0 END)"
+        }
+      }
+    },
+    {
+      "metric_id": "risk_overdue_principal_amt",
+      "name": "逾期本金余额",
+      "department_owner": "资产风控",
+      "unit": "元",
+      "business_definition": "快照日应还日已过且尚未偿还的分期本金合计。",
+      "default_time_field": "dwd_repay_schedule.due_date",
+      "metric_type": "atomic",
+      "aliases": [
+        "逾期本金欠款",
+        "逾期未还本金"
+      ],
+      "domain": "存量与资产质量",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_repay_schedule"
+      ],
+      "conflict_group": null,
+      "aggregation": "SUM",
+      "base_where": [
+        "overdue_days > 0"
+      ],
+      "measure_expr": "principal_due - paid_principal",
+      "source_table": "dwd_repay_schedule",
+      "compiled_sql": "SELECT SUM(principal_due - paid_principal) AS val FROM \"dwd_repay_schedule\" WHERE (overdue_days > 0)",
+      "last_preview_value": 2936230.76,
+      "sql_tables": [
+        "dwd_repay_schedule"
+      ],
+      "calculation_notes": "仅剩利息或费用逾期的分期不贡献本金。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "risk_m1_overdue_amt",
+      "name": "M1+ 未偿逾期本金",
+      "department_owner": "资金财务",
+      "unit": "元",
+      "business_definition": "在快照日加总逾期超过 30 天的分期未偿本金。",
+      "default_time_field": "dwd_repay_schedule.due_date",
+      "metric_type": "atomic",
+      "aliases": [
+        "M1+逾期剩余本金",
+        "超30天逾期未偿本金"
+      ],
+      "domain": "存量与资产质量",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_repay_schedule"
+      ],
+      "conflict_group": null,
+      "aggregation": "SUM",
+      "base_where": [],
+      "measure_expr": "CASE WHEN overdue_days > 30 THEN principal_due - paid_principal ELSE 0 END",
+      "source_table": "dwd_repay_schedule",
+      "compiled_sql": "SELECT SUM(CASE WHEN overdue_days > 30 THEN principal_due - paid_principal ELSE 0 END) AS val FROM \"dwd_repay_schedule\"",
+      "last_preview_value": 2824587.48,
+      "sql_tables": [
+        "dwd_repay_schedule"
+      ],
+      "calculation_notes": "按观测日分期逾期天数和实还本金重建余额，部分回款只扣本金部分。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "risk_m3_overdue_amt",
+      "name": "M3+ 未偿逾期本金",
+      "department_owner": "资金财务",
+      "unit": "元",
+      "business_definition": "在快照日加总逾期超过 90 天的分期未偿本金。",
+      "default_time_field": "dwd_repay_schedule.due_date",
+      "metric_type": "atomic",
+      "aliases": [
+        "M3+逾期剩余本金",
+        "超90天逾期未偿本金"
+      ],
+      "domain": "存量与资产质量",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_repay_schedule"
+      ],
+      "conflict_group": null,
+      "aggregation": "SUM",
+      "base_where": [],
+      "measure_expr": "CASE WHEN overdue_days > 90 THEN principal_due - paid_principal ELSE 0 END",
+      "source_table": "dwd_repay_schedule",
+      "compiled_sql": "SELECT SUM(CASE WHEN overdue_days > 90 THEN principal_due - paid_principal ELSE 0 END) AS val FROM \"dwd_repay_schedule\"",
+      "last_preview_value": 2271864.85,
+      "sql_tables": [
+        "dwd_repay_schedule"
+      ],
+      "calculation_notes": "仅纳入观测日超过 90 天且尚有未偿本金的分期，已全额清偿贡献为零。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "risk_m1_amt_rate",
+      "name": "M1+ 逾期率（金额）",
+      "department_owner": "资金财务",
+      "unit": "%",
+      "business_definition": "快照日实际超过 30 天的未偿逾期分期本金，除以在贷未偿本金（含未到期）。部分还款从本金扣除。",
+      "default_time_field": "dwd_repay_schedule.due_date",
+      "metric_type": "composite",
+      "aliases": [
+        "M1+ 逾期率",
+        "M1+逾期率（金额）",
+        "M1+金额逾期率"
+      ],
+      "domain": "存量与资产质量",
+      "answer_type": "scalar_rate",
+      "primary_tables": [
+        "dwd_repay_schedule"
+      ],
+      "conflict_group": "delinquency_grain",
+      "compose_mode": "ratio",
+      "denominator_id": "risk_open_principal_amt",
+      "depends_on": [
+        "risk_m1_overdue_amt",
+        "risk_open_principal_amt"
+      ],
+      "numerator_id": "risk_m1_overdue_amt",
+      "compiled_sql": "WITH _num(val) AS (\nSELECT SUM(CASE WHEN overdue_days > 30 THEN principal_due - paid_principal ELSE 0 END) AS val FROM \"dwd_repay_schedule\"\n), _den(val) AS (\nSELECT SUM(principal_due - paid_principal) AS val FROM \"dwd_repay_schedule\"\n)\nSELECT 1.0 * (SELECT val FROM _num) / NULLIF((SELECT val FROM _den), 0) AS val",
+      "last_preview_value": 0.26002749750961535,
+      "sql_tables": [
+        "dwd_repay_schedule"
+      ],
+      "calculation_notes": "分母包含尚未到期的在贷本金。只计未偿本金，扣除已收部分本金。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "risk_m1_order_rate",
+      "name": "M1+ 逾期率（借款笔数）",
+      "department_owner": "资产风控",
+      "unit": "%",
+      "business_definition": "快照日在贷借款中，存在至少一期超 30 天且仍欠本金的借款占比，每笔借款只计一次。",
+      "default_time_field": "dwd_repay_schedule.due_date",
+      "metric_type": "composite",
+      "aliases": [
+        "M1+ 逾期率",
+        "M1+逾期率（借款笔数）",
+        "M1+笔数逾期率"
+      ],
+      "domain": "存量与资产质量",
+      "answer_type": "scalar_rate",
+      "primary_tables": [
+        "dwd_repay_schedule"
+      ],
+      "conflict_group": "delinquency_grain",
+      "compose_mode": "custom_sql",
+      "custom_sql": "WITH open_loan AS (\n    SELECT loan_apply_id, MAX(overdue_days) AS max_dpd\n    FROM dwd_repay_schedule WHERE principal_due - paid_principal > 0\n    GROUP BY loan_apply_id\n)\nSELECT AVG(1.0 * (max_dpd > 30)) FROM open_loan",
+      "depends_on": [
+        "risk_open_principal_amt",
+        "risk_m1_overdue_amt"
+      ],
+      "compiled_sql": "WITH open_loan AS (\n    SELECT loan_apply_id, MAX(overdue_days) AS max_dpd\n    FROM dwd_repay_schedule WHERE principal_due - paid_principal > 0\n    GROUP BY loan_apply_id\n)\nSELECT AVG(1.0 * (max_dpd > 30)) FROM open_loan",
+      "last_preview_value": 0.4828425407641762,
+      "sql_tables": [
+        "dwd_repay_schedule"
+      ],
+      "calculation_notes": "一笔借款多期达到阈值只计一次，分母也按在贷借款去重。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "risk_m3_amt_rate",
+      "name": "M3+ 逾期率（金额）",
+      "department_owner": "资金财务",
+      "unit": "%",
+      "business_definition": "快照日实际超过 90 天的未偿逾期分期本金，除以在贷未偿本金（含未到期）。部分还款从本金扣除。",
+      "default_time_field": "dwd_repay_schedule.due_date",
+      "metric_type": "composite",
+      "aliases": [
+        "M3+ 逾期率",
+        "M3+逾期率（金额）",
+        "M3+金额逾期率"
+      ],
+      "domain": "存量与资产质量",
+      "answer_type": "scalar_rate",
+      "primary_tables": [
+        "dwd_repay_schedule"
+      ],
+      "conflict_group": "delinquency_grain",
+      "compose_mode": "ratio",
+      "denominator_id": "risk_open_principal_amt",
+      "depends_on": [
+        "risk_m3_overdue_amt",
+        "risk_open_principal_amt"
+      ],
+      "numerator_id": "risk_m3_overdue_amt",
+      "compiled_sql": "WITH _num(val) AS (\nSELECT SUM(CASE WHEN overdue_days > 90 THEN principal_due - paid_principal ELSE 0 END) AS val FROM \"dwd_repay_schedule\"\n), _den(val) AS (\nSELECT SUM(principal_due - paid_principal) AS val FROM \"dwd_repay_schedule\"\n)\nSELECT 1.0 * (SELECT val FROM _num) / NULLIF((SELECT val FROM _den), 0) AS val",
+      "last_preview_value": 0.20914463999024652,
+      "sql_tables": [
+        "dwd_repay_schedule"
+      ],
+      "calculation_notes": "用于衡量长期逾期的资金敞口。已足额清偿的分期在快照日不贡献余额。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "risk_m3_order_rate",
+      "name": "M3+ 逾期率（借款笔数）",
+      "department_owner": "资产风控",
+      "unit": "%",
+      "business_definition": "快照日在贷借款中，存在至少一期超 90 天且仍欠本金的借款占比，每笔借款只计一次。",
+      "default_time_field": "dwd_repay_schedule.due_date",
+      "metric_type": "composite",
+      "aliases": [
+        "M3+ 逾期率",
+        "M3+逾期率（借款笔数）",
+        "M3+笔数逾期率"
+      ],
+      "domain": "存量与资产质量",
+      "answer_type": "scalar_rate",
+      "primary_tables": [
+        "dwd_repay_schedule"
+      ],
+      "conflict_group": "delinquency_grain",
+      "compose_mode": "custom_sql",
+      "custom_sql": "WITH open_loan AS (\n    SELECT loan_apply_id, MAX(overdue_days) AS max_dpd\n    FROM dwd_repay_schedule WHERE principal_due - paid_principal > 0\n    GROUP BY loan_apply_id\n)\nSELECT AVG(1.0 * (max_dpd > 90)) FROM open_loan",
+      "depends_on": [
+        "risk_open_principal_amt",
+        "risk_m3_overdue_amt"
+      ],
+      "compiled_sql": "WITH open_loan AS (\n    SELECT loan_apply_id, MAX(overdue_days) AS max_dpd\n    FROM dwd_repay_schedule WHERE principal_due - paid_principal > 0\n    GROUP BY loan_apply_id\n)\nSELECT AVG(1.0 * (max_dpd > 90)) FROM open_loan",
+      "last_preview_value": 0.41859333171087854,
+      "sql_tables": [
+        "dwd_repay_schedule"
+      ],
+      "calculation_notes": "用于比较长期逾期借款覆盖面。同一笔借款跨期多次达到阈值仍只计一次。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "risk_fpd7_order_rate",
+      "name": "FPD7 首逾率（笔数）",
+      "department_owner": "资产风控",
+      "unit": "%",
+      "business_definition": "首期应还日距观测日已超过 7 天的借款中，首期在还清前逾期超过 7 天的借款笔数占比。",
+      "default_time_field": "dwd_loan_application.disbursement_time",
+      "metric_type": "composite",
+      "aliases": [
+        "FPD7 首逾率",
+        "FPD7首逾率（笔数）",
+        "首逾率",
+        "首逾",
+        "FPD7"
+      ],
+      "domain": "存量与资产质量",
+      "answer_type": "scalar_rate",
+      "primary_tables": [
+        "dwd_loan_application",
+        "dwd_repay_schedule"
+      ],
+      "conflict_group": "first_payment_default",
+      "compose_mode": "custom_sql",
+      "custom_sql": "SELECT AVG(1.0 * (p.overdue_days > 7))\nFROM dwd_loan_application l JOIN dwd_repay_schedule p ON l.loan_apply_id = p.loan_apply_id\nWHERE l.loan_status = 'disbursed' AND p.installment_no = 1 AND p.due_date < date(:as_of, '-7 days')",
+      "depends_on": [
+        "loan_suc_order_cnt"
+      ],
+      "compiled_sql": "SELECT AVG(1.0 * (p.overdue_days > 7))\nFROM dwd_loan_application l JOIN dwd_repay_schedule p ON l.loan_apply_id = p.loan_apply_id\nWHERE l.loan_status = 'disbursed' AND p.installment_no = 1 AND p.due_date < date(:as_of, '-7 days')",
+      "last_preview_value": 0.163441905687895,
+      "sql_tables": [
+        "dwd_loan_application",
+        "dwd_repay_schedule"
+      ],
+      "calculation_notes": "成功放款中首期应还日距观测日须超过 7 天。首期逾期超过 7 天后即使还清仍计入分子，未成熟新批次排除。",
+      "as_of_mode": "point_in_time",
+      "snapshot_config": {
+        "table_alias": "l",
+        "expected_custom_sql": "SELECT AVG(1.0 * (p.overdue_days > 7))\nFROM dwd_loan_application l JOIN dwd_repay_schedule p ON l.loan_apply_id = p.loan_apply_id\nWHERE l.loan_status = 'disbursed' AND p.installment_no = 1 AND p.due_date < date(:as_of, '-7 days')",
+        "from_sql": "dwd_loan_application l JOIN dwd_repay_schedule p ON l.loan_apply_id = p.loan_apply_id",
+        "base_where": [
+          "l.loan_status = 'disbursed'",
+          "p.installment_no = 1"
+        ],
+        "maturity_expr": "p.due_date < date(:as_of, '-7 days')",
+        "measure_expr": "AVG(1.0 * (p.overdue_days > 7))",
+        "historical_due_expr": "(CASE WHEN p.extension_date > :as_of THEN p.original_due_date ELSE p.due_date END)",
+        "historical_replacements": {
+          "p.overdue_days": "(julianday(CASE WHEN p.paid_date <= :as_of THEN p.paid_date ELSE :as_of END) - julianday({due}))",
+          "p.due_date": "{due}"
+        }
+      }
+    },
+    {
+      "metric_id": "risk_fpd30_amt_rate",
+      "name": "FPD30 首逾率（放款金额）",
+      "department_owner": "资金财务",
+      "unit": "%",
+      "business_definition": "首期应还日距观测日已超过 30 天的借款中，首期逾期超过 30 天的合同放款本金除以这些可观测借款的合同放款本金。",
+      "default_time_field": "dwd_loan_application.disbursement_time",
+      "metric_type": "composite",
+      "aliases": [
+        "FPD30 首逾率",
+        "FPD30首逾率（放款金额）",
+        "首逾率",
+        "首逾",
+        "FPD30"
+      ],
+      "domain": "存量与资产质量",
+      "answer_type": "scalar_rate",
+      "primary_tables": [
+        "dwd_loan_application",
+        "dwd_repay_schedule"
+      ],
+      "conflict_group": "first_payment_default",
+      "compose_mode": "custom_sql",
+      "custom_sql": "SELECT SUM(CASE WHEN p.overdue_days > 30 THEN l.disbursed_amount ELSE 0 END) / NULLIF(SUM(l.disbursed_amount), 0)\nFROM dwd_loan_application l JOIN dwd_repay_schedule p ON l.loan_apply_id = p.loan_apply_id\nWHERE l.loan_status = 'disbursed' AND p.installment_no = 1 AND p.due_date < date(:as_of, '-30 days')",
+      "depends_on": [
+        "loan_suc_amt"
+      ],
+      "compiled_sql": "SELECT SUM(CASE WHEN p.overdue_days > 30 THEN l.disbursed_amount ELSE 0 END) / NULLIF(SUM(l.disbursed_amount), 0)\nFROM dwd_loan_application l JOIN dwd_repay_schedule p ON l.loan_apply_id = p.loan_apply_id\nWHERE l.loan_status = 'disbursed' AND p.installment_no = 1 AND p.due_date < date(:as_of, '-30 days')",
+      "last_preview_value": 0.07492808256313108,
+      "sql_tables": [
+        "dwd_loan_application",
+        "dwd_repay_schedule"
+      ],
+      "calculation_notes": "成功放款中首期应还日距观测日须超过 30 天。衡量长期首逾资金敞口，分子分母均取整笔原始放款本金，首期欠款额与剩余本金另计。",
+      "as_of_mode": "point_in_time",
+      "snapshot_config": {
+        "table_alias": "l",
+        "expected_custom_sql": "SELECT SUM(CASE WHEN p.overdue_days > 30 THEN l.disbursed_amount ELSE 0 END) / NULLIF(SUM(l.disbursed_amount), 0)\nFROM dwd_loan_application l JOIN dwd_repay_schedule p ON l.loan_apply_id = p.loan_apply_id\nWHERE l.loan_status = 'disbursed' AND p.installment_no = 1 AND p.due_date < date(:as_of, '-30 days')",
+        "from_sql": "dwd_loan_application l JOIN dwd_repay_schedule p ON l.loan_apply_id = p.loan_apply_id",
+        "base_where": [
+          "l.loan_status = 'disbursed'",
+          "p.installment_no = 1"
+        ],
+        "maturity_expr": "p.due_date < date(:as_of, '-30 days')",
+        "measure_expr": "SUM(CASE WHEN p.overdue_days > 30 THEN l.disbursed_amount ELSE 0 END) / NULLIF(SUM(l.disbursed_amount), 0)",
+        "historical_due_expr": "(CASE WHEN p.extension_date > :as_of THEN p.original_due_date ELSE p.due_date END)",
+        "historical_replacements": {
+          "p.overdue_days": "(julianday(CASE WHEN p.paid_date <= :as_of THEN p.paid_date ELSE :as_of END) - julianday({due}))",
+          "p.due_date": "{due}"
+        }
+      }
+    },
+    {
+      "metric_id": "risk_ever_overdue_order_rate",
+      "name": "历史曾逾期率",
+      "department_owner": "资产风控",
+      "unit": "%",
+      "business_definition": "首期应还日已过的借款中，截至快照日曾有任何一期晚还或仍逾期的借款占比。",
+      "default_time_field": "dwd_loan_application.disbursement_time",
+      "metric_type": "composite",
+      "aliases": [
+        "曾逾期率",
+        "历史晚还率"
+      ],
+      "domain": "存量与资产质量",
+      "answer_type": "scalar_rate",
+      "primary_tables": [
+        "dwd_loan_application",
+        "dwd_repay_schedule"
+      ],
+      "conflict_group": null,
+      "compose_mode": "custom_sql",
+      "custom_sql": "WITH loan_history AS (\n    SELECT l.loan_apply_id, MIN(p.due_date) first_due, MAX(p.overdue_days) max_dpd\n    FROM dwd_loan_application l JOIN dwd_repay_schedule p ON l.loan_apply_id = p.loan_apply_id\n    WHERE l.loan_status = 'disbursed' GROUP BY l.loan_apply_id\n)\nSELECT AVG(1.0 * (max_dpd > 0)) FROM loan_history WHERE first_due < :as_of",
+      "depends_on": [
+        "loan_suc_order_cnt"
+      ],
+      "compiled_sql": "WITH loan_history AS (\n    SELECT l.loan_apply_id, MIN(p.due_date) first_due, MAX(p.overdue_days) max_dpd\n    FROM dwd_loan_application l JOIN dwd_repay_schedule p ON l.loan_apply_id = p.loan_apply_id\n    WHERE l.loan_status = 'disbursed' GROUP BY l.loan_apply_id\n)\nSELECT AVG(1.0 * (max_dpd > 0)) FROM loan_history WHERE first_due < :as_of",
+      "last_preview_value": 0.6192229435132255,
+      "sql_tables": [
+        "dwd_loan_application",
+        "dwd_repay_schedule"
+      ],
+      "calculation_notes": "此前晚还后已经清偿与当前仍逾期均计，分母只保留首期应还日早于观察日的成功放款。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "risk_roll_m0_m1_rate",
+      "name": "M0 → M1 月度迁徙率",
+      "department_owner": "资产风控",
+      "unit": "%",
+      "business_definition": "用相邻完整月末构造借款观察对。起始月末在贷且最大未偿期数逾期天数归属 M0 的观察对中，次月末进入 M1 的比例，结清计入分母。",
+      "default_time_field": "dwd_repay_schedule.due_date",
+      "metric_type": "composite",
+      "aliases": [
+        "M0→M1月度迁徙率",
+        "Roll Rate",
+        "M0到M1迁徙率",
+        "M0至M1账龄迁徙率"
+      ],
+      "domain": "账龄迁徙",
+      "answer_type": "scalar_rate",
+      "primary_tables": [
+        "dwd_repay_schedule",
+        "dwd_loan_application"
+      ],
+      "conflict_group": null,
+      "compose_mode": "custom_sql",
+      "custom_sql": "WITH RECURSIVE months(month_start) AS (\n    VALUES (:period_start) UNION ALL\n    SELECT date(month_start, '+1 month') FROM months WHERE month_start < date(:period_end, 'start of month')\n), cuts AS (\n    SELECT date(month_start, '+1 month', '-1 day') AS observed FROM months\n), open_loans AS (\n    SELECT c.observed, l.loan_apply_id,\n           MAX(0, MAX(julianday(c.observed) - julianday(CASE\n               WHEN p.extension_date > c.observed THEN p.original_due_date ELSE p.due_date END))) AS age\n    FROM cuts c\n    JOIN dwd_loan_application l ON l.disbursement_time < date(c.observed, '+1 day')\n    JOIN dwd_repay_schedule p ON l.loan_apply_id = p.loan_apply_id\n    WHERE (p.paid_date IS NULL OR p.paid_date > c.observed)\n    GROUP BY c.observed, l.loan_apply_id\n)\nSELECT AVG(CASE WHEN next.age BETWEEN 31 AND 60 THEN 1.0 ELSE 0.0 END)\nFROM open_loans prev\nLEFT JOIN open_loans next ON next.loan_apply_id = prev.loan_apply_id\n AND next.observed = date(prev.observed, 'start of month', '+2 months', '-1 day')\nWHERE prev.observed < :period_end AND prev.age BETWEEN 0 AND 30",
+      "depends_on": [
+        "loan_suc_order_cnt",
+        "risk_open_principal_amt"
+      ],
+      "compiled_sql": "WITH RECURSIVE months(month_start) AS (\n    VALUES (:period_start) UNION ALL\n    SELECT date(month_start, '+1 month') FROM months WHERE month_start < date(:period_end, 'start of month')\n), cuts AS (\n    SELECT date(month_start, '+1 month', '-1 day') AS observed FROM months\n), open_loans AS (\n    SELECT c.observed, l.loan_apply_id,\n           MAX(0, MAX(julianday(c.observed) - julianday(CASE\n               WHEN p.extension_date > c.observed THEN p.original_due_date ELSE p.due_date END))) AS age\n    FROM cuts c\n    JOIN dwd_loan_application l ON l.disbursement_time < date(c.observed, '+1 day')\n    JOIN dwd_repay_schedule p ON l.loan_apply_id = p.loan_apply_id\n    WHERE (p.paid_date IS NULL OR p.paid_date > c.observed)\n    GROUP BY c.observed, l.loan_apply_id\n)\nSELECT AVG(CASE WHEN next.age BETWEEN 31 AND 60 THEN 1.0 ELSE 0.0 END)\nFROM open_loans prev\nLEFT JOIN open_loans next ON next.loan_apply_id = prev.loan_apply_id\n AND next.observed = date(prev.observed, 'start of month', '+2 months', '-1 day')\nWHERE prev.observed < :period_end AND prev.age BETWEEN 0 AND 30",
+      "last_preview_value": 0.03909982611044519,
+      "sql_tables": [
+        "dwd_loan_application",
+        "dwd_repay_schedule"
+      ],
+      "calculation_notes": "M0 为最大未偿 DPD 0–30 天，M1 为 31–60 天。次月末必须仍在贷且恰好处于 M1，次月结清保留在起始分母。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "risk_roll_m1_m2_rate",
+      "name": "M1 → M2 月度迁徙率",
+      "department_owner": "资产风控",
+      "unit": "%",
+      "business_definition": "用相邻完整月末构造借款观察对。起始月末在贷且最大未偿期数逾期天数归属 M1 的观察对中，次月末进入 M2 的比例，结清计入分母。",
+      "default_time_field": "dwd_repay_schedule.due_date",
+      "metric_type": "composite",
+      "aliases": [
+        "M1→M2月度迁徙率",
+        "Roll Rate",
+        "M1到M2迁徙率",
+        "M1至M2月末迁徙率"
+      ],
+      "domain": "账龄迁徙",
+      "answer_type": "scalar_rate",
+      "primary_tables": [
+        "dwd_repay_schedule",
+        "dwd_loan_application"
+      ],
+      "conflict_group": null,
+      "compose_mode": "custom_sql",
+      "custom_sql": "WITH RECURSIVE months(month_start) AS (\n    VALUES (:period_start) UNION ALL\n    SELECT date(month_start, '+1 month') FROM months WHERE month_start < date(:period_end, 'start of month')\n), cuts AS (\n    SELECT date(month_start, '+1 month', '-1 day') AS observed FROM months\n), open_loans AS (\n    SELECT c.observed, l.loan_apply_id,\n           MAX(0, MAX(julianday(c.observed) - julianday(CASE\n               WHEN p.extension_date > c.observed THEN p.original_due_date ELSE p.due_date END))) AS age\n    FROM cuts c\n    JOIN dwd_loan_application l ON l.disbursement_time < date(c.observed, '+1 day')\n    JOIN dwd_repay_schedule p ON l.loan_apply_id = p.loan_apply_id\n    WHERE (p.paid_date IS NULL OR p.paid_date > c.observed)\n    GROUP BY c.observed, l.loan_apply_id\n)\nSELECT AVG(CASE WHEN next.age BETWEEN 61 AND 90 THEN 1.0 ELSE 0.0 END)\nFROM open_loans prev\nLEFT JOIN open_loans next ON next.loan_apply_id = prev.loan_apply_id\n AND next.observed = date(prev.observed, 'start of month', '+2 months', '-1 day')\nWHERE prev.observed < :period_end AND prev.age BETWEEN 31 AND 60",
+      "depends_on": [
+        "loan_suc_order_cnt",
+        "risk_m1_overdue_amt"
+      ],
+      "compiled_sql": "WITH RECURSIVE months(month_start) AS (\n    VALUES (:period_start) UNION ALL\n    SELECT date(month_start, '+1 month') FROM months WHERE month_start < date(:period_end, 'start of month')\n), cuts AS (\n    SELECT date(month_start, '+1 month', '-1 day') AS observed FROM months\n), open_loans AS (\n    SELECT c.observed, l.loan_apply_id,\n           MAX(0, MAX(julianday(c.observed) - julianday(CASE\n               WHEN p.extension_date > c.observed THEN p.original_due_date ELSE p.due_date END))) AS age\n    FROM cuts c\n    JOIN dwd_loan_application l ON l.disbursement_time < date(c.observed, '+1 day')\n    JOIN dwd_repay_schedule p ON l.loan_apply_id = p.loan_apply_id\n    WHERE (p.paid_date IS NULL OR p.paid_date > c.observed)\n    GROUP BY c.observed, l.loan_apply_id\n)\nSELECT AVG(CASE WHEN next.age BETWEEN 61 AND 90 THEN 1.0 ELSE 0.0 END)\nFROM open_loans prev\nLEFT JOIN open_loans next ON next.loan_apply_id = prev.loan_apply_id\n AND next.observed = date(prev.observed, 'start of month', '+2 months', '-1 day')\nWHERE prev.observed < :period_end AND prev.age BETWEEN 31 AND 60",
+      "last_preview_value": 0.8429276315789473,
+      "sql_tables": [
+        "dwd_loan_application",
+        "dwd_repay_schedule"
+      ],
+      "calculation_notes": "M2 为最大未偿 DPD 61–90 天。只用相邻完整月末，次月结清保留在起始分母，不能用当前状态回填历史。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "risk_vintage_mob3_m1_amt",
+      "name": "MOB3 M1+ 逾期本金",
+      "department_owner": "资产风控",
+      "unit": "元",
+      "business_definition": "按放款批次月归属，取账龄第 3 月，计入逾期超过 30 天的未偿本金。",
+      "default_time_field": "dws_risk_vintage_monthly.cohort_month",
+      "metric_type": "atomic",
+      "aliases": [
+        "MOB3未偿逾期本金",
+        "三个月账龄M1+本金"
+      ],
+      "domain": "账龄迁徙",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dws_risk_vintage_monthly"
+      ],
+      "conflict_group": null,
+      "aggregation": "SUM",
+      "base_where": [
+        "mob = 3"
+      ],
+      "measure_expr": "m1_plus_principal",
+      "source_table": "dws_risk_vintage_monthly",
+      "compiled_sql": "SELECT SUM(m1_plus_principal) AS val FROM \"dws_risk_vintage_monthly\" WHERE (mob = 3)",
+      "last_preview_value": 1296016.28,
+      "sql_tables": [
+        "dws_risk_vintage_monthly"
+      ],
+      "calculation_notes": "取同一批次放款月后第 3 个自然月末余额，已还本金不算存量。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "risk_vintage_mob3_loan_amt",
+      "name": "MOB3 放款本金",
+      "department_owner": "资产风控",
+      "unit": "元",
+      "business_definition": "按放款批次月归属，取账龄第 3 月，计入该批次原始放款本金。",
+      "default_time_field": "dws_risk_vintage_monthly.cohort_month",
+      "metric_type": "atomic",
+      "aliases": [
+        "MOB3原始放款本金",
+        "三个月账龄批次本金"
+      ],
+      "domain": "账龄迁徙",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dws_risk_vintage_monthly"
+      ],
+      "conflict_group": null,
+      "aggregation": "SUM",
+      "base_where": [
+        "mob = 3"
+      ],
+      "measure_expr": "disbursed_amt",
+      "source_table": "dws_risk_vintage_monthly",
+      "compiled_sql": "SELECT SUM(disbursed_amt) AS val FROM \"dws_risk_vintage_monthly\" WHERE (mob = 3)",
+      "last_preview_value": 59325100.0,
+      "sql_tables": [
+        "dws_risk_vintage_monthly"
+      ],
+      "calculation_notes": "只取已可观测的放款批次，按原放款本金记基数，与第 3 月末剩余本金区分。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "risk_vintage_mob3_m1_rate",
+      "name": "Vintage MOB3 M1+ 本金率",
+      "department_owner": "资产风控",
+      "unit": "%",
+      "business_definition": "对放款月后第 3 个自然月末已可观测的放款批次，M1+ 未偿分期本金除以该批次原放款本金。",
+      "default_time_field": "dws_risk_vintage_monthly.cohort_month",
+      "metric_type": "composite",
+      "aliases": [
+        "VintageMOB3M1+本金率",
+        "Vintage MOB3逾期本金率",
+        "三个月账龄本金率"
+      ],
+      "domain": "账龄迁徙",
+      "answer_type": "scalar_rate",
+      "primary_tables": [
+        "dws_risk_vintage_monthly"
+      ],
+      "conflict_group": null,
+      "compose_mode": "ratio",
+      "denominator_id": "risk_vintage_mob3_loan_amt",
+      "depends_on": [
+        "risk_vintage_mob3_m1_amt",
+        "risk_vintage_mob3_loan_amt"
+      ],
+      "numerator_id": "risk_vintage_mob3_m1_amt",
+      "compiled_sql": "WITH _num(val) AS (\nSELECT SUM(m1_plus_principal) AS val FROM \"dws_risk_vintage_monthly\" WHERE (mob = 3)\n), _den(val) AS (\nSELECT SUM(disbursed_amt) AS val FROM \"dws_risk_vintage_monthly\" WHERE (mob = 3)\n)\nSELECT 1.0 * (SELECT val FROM _num) / NULLIF((SELECT val FROM _den), 0) AS val",
+      "last_preview_value": 0.021846002450901895,
+      "sql_tables": [
+        "dws_risk_vintage_monthly"
+      ],
+      "calculation_notes": "用于在统一三个月观察点比较放款批次，未达到 MOB3 的批次排除。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "risk_vintage_mob6_m1_amt",
+      "name": "MOB6 M1+ 逾期本金",
+      "department_owner": "资产风控",
+      "unit": "元",
+      "business_definition": "按放款批次月归属，取账龄第 6 月，计入逾期超过 30 天的未偿本金。",
+      "default_time_field": "dws_risk_vintage_monthly.cohort_month",
+      "metric_type": "atomic",
+      "aliases": [
+        "MOB6未偿逾期本金",
+        "六个月账龄M1+本金"
+      ],
+      "domain": "账龄迁徙",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dws_risk_vintage_monthly"
+      ],
+      "conflict_group": null,
+      "aggregation": "SUM",
+      "base_where": [
+        "mob = 6"
+      ],
+      "measure_expr": "m1_plus_principal",
+      "source_table": "dws_risk_vintage_monthly",
+      "compiled_sql": "SELECT SUM(m1_plus_principal) AS val FROM \"dws_risk_vintage_monthly\" WHERE (mob = 6)",
+      "last_preview_value": 2183509.44,
+      "sql_tables": [
+        "dws_risk_vintage_monthly"
+      ],
+      "calculation_notes": "取同一批次放款月后第 6 个自然月末余额，已还本金不算存量。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "risk_vintage_mob6_loan_amt",
+      "name": "MOB6 放款本金",
+      "department_owner": "资产风控",
+      "unit": "元",
+      "business_definition": "按放款批次月归属，取账龄第 6 月，计入该批次原始放款本金。",
+      "default_time_field": "dws_risk_vintage_monthly.cohort_month",
+      "metric_type": "atomic",
+      "aliases": [
+        "MOB6原始放款本金",
+        "六个月账龄批次本金"
+      ],
+      "domain": "账龄迁徙",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dws_risk_vintage_monthly"
+      ],
+      "conflict_group": null,
+      "aggregation": "SUM",
+      "base_where": [
+        "mob = 6"
+      ],
+      "measure_expr": "disbursed_amt",
+      "source_table": "dws_risk_vintage_monthly",
+      "compiled_sql": "SELECT SUM(disbursed_amt) AS val FROM \"dws_risk_vintage_monthly\" WHERE (mob = 6)",
+      "last_preview_value": 51268400.0,
+      "sql_tables": [
+        "dws_risk_vintage_monthly"
+      ],
+      "calculation_notes": "只取已可观测的放款批次，按原放款本金记基数，与第 6 月末剩余本金区分。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "risk_vintage_mob6_m1_rate",
+      "name": "Vintage MOB6 M1+ 本金率",
+      "department_owner": "资产风控",
+      "unit": "%",
+      "business_definition": "对放款月后第 6 个自然月末已可观测的放款批次，M1+ 未偿分期本金除以该批次原放款本金。",
+      "default_time_field": "dws_risk_vintage_monthly.cohort_month",
+      "metric_type": "composite",
+      "aliases": [
+        "VintageMOB6M1+本金率",
+        "Vintage MOB6逾期本金率",
+        "六个月账龄本金率"
+      ],
+      "domain": "账龄迁徙",
+      "answer_type": "scalar_rate",
+      "primary_tables": [
+        "dws_risk_vintage_monthly"
+      ],
+      "conflict_group": null,
+      "compose_mode": "ratio",
+      "denominator_id": "risk_vintage_mob6_loan_amt",
+      "depends_on": [
+        "risk_vintage_mob6_m1_amt",
+        "risk_vintage_mob6_loan_amt"
+      ],
+      "numerator_id": "risk_vintage_mob6_m1_amt",
+      "compiled_sql": "WITH _num(val) AS (\nSELECT SUM(m1_plus_principal) AS val FROM \"dws_risk_vintage_monthly\" WHERE (mob = 6)\n), _den(val) AS (\nSELECT SUM(disbursed_amt) AS val FROM \"dws_risk_vintage_monthly\" WHERE (mob = 6)\n)\nSELECT 1.0 * (SELECT val FROM _num) / NULLIF((SELECT val FROM _den), 0) AS val",
+      "last_preview_value": 0.04258977147716722,
+      "sql_tables": [
+        "dws_risk_vintage_monthly"
+      ],
+      "calculation_notes": "六个月观察点未成熟的批次排除。原放款本金作基准，合计时用汇总分子除以汇总分母。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "repay_principal_amt",
+      "name": "已收回本金",
+      "department_owner": "贷后运营",
+      "unit": "元",
+      "business_definition": "截至快照日实际偿还的分期本金，含部分还款和由提前结清清偿的本金。",
+      "default_time_field": "dwd_repay_schedule.paid_date",
+      "metric_type": "atomic",
+      "aliases": [
+        "实收本金",
+        "已还本金",
+        "实还本金",
+        "回收分期本金"
+      ],
+      "domain": "还款结清展期",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_repay_schedule"
+      ],
+      "conflict_group": null,
+      "aggregation": "SUM",
+      "base_where": [],
+      "measure_expr": "paid_principal",
+      "source_table": "dwd_repay_schedule",
+      "compiled_sql": "SELECT SUM(paid_principal) AS val FROM \"dwd_repay_schedule\"",
+      "last_preview_value": 53889850.83,
+      "sql_tables": [
+        "dwd_repay_schedule"
+      ],
+      "calculation_notes": "含部分还款和结清覆盖的本金。按期间拆实收时，部分付款用其实际部分付款日期，以免漏计或重复。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "repay_ontime_inst_cnt",
+      "name": "按时还清分期数",
+      "department_owner": "贷后运营",
+      "unit": "期",
+      "business_definition": "统计截至观测日已到期且最晚在到期日还清的分期。",
+      "default_time_field": "dwd_repay_schedule.due_date",
+      "metric_type": "atomic",
+      "aliases": [
+        "按时还清期数",
+        "分期准时还清量"
+      ],
+      "domain": "还款结清展期",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_repay_schedule"
+      ],
+      "conflict_group": null,
+      "aggregation": "COUNT",
+      "base_where": [
+        "due_date <= :as_of",
+        "paid_date <= due_date"
+      ],
+      "measure_expr": "*",
+      "source_table": "dwd_repay_schedule",
+      "compiled_sql": "SELECT COUNT(*) AS val FROM \"dwd_repay_schedule\" WHERE (due_date <= :as_of) AND (paid_date <= due_date)",
+      "last_preview_value": 54198,
+      "sql_tables": [
+        "dwd_repay_schedule"
+      ],
+      "calculation_notes": "先筛已到期分期，再以是否在到期日或之前全额还清判断是否计入。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "repay_due_inst_cnt",
+      "name": "已到期分期总数",
+      "department_owner": "贷后运营",
+      "unit": "期",
+      "business_definition": "统计截至观测日已到期的分期。",
+      "default_time_field": "dwd_repay_schedule.due_date",
+      "metric_type": "atomic",
+      "aliases": [
+        "到期分期数",
+        "应还到期期数"
+      ],
+      "domain": "还款结清展期",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_repay_schedule"
+      ],
+      "conflict_group": null,
+      "aggregation": "COUNT",
+      "base_where": [
+        "due_date <= :as_of"
+      ],
+      "measure_expr": "*",
+      "source_table": "dwd_repay_schedule",
+      "compiled_sql": "SELECT COUNT(*) AS val FROM \"dwd_repay_schedule\" WHERE (due_date <= :as_of)",
+      "last_preview_value": 67731,
+      "sql_tables": [
+        "dwd_repay_schedule"
+      ],
+      "calculation_notes": "在观察日当天到期的分期也进分母，未来应还分期排除。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "repay_ontime_inst_rate",
+      "name": "到期分期按时还清率",
+      "department_owner": "贷后运营",
+      "unit": "%",
+      "business_definition": "快照日已到期分期中，在应还日或之前还清本金的期数占比，提前结清按实际结清日判断。",
+      "default_time_field": "dwd_repay_schedule.due_date",
+      "metric_type": "composite",
+      "aliases": [
+        "分期按时还清率",
+        "到期分期准时履约率"
+      ],
+      "domain": "还款结清展期",
+      "answer_type": "scalar_rate",
+      "primary_tables": [
+        "dwd_repay_schedule"
+      ],
+      "conflict_group": null,
+      "compose_mode": "ratio",
+      "denominator_id": "repay_due_inst_cnt",
+      "depends_on": [
+        "repay_ontime_inst_cnt",
+        "repay_due_inst_cnt"
+      ],
+      "numerator_id": "repay_ontime_inst_cnt",
+      "compiled_sql": "WITH _num(val) AS (\nSELECT COUNT(*) AS val FROM \"dwd_repay_schedule\" WHERE (due_date <= :as_of) AND (paid_date <= due_date)\n), _den(val) AS (\nSELECT COUNT(*) AS val FROM \"dwd_repay_schedule\" WHERE (due_date <= :as_of)\n)\nSELECT 1.0 * (SELECT val FROM _num) / NULLIF((SELECT val FROM _den), 0) AS val",
+      "last_preview_value": 0.800194888603446,
+      "sql_tables": [
+        "dwd_repay_schedule"
+      ],
+      "calculation_notes": "到期当天计入分母，是否按时须看本金全额清偿日，提前结清按实际清偿日期判断。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "repay_early_settle_order_rate",
+      "name": "提前结清率",
+      "department_owner": "贷后运营",
+      "unit": "%",
+      "business_definition": "首期已到期且产品支持提前结清的已放款借款中，完成提前结清的借款占比。",
+      "default_time_field": "dwd_loan_application.disbursement_time",
+      "metric_type": "composite",
+      "aliases": [
+        "提前全还率",
+        "提前结清借款占比"
+      ],
+      "domain": "还款结清展期",
+      "answer_type": "scalar_rate",
+      "primary_tables": [
+        "dwd_loan_application",
+        "dim_loan_product",
+        "dwd_repay_schedule",
+        "dwd_repay_early_settlement"
+      ],
+      "conflict_group": null,
+      "compose_mode": "custom_sql",
+      "custom_sql": "SELECT AVG(1.0 * (e.loan_apply_id IS NOT NULL))\nFROM dwd_loan_application l JOIN dim_loan_product cfg ON l.product_id = cfg.product_id\nJOIN dwd_repay_schedule p ON p.loan_apply_id = l.loan_apply_id AND p.installment_no = 1\nLEFT JOIN dwd_repay_early_settlement e ON e.loan_apply_id = l.loan_apply_id AND e.settlement_status = 'completed'\nWHERE l.loan_status = 'disbursed' AND cfg.allow_early_settle = 1 AND p.due_date <= :as_of",
+      "depends_on": [
+        "loan_suc_order_cnt",
+        "repay_early_settle_amt"
+      ],
+      "compiled_sql": "SELECT AVG(1.0 * (e.loan_apply_id IS NOT NULL))\nFROM dwd_loan_application l JOIN dim_loan_product cfg ON l.product_id = cfg.product_id\nJOIN dwd_repay_schedule p ON p.loan_apply_id = l.loan_apply_id AND p.installment_no = 1\nLEFT JOIN dwd_repay_early_settlement e ON e.loan_apply_id = l.loan_apply_id AND e.settlement_status = 'completed'\nWHERE l.loan_status = 'disbursed' AND cfg.allow_early_settle = 1 AND p.due_date <= :as_of",
+      "last_preview_value": 0.12129934210526316,
+      "sql_tables": [
+        "dim_loan_product",
+        "dwd_loan_application",
+        "dwd_repay_early_settlement",
+        "dwd_repay_schedule"
+      ],
+      "calculation_notes": "比较有提前结清资格的借款。只提交结清申请尚未办结的借款不计入分子。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "repay_early_settle_amt",
+      "name": "提前结清金额",
+      "department_owner": "贷后运营",
+      "unit": "元",
+      "business_definition": "按结清时间归属。加总实际提前结清款，含剩余本金与提前结清费用。",
+      "default_time_field": "dwd_repay_early_settlement.settlement_time",
+      "metric_type": "atomic",
+      "aliases": [
+        "提前结清款",
+        "提前结清实收额"
+      ],
+      "domain": "还款结清展期",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_repay_early_settlement"
+      ],
+      "conflict_group": null,
+      "aggregation": "SUM",
+      "base_where": [
+        "settlement_status = 'completed'"
+      ],
+      "measure_expr": "total_settled_amt",
+      "source_table": "dwd_repay_early_settlement",
+      "compiled_sql": "SELECT SUM(total_settled_amt) AS val FROM \"dwd_repay_early_settlement\" WHERE (settlement_status = 'completed')",
+      "last_preview_value": 3366524.95,
+      "sql_tables": [
+        "dwd_repay_early_settlement"
+      ],
+      "calculation_notes": "含当次结清剩余本金与结清费，豁免息费单列。与分期实收本金合并时防止重复入账。",
+      "as_of_mode": "point_in_time"
+    },
+    {
+      "metric_id": "repay_extension_order_rate",
+      "name": "展期率",
+      "department_owner": "贷后运营",
+      "unit": "%",
+      "business_definition": "首期已到期且产品支持展期的已放款借款中，完成展期的借款占比。",
+      "default_time_field": "dwd_loan_application.disbursement_time",
+      "metric_type": "composite",
+      "aliases": [
+        "借款延期率",
+        "到期借款展期占比"
+      ],
+      "domain": "还款结清展期",
+      "answer_type": "scalar_rate",
+      "primary_tables": [
+        "dwd_loan_application",
+        "dim_loan_product",
+        "dwd_repay_schedule",
+        "dwd_repay_loan_extension"
+      ],
+      "conflict_group": null,
+      "compose_mode": "custom_sql",
+      "custom_sql": "SELECT AVG(1.0 * (e.loan_apply_id IS NOT NULL))\nFROM dwd_loan_application l JOIN dim_loan_product cfg ON l.product_id = cfg.product_id\nJOIN dwd_repay_schedule p ON p.loan_apply_id = l.loan_apply_id AND p.installment_no = 1\nLEFT JOIN dwd_repay_loan_extension e ON e.loan_apply_id = l.loan_apply_id AND e.extension_status = 'effective'\nWHERE l.loan_status = 'disbursed' AND cfg.allow_extension = 1 AND p.due_date <= :as_of",
+      "depends_on": [
+        "loan_suc_order_cnt",
+        "repay_extension_amt"
+      ],
+      "compiled_sql": "SELECT AVG(1.0 * (e.loan_apply_id IS NOT NULL))\nFROM dwd_loan_application l JOIN dim_loan_product cfg ON l.product_id = cfg.product_id\nJOIN dwd_repay_schedule p ON p.loan_apply_id = l.loan_apply_id AND p.installment_no = 1\nLEFT JOIN dwd_repay_loan_extension e ON e.loan_apply_id = l.loan_apply_id AND e.extension_status = 'effective'\nWHERE l.loan_status = 'disbursed' AND cfg.allow_extension = 1 AND p.due_date <= :as_of",
+      "last_preview_value": 0.07216609303874764,
+      "sql_tables": [
+        "dim_loan_product",
+        "dwd_loan_application",
+        "dwd_repay_loan_extension",
+        "dwd_repay_schedule"
+      ],
+      "calculation_notes": "衡量有展期资格借款的实际展期，按是否已生效判定，请求日期与生效日期可不同。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "repay_extension_amt",
+      "name": "展期金额",
+      "department_owner": "贷后运营",
+      "unit": "元",
+      "business_definition": "按展期生效时间归属。加总发生有效展期时重排的未到期本金。",
+      "default_time_field": "dwd_repay_loan_extension.effective_time",
+      "metric_type": "atomic",
+      "aliases": [
+        "展期本金",
+        "延期金额",
+        "重排本金"
+      ],
+      "domain": "还款结清展期",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_repay_loan_extension"
+      ],
+      "conflict_group": null,
+      "aggregation": "SUM",
+      "base_where": [
+        "extension_status = 'effective'"
+      ],
+      "measure_expr": "extended_principal",
+      "source_table": "dwd_repay_loan_extension",
+      "compiled_sql": "SELECT SUM(extended_principal) AS val FROM \"dwd_repay_loan_extension\" WHERE (extension_status = 'effective')",
+      "last_preview_value": 1911352.96,
+      "sql_tables": [
+        "dwd_repay_loan_extension"
+      ],
+      "calculation_notes": "按生效时间统计重排的未到期本金，展期费用可单列。",
+      "as_of_mode": "point_in_time"
+    },
+    {
+      "metric_id": "coll_entry_principal_amt",
+      "name": "入催本金",
+      "department_owner": "资金财务",
+      "unit": "元",
+      "business_definition": "按入催日归属，加总案件入催时未偿本金。",
+      "default_time_field": "dwd_coll_case.entry_date",
+      "metric_type": "atomic",
+      "aliases": [
+        "催收入案本金",
+        "案件入催未偿本金"
+      ],
+      "domain": "催收作业",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_coll_case"
+      ],
+      "conflict_group": null,
+      "aggregation": "SUM",
+      "base_where": [],
+      "measure_expr": "entry_principal",
+      "source_table": "dwd_coll_case",
+      "compiled_sql": "SELECT SUM(entry_principal) AS val FROM \"dwd_coll_case\"",
+      "last_preview_value": 4593848.16,
+      "sql_tables": [
+        "dwd_coll_case"
+      ],
+      "calculation_notes": "本金取立案时点，不能用随后回款后的余额回填。",
+      "as_of_mode": "point_in_time"
+    },
+    {
+      "metric_id": "coll_recovered_principal_amt",
+      "name": "催回本金",
+      "department_owner": "资金财务",
+      "unit": "元",
+      "business_definition": "按案件入催日归属，加总实际催回的本金。",
+      "default_time_field": "dwd_coll_case.entry_date",
+      "metric_type": "atomic",
+      "aliases": [
+        "催收实收本金",
+        "案件催回本金"
+      ],
+      "domain": "催收作业",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_coll_case"
+      ],
+      "conflict_group": null,
+      "aggregation": "SUM",
+      "base_where": [],
+      "measure_expr": "recovered_principal",
+      "source_table": "dwd_coll_case",
+      "compiled_sql": "SELECT SUM(recovered_principal) AS val FROM \"dwd_coll_case\"",
+      "last_preview_value": 2038779.78,
+      "sql_tables": [
+        "dwd_coll_case"
+      ],
+      "calculation_notes": "以归因给入催案件的实际回款本金为准，含部分回收，案件入催日期与回款日期区分。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "coll_recovery_amt_rate",
+      "name": "催回率（金额）",
+      "department_owner": "资金财务",
+      "unit": "%",
+      "business_definition": "按案件入催日期归属，归因给入催案件的实收本金除以案件入催本金，含部分催回。",
+      "default_time_field": "dwd_coll_case.entry_date",
+      "metric_type": "composite",
+      "aliases": [
+        "催回率",
+        "本金回款率",
+        "部分催回金额率"
+      ],
+      "domain": "催收作业",
+      "answer_type": "scalar_rate",
+      "primary_tables": [
+        "dwd_coll_case"
+      ],
+      "conflict_group": "collection_recovery_grain",
+      "compose_mode": "ratio",
+      "denominator_id": "coll_entry_principal_amt",
+      "depends_on": [
+        "coll_recovered_principal_amt",
+        "coll_entry_principal_amt"
+      ],
+      "numerator_id": "coll_recovered_principal_amt",
+      "compiled_sql": "WITH _num(val) AS (\nSELECT SUM(recovered_principal) AS val FROM \"dwd_coll_case\"\n), _den(val) AS (\nSELECT SUM(entry_principal) AS val FROM \"dwd_coll_case\"\n)\nSELECT 1.0 * (SELECT val FROM _num) / NULLIF((SELECT val FROM _den), 0) AS val",
+      "last_preview_value": 0.4438065232003663,
+      "sql_tables": [
+        "dwd_coll_case"
+      ],
+      "calculation_notes": "按案件入催批次衡量本金回收，部分回款计入分子，息费总收款另看。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "coll_recovered_case_cnt",
+      "name": "全额催回结案数",
+      "department_owner": "催收运营",
+      "unit": "件",
+      "business_definition": "统计已全额催回且结案的案件。",
+      "default_time_field": "dwd_coll_case.entry_date",
+      "metric_type": "atomic",
+      "aliases": [
+        "足额催回结案量",
+        "全额收回结案数"
+      ],
+      "domain": "催收作业",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_coll_case"
+      ],
+      "conflict_group": null,
+      "aggregation": "COUNT",
+      "base_where": [
+        "case_status = 'recovered'",
+        "close_flag = 1"
+      ],
+      "measure_expr": "*",
+      "source_table": "dwd_coll_case",
+      "compiled_sql": "SELECT COUNT(*) AS val FROM \"dwd_coll_case\" WHERE (case_status = 'recovered') AND (close_flag = 1)",
+      "last_preview_value": 1900,
+      "sql_tables": [
+        "dwd_coll_case"
+      ],
+      "calculation_notes": "全额催回且结案两个条件都要满足。仅部分回收的结案排除。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "coll_entry_case_cnt",
+      "name": "入催总案件数",
+      "department_owner": "催收运营",
+      "unit": "件",
+      "business_definition": "统计全部入催案件，含尚未结案的案件。",
+      "default_time_field": "dwd_coll_case.entry_date",
+      "metric_type": "atomic",
+      "aliases": [
+        "案件入催量",
+        "催收案件总数"
+      ],
+      "domain": "催收作业",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_coll_case"
+      ],
+      "conflict_group": null,
+      "aggregation": "COUNT",
+      "base_where": [],
+      "measure_expr": "*",
+      "source_table": "dwd_coll_case",
+      "compiled_sql": "SELECT COUNT(*) AS val FROM \"dwd_coll_case\"",
+      "last_preview_value": 5403,
+      "sql_tables": [
+        "dwd_coll_case"
+      ],
+      "calculation_notes": "立案后即计入入催批次，未结案也计入。",
+      "as_of_mode": "point_in_time"
+    },
+    {
+      "metric_id": "coll_recovery_case_rate",
+      "name": "催回率（案件数）",
+      "department_owner": "催收运营",
+      "unit": "%",
+      "business_definition": "完全收回且已结案的催收案件数除以入催案件总数。",
+      "default_time_field": "dwd_coll_case.entry_date",
+      "metric_type": "composite",
+      "aliases": [
+        "催回率",
+        "催回结案率",
+        "全额催回案件率"
+      ],
+      "domain": "催收作业",
+      "answer_type": "scalar_rate",
+      "primary_tables": [
+        "dwd_coll_case"
+      ],
+      "conflict_group": "collection_recovery_grain",
+      "compose_mode": "ratio",
+      "denominator_id": "coll_entry_case_cnt",
+      "depends_on": [
+        "coll_recovered_case_cnt",
+        "coll_entry_case_cnt"
+      ],
+      "numerator_id": "coll_recovered_case_cnt",
+      "compiled_sql": "WITH _num(val) AS (\nSELECT COUNT(*) AS val FROM \"dwd_coll_case\" WHERE (case_status = 'recovered') AND (close_flag = 1)\n), _den(val) AS (\nSELECT COUNT(*) AS val FROM \"dwd_coll_case\"\n)\nSELECT 1.0 * (SELECT val FROM _num) / NULLIF((SELECT val FROM _den), 0) AS val",
+      "last_preview_value": 0.3516564871367759,
+      "sql_tables": [
+        "dwd_coll_case"
+      ],
+      "calculation_notes": "按案件入催日期归属。部分催回、非回收结案均不进分子。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "coll_entry_order_rate",
+      "name": "借款入催率",
+      "department_owner": "催收运营",
+      "unit": "%",
+      "business_definition": "首期账龄在快照日已可达到 M1 的借款中，至少有一个分期入催案件的借款占比。",
+      "default_time_field": "dwd_loan_application.disbursement_time",
+      "metric_type": "composite",
+      "aliases": [
+        "入催率",
+        "借款进催占比"
+      ],
+      "domain": "催收作业",
+      "answer_type": "scalar_rate",
+      "primary_tables": [
+        "dwd_loan_application",
+        "dwd_repay_schedule",
+        "dwd_coll_case"
+      ],
+      "conflict_group": null,
+      "compose_mode": "custom_sql",
+      "custom_sql": "WITH entered AS (SELECT DISTINCT loan_apply_id FROM dwd_coll_case)\nSELECT AVG(1.0 * (e.loan_apply_id IS NOT NULL))\nFROM dwd_loan_application l JOIN dwd_repay_schedule p ON l.loan_apply_id = p.loan_apply_id\nLEFT JOIN entered e ON l.loan_apply_id = e.loan_apply_id\nWHERE l.loan_status = 'disbursed' AND p.installment_no = 1 AND p.due_date < date(:as_of, '-30 days')",
+      "depends_on": [
+        "loan_suc_order_cnt",
+        "coll_entry_principal_amt"
+      ],
+      "compiled_sql": "WITH entered AS (SELECT DISTINCT loan_apply_id FROM dwd_coll_case)\nSELECT AVG(1.0 * (e.loan_apply_id IS NOT NULL))\nFROM dwd_loan_application l JOIN dwd_repay_schedule p ON l.loan_apply_id = p.loan_apply_id\nLEFT JOIN entered e ON l.loan_apply_id = e.loan_apply_id\nWHERE l.loan_status = 'disbursed' AND p.installment_no = 1 AND p.due_date < date(:as_of, '-30 days')",
+      "last_preview_value": 0.20619170470331416,
+      "sql_tables": [
+        "dwd_coll_case",
+        "dwd_loan_application",
+        "dwd_repay_schedule"
+      ],
+      "calculation_notes": "首期应还日距观测日须超过 30 天才进入分母，同一借款有多个入催案件仍只计一笔借款。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "coll_ptp_kept_cnt",
+      "name": "足额履约 PTP 数",
+      "department_owner": "催收运营",
+      "unit": "次",
+      "business_definition": "统计已到期且足额履约的还款承诺。",
+      "default_time_field": "dwd_coll_ptp.promise_due_date",
+      "metric_type": "atomic",
+      "aliases": [
+        "足额兑现承诺数",
+        "PTP足额履约笔数"
+      ],
+      "domain": "催收作业",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_coll_ptp"
+      ],
+      "conflict_group": null,
+      "aggregation": "COUNT",
+      "base_where": [
+        "promise_due_date <= :as_of",
+        "ptp_status = 'kept'"
+      ],
+      "measure_expr": "*",
+      "source_table": "dwd_coll_ptp",
+      "compiled_sql": "SELECT COUNT(*) AS val FROM \"dwd_coll_ptp\" WHERE (promise_due_date <= :as_of) AND (ptp_status = 'kept')",
+      "last_preview_value": 1469,
+      "sql_tables": [
+        "dwd_coll_ptp"
+      ],
+      "calculation_notes": "截至观测日已经到期且足额履约才纳入，部分履约和爽约另计。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "coll_ptp_mature_cnt",
+      "name": "到期已定果 PTP 总数",
+      "department_owner": "催收运营",
+      "unit": "次",
+      "business_definition": "统计已到期且结果为足额、部分履约或违约的还款承诺。",
+      "default_time_field": "dwd_coll_ptp.promise_due_date",
+      "metric_type": "atomic",
+      "aliases": [
+        "PTP到期已定果数",
+        "到期已定果承诺数"
+      ],
+      "domain": "催收作业",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_coll_ptp"
+      ],
+      "conflict_group": null,
+      "aggregation": "COUNT",
+      "base_where": [
+        "promise_due_date <= :as_of",
+        "ptp_status IN ('kept', 'partial', 'broken')"
+      ],
+      "measure_expr": "*",
+      "source_table": "dwd_coll_ptp",
+      "compiled_sql": "SELECT COUNT(*) AS val FROM \"dwd_coll_ptp\" WHERE (promise_due_date <= :as_of) AND (ptp_status IN ('kept', 'partial', 'broken'))",
+      "last_preview_value": 4074,
+      "sql_tables": [
+        "dwd_coll_ptp"
+      ],
+      "calculation_notes": "承诺须已到期且已定结果。部分履约及爽约计入，待定承诺排除。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "coll_ptp_kept_rate",
+      "name": "PTP 履约率",
+      "department_owner": "催收运营",
+      "unit": "%",
+      "business_definition": "承诺应还日已到且履约结果已确定的记录中，按承诺足额还款的占比。",
+      "default_time_field": "dwd_coll_ptp.promise_due_date",
+      "metric_type": "composite",
+      "aliases": [
+        "PTP履约率",
+        "PTP",
+        "承诺还款履约率"
+      ],
+      "domain": "催收作业",
+      "answer_type": "scalar_rate",
+      "primary_tables": [
+        "dwd_coll_ptp"
+      ],
+      "conflict_group": null,
+      "compose_mode": "ratio",
+      "denominator_id": "coll_ptp_mature_cnt",
+      "depends_on": [
+        "coll_ptp_kept_cnt",
+        "coll_ptp_mature_cnt"
+      ],
+      "numerator_id": "coll_ptp_kept_cnt",
+      "compiled_sql": "WITH _num(val) AS (\nSELECT COUNT(*) AS val FROM \"dwd_coll_ptp\" WHERE (promise_due_date <= :as_of) AND (ptp_status = 'kept')\n), _den(val) AS (\nSELECT COUNT(*) AS val FROM \"dwd_coll_ptp\" WHERE (promise_due_date <= :as_of) AND (ptp_status IN ('kept', 'partial', 'broken'))\n)\nSELECT 1.0 * (SELECT val FROM _num) / NULLIF((SELECT val FROM _den), 0) AS val",
+      "last_preview_value": 0.3605792832596956,
+      "sql_tables": [
+        "dwd_coll_ptp"
+      ],
+      "calculation_notes": "按承诺应还日归属。到期且结果已确定才进入分母，其中足额履约进分子，部分履约与爽约只进分母，待定排除。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "coll_call_connected_cnt",
+      "name": "电话外呼接通次数",
+      "department_owner": "催收运营",
+      "unit": "次",
+      "business_definition": "统计已执行且接通的电话外呼。",
+      "default_time_field": "dwd_coll_action.action_time",
+      "metric_type": "atomic",
+      "aliases": [
+        "外呼接通量",
+        "已接通电话次数"
+      ],
+      "domain": "催收作业",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_coll_action"
+      ],
+      "conflict_group": null,
+      "aggregation": "COUNT",
+      "base_where": [
+        "contact_channel = 'phone'",
+        "action_status = 'completed'",
+        "connected_flag = 1"
+      ],
+      "measure_expr": "*",
+      "source_table": "dwd_coll_action",
+      "compiled_sql": "SELECT COUNT(*) AS val FROM \"dwd_coll_action\" WHERE (contact_channel = 'phone') AND (action_status = 'completed') AND (connected_flag = 1)",
+      "last_preview_value": 9785,
+      "sql_tables": [
+        "dwd_coll_action"
+      ],
+      "calculation_notes": "按电话动作计数，只纳入已执行并实际接通的记录。",
+      "as_of_mode": "point_in_time"
+    },
+    {
+      "metric_id": "coll_call_completed_cnt",
+      "name": "已执行电话外呼总次数",
+      "department_owner": "催收运营",
+      "unit": "次",
+      "business_definition": "统计全部已执行的电话外呼。",
+      "default_time_field": "dwd_coll_action.action_time",
+      "metric_type": "atomic",
+      "aliases": [
+        "电话外呼执行量",
+        "实际外呼次数"
+      ],
+      "domain": "催收作业",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_coll_action"
+      ],
+      "conflict_group": null,
+      "aggregation": "COUNT",
+      "base_where": [
+        "contact_channel = 'phone'",
+        "action_status = 'completed'"
+      ],
+      "measure_expr": "*",
+      "source_table": "dwd_coll_action",
+      "compiled_sql": "SELECT COUNT(*) AS val FROM \"dwd_coll_action\" WHERE (contact_channel = 'phone') AND (action_status = 'completed')",
+      "last_preview_value": 17308,
+      "sql_tables": [
+        "dwd_coll_action"
+      ],
+      "calculation_notes": "只计已执行的电话动作，已执行但未接通的仍计入。",
+      "as_of_mode": "point_in_time"
+    },
+    {
+      "metric_id": "coll_call_connect_rate",
+      "name": "催收外呼接通率",
+      "department_owner": "催收运营",
+      "unit": "%",
+      "business_definition": "按作业时间统计已执行电话动作的接通比例，动作以规范作业渠道识别。",
+      "default_time_field": "dwd_coll_action.action_time",
+      "metric_type": "composite",
+      "aliases": [
+        "电话外呼接通率",
+        "催收电话接通率"
+      ],
+      "domain": "催收作业",
+      "answer_type": "scalar_rate",
+      "primary_tables": [
+        "dwd_coll_action"
+      ],
+      "conflict_group": null,
+      "compose_mode": "ratio",
+      "denominator_id": "coll_call_completed_cnt",
+      "depends_on": [
+        "coll_call_connected_cnt",
+        "coll_call_completed_cnt"
+      ],
+      "numerator_id": "coll_call_connected_cnt",
+      "compiled_sql": "WITH _num(val) AS (\nSELECT COUNT(*) AS val FROM \"dwd_coll_action\" WHERE (contact_channel = 'phone') AND (action_status = 'completed') AND (connected_flag = 1)\n), _den(val) AS (\nSELECT COUNT(*) AS val FROM \"dwd_coll_action\" WHERE (contact_channel = 'phone') AND (action_status = 'completed')\n)\nSELECT 1.0 * (SELECT val FROM _num) / NULLIF((SELECT val FROM _den), 0) AS val",
+      "last_preview_value": 0.5653455049688005,
+      "sql_tables": [
+        "dwd_coll_action"
+      ],
+      "calculation_notes": "用规范触达渠道识别电话动作，同一案件多次已执行外呼分别计数。",
+      "as_of_mode": "point_in_time"
+    },
+    {
+      "metric_id": "rev_loan_weighted_rate_amt",
+      "name": "放款本金乘年化利率合计",
+      "department_owner": "资金财务",
+      "unit": "元·率",
+      "business_definition": "在逐笔放款上计算合同放款本金乘合同年化利率并求和。",
+      "default_time_field": "dwd_loan_application.disbursement_time",
+      "metric_type": "atomic",
+      "aliases": [
+        "合同年率本金乘积之和",
+        "放款本金加权年化合计"
+      ],
+      "domain": "收益与定价",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_loan_application"
+      ],
+      "conflict_group": null,
+      "aggregation": "SUM",
+      "base_where": [
+        "loan_status = 'disbursed'"
+      ],
+      "measure_expr": "disbursed_amount * annual_interest_rate",
+      "source_table": "dwd_loan_application",
+      "compiled_sql": "SELECT SUM(disbursed_amount * annual_interest_rate) AS val FROM \"dwd_loan_application\" WHERE (loan_status = 'disbursed')",
+      "last_preview_value": 9616632.2,
+      "sql_tables": [
+        "dwd_loan_application"
+      ],
+      "calculation_notes": "对每笔成功放款以合同本金乘小数年利率再求和，是加权年化利率的分子。",
+      "as_of_mode": "point_in_time"
+    },
+    {
+      "metric_id": "rev_loan_weighted_annual_rate",
+      "name": "放款加权平均年化利率",
+      "department_owner": "资金财务",
+      "unit": "%",
+      "business_definition": "按放款日归属，以每笔放款合同本金加权的实际定价年化利率。",
+      "default_time_field": "dwd_loan_application.disbursement_time",
+      "metric_type": "composite",
+      "aliases": [
+        "合同年率加权均值",
+        "放款加权年利率",
+        "加权年化利率"
+      ],
+      "domain": "收益与定价",
+      "answer_type": "scalar_rate",
+      "primary_tables": [
+        "dwd_loan_application"
+      ],
+      "conflict_group": null,
+      "compose_mode": "ratio",
+      "denominator_id": "loan_suc_amt",
+      "depends_on": [
+        "rev_loan_weighted_rate_amt",
+        "loan_suc_amt"
+      ],
+      "numerator_id": "rev_loan_weighted_rate_amt",
+      "compiled_sql": "WITH _num(val) AS (\nSELECT SUM(disbursed_amount * annual_interest_rate) AS val FROM \"dwd_loan_application\" WHERE (loan_status = 'disbursed')\n), _den(val) AS (\nSELECT SUM(disbursed_amount) AS val FROM \"dwd_loan_application\" WHERE (loan_status = 'disbursed')\n)\nSELECT 1.0 * (SELECT val FROM _num) / NULLIF((SELECT val FROM _den), 0) AS val",
+      "last_preview_value": 0.1485136820972163,
+      "sql_tables": [
+        "dwd_loan_application"
+      ],
+      "calculation_notes": "分子为逐笔合同年利率乘原放款本金之和，分母为成功放款本金。未放款和基础报价排除，统一使用小数年利率。",
+      "as_of_mode": "point_in_time"
+    },
+    {
+      "metric_id": "rev_upfront_fee_amt",
+      "name": "放款实收前置费",
+      "department_owner": "资金财务",
+      "unit": "元",
+      "business_definition": "加总成功放款时实际扣收的前置费用。",
+      "default_time_field": "dwd_loan_application.disbursement_time",
+      "metric_type": "atomic",
+      "aliases": [
+        "实收前置服务费",
+        "放款实扣费用"
+      ],
+      "domain": "收益与定价",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_loan_application"
+      ],
+      "conflict_group": null,
+      "aggregation": "SUM",
+      "base_where": [
+        "loan_status = 'disbursed'"
+      ],
+      "measure_expr": "upfront_fee",
+      "source_table": "dwd_loan_application",
+      "compiled_sql": "SELECT SUM(upfront_fee) AS val FROM \"dwd_loan_application\" WHERE (loan_status = 'disbursed')",
+      "last_preview_value": 551145.45,
+      "sql_tables": [
+        "dwd_loan_application"
+      ],
+      "calculation_notes": "取成功放款时实扣费用，总合同服务费及分期收取费用另计。",
+      "as_of_mode": "point_in_time"
+    },
+    {
+      "metric_id": "rev_repay_charge_amt",
+      "name": "还款实收利息费用及罚息",
+      "department_owner": "资金财务",
+      "unit": "元",
+      "business_definition": "加总快照日已收到的分期实还利息、费用与罚息。",
+      "default_time_field": "dwd_repay_schedule.paid_date",
+      "metric_type": "atomic",
+      "aliases": [
+        "分期实收息费",
+        "实收还款息费及罚息"
+      ],
+      "domain": "收益与定价",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_repay_schedule"
+      ],
+      "conflict_group": null,
+      "aggregation": "SUM",
+      "base_where": [],
+      "measure_expr": "paid_interest + paid_fee + paid_penalty",
+      "source_table": "dwd_repay_schedule",
+      "compiled_sql": "SELECT SUM(paid_interest + paid_fee + paid_penalty) AS val FROM \"dwd_repay_schedule\"",
+      "last_preview_value": 3377737.76,
+      "sql_tables": [
+        "dwd_repay_schedule"
+      ],
+      "calculation_notes": "含已实收的利息、费用与罚息，未来计划收款及分期偿还本金排除。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "rev_settle_penalty_amt",
+      "name": "提前结清实收违约金",
+      "department_owner": "资金财务",
+      "unit": "元",
+      "business_definition": "加总已完成提前结清记录的实收违约金。",
+      "default_time_field": "dwd_repay_early_settlement.settlement_time",
+      "metric_type": "atomic",
+      "aliases": [
+        "结清实收违约金",
+        "提前结清实收费"
+      ],
+      "domain": "收益与定价",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_repay_early_settlement"
+      ],
+      "conflict_group": null,
+      "aggregation": "SUM",
+      "base_where": [
+        "settlement_status = 'completed'"
+      ],
+      "measure_expr": "early_settle_penalty",
+      "source_table": "dwd_repay_early_settlement",
+      "compiled_sql": "SELECT SUM(early_settle_penalty) AS val FROM \"dwd_repay_early_settlement\" WHERE (settlement_status = 'completed')",
+      "last_preview_value": 44249.09,
+      "sql_tables": [
+        "dwd_repay_early_settlement"
+      ],
+      "calculation_notes": "只纳入办理完成且实际收取的提前结清违约金，豁免费用排除。",
+      "as_of_mode": "point_in_time"
+    },
+    {
+      "metric_id": "rev_coupon_subsidy_amt",
+      "name": "核销补贴金额",
+      "department_owner": "增长运营",
+      "unit": "元",
+      "business_definition": "仅加总已核销券的实际补贴金额。",
+      "default_time_field": "dwd_mkt_coupon_grant.redeem_time",
+      "metric_type": "atomic",
+      "aliases": [
+        "实际核销券补贴额",
+        "核销补贴实付额"
+      ],
+      "domain": "收益与定价",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_mkt_coupon_grant"
+      ],
+      "conflict_group": null,
+      "aggregation": "SUM",
+      "base_where": [
+        "coupon_status = 'redeemed'"
+      ],
+      "measure_expr": "actual_subsidy_amt",
+      "source_table": "dwd_mkt_coupon_grant",
+      "compiled_sql": "SELECT SUM(actual_subsidy_amt) AS val FROM \"dwd_mkt_coupon_grant\" WHERE (coupon_status = 'redeemed')",
+      "last_preview_value": 26678.11,
+      "sql_tables": [
+        "dwd_mkt_coupon_grant"
+      ],
+      "calculation_notes": "按核销时间归属，仅纳入实付补贴，未核销券面值排除。",
+      "as_of_mode": "point_in_time"
+    },
+    {
+      "metric_id": "rev_all_in_charge_rate",
+      "name": "综合费率（实收）",
+      "department_owner": "资金财务",
+      "unit": "%",
+      "business_definition": "放款批次截至快照日实收的前置服务费、利息、分期费用、逾期罚息和提前结清费合计，扣除已核销费用补贴，再除以放款本金。",
+      "default_time_field": "dwd_loan_application.disbursement_time",
+      "metric_type": "composite",
+      "aliases": [
+        "综合费率",
+        "实收综合费率"
+      ],
+      "domain": "收益与定价",
+      "answer_type": "scalar_rate",
+      "primary_tables": [
+        "dwd_loan_application",
+        "dwd_repay_schedule",
+        "dwd_repay_early_settlement",
+        "dwd_mkt_coupon_grant"
+      ],
+      "conflict_group": null,
+      "compose_mode": "formula",
+      "depends_on": [
+        "rev_upfront_fee_amt",
+        "rev_repay_charge_amt",
+        "rev_settle_penalty_amt",
+        "rev_coupon_subsidy_amt",
+        "loan_suc_amt"
+      ],
+      "formula": "1.0 * ({rev_upfront_fee_amt} + {rev_repay_charge_amt} + {rev_settle_penalty_amt} - {rev_coupon_subsidy_amt}) / NULLIF({loan_suc_amt}, 0)",
+      "compiled_sql": "WITH _ref_0(val) AS (\nSELECT SUM(upfront_fee) AS val FROM \"dwd_loan_application\" WHERE (loan_status = 'disbursed')\n), _ref_1(val) AS (\nSELECT SUM(paid_interest + paid_fee + paid_penalty) AS val FROM \"dwd_repay_schedule\"\n), _ref_2(val) AS (\nSELECT SUM(early_settle_penalty) AS val FROM \"dwd_repay_early_settlement\" WHERE (settlement_status = 'completed')\n), _ref_3(val) AS (\nSELECT SUM(actual_subsidy_amt) AS val FROM \"dwd_mkt_coupon_grant\" WHERE (coupon_status = 'redeemed')\n), _ref_4(val) AS (\nSELECT SUM(disbursed_amount) AS val FROM \"dwd_loan_application\" WHERE (loan_status = 'disbursed')\n)\nSELECT 1.0 * ( CAST((SELECT val FROM _ref_0) AS REAL) + CAST((SELECT val FROM _ref_1) AS REAL) + CAST((SELECT val FROM _ref_2) AS REAL) - CAST((SELECT val FROM _ref_3) AS REAL) ) / NULLIF ( CAST((SELECT val FROM _ref_4) AS REAL) , 0 ) AS val",
+      "last_preview_value": 0.06094674630323153,
+      "sql_tables": [
+        "dwd_loan_application",
+        "dwd_mkt_coupon_grant",
+        "dwd_repay_early_settlement",
+        "dwd_repay_schedule"
+      ],
+      "calculation_notes": "按放款批次观察截至观测日的已实收，保持各项收入和核销补贴处于同一批次与收款范围。不同账龄注明观察窗口。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "rev_coupon_subsidy_rate",
+      "name": "优惠券补贴率",
+      "department_owner": "增长运营",
+      "unit": "%",
+      "business_definition": "以核销时间统计实际优惠券补贴金额，除以同一观测范围内成功放款的合同本金。",
+      "default_time_field": "dwd_mkt_coupon_grant.redeem_time",
+      "metric_type": "composite",
+      "aliases": [
+        "券补贴率",
+        "核销补贴强度"
+      ],
+      "domain": "收益与定价",
+      "answer_type": "scalar_rate",
+      "primary_tables": [
+        "dwd_mkt_coupon_grant",
+        "dwd_loan_application"
+      ],
+      "conflict_group": null,
+      "compose_mode": "ratio",
+      "denominator_id": "loan_suc_amt",
+      "depends_on": [
+        "rev_coupon_subsidy_amt",
+        "loan_suc_amt"
+      ],
+      "numerator_id": "rev_coupon_subsidy_amt",
+      "compiled_sql": "WITH _num(val) AS (\nSELECT SUM(actual_subsidy_amt) AS val FROM \"dwd_mkt_coupon_grant\" WHERE (coupon_status = 'redeemed')\n), _den(val) AS (\nSELECT SUM(disbursed_amount) AS val FROM \"dwd_loan_application\" WHERE (loan_status = 'disbursed')\n)\nSELECT 1.0 * (SELECT val FROM _num) / NULLIF((SELECT val FROM _den), 0) AS val",
+      "last_preview_value": 0.00041200123547353385,
+      "sql_tables": [
+        "dwd_loan_application",
+        "dwd_mkt_coupon_grant"
+      ],
+      "calculation_notes": "使用实际核销补贴。券面值和预估营销投入分别核算，分母取同一观测范围的成功放款本金。",
+      "as_of_mode": "current_only"
+    }
+  ]
+}
