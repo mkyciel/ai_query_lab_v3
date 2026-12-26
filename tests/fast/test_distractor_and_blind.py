@@ -1,0 +1,264 @@
+"""覆盖干扰目录隔离、浏览器盲测与公开开发集评测。"""
+
+import importlib.util
+import json
+import unittest
+from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+from time import monotonic, sleep
+from unittest.mock import patch
+
+from openpyxl import load_workbook
+
+from blind_eval_runner import BlindEvalManager
+from catalog import CatalogStore
+from distractor_eval import evaluate_table_retrieval_robustness, load_distractor_catalog
+from llm_audit import call_llm_audited
+from project_paths import PROJECT_ROOT
+
+
+spec = importlib.util.spec_from_file_location("run_phase1_eval", PROJECT_ROOT / "tools/run_phase1_eval.py")
+phase1_eval = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(phase1_eval)
+
+
+PRIVATE_QUESTION = "仅驻留内存的示例题面（标记 8db2）"
+PRIVATE_SQL = "SELECT 1729 /* 内存参考标记 */"
+PRIVATE_TRACE = "内存轨迹标记 a1ef"
+
+
+def _write_json(path, value):
+    path.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
+
+
+class DistractorTests(unittest.TestCase):
+    def test_external_catalog_validates_structure(self):
+        entry = {"name": "占位表", "description": "", "search_aliases": [], "fields": {}}
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "fixture.json"
+            _write_json(path, {"tables": {"mock_tbl_01": entry}})
+            self.assertEqual(load_distractor_catalog(path), {"mock_tbl_01": entry})
+            _write_json(path, {"tables": {"mock_tbl_01": {**entry, "search_aliases": "文本"}}})
+            with self.assertRaisesRegex(ValueError, "文本列表"):
+                load_distractor_catalog(path)
+
+    def test_40_in_memory_distractors_and_recall(self):
+        def table(name, title):
+            return {"table": name, "name": title, "description": "", "search_aliases": [], "fields": {}}
+
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            sources = {
+                "mock_source_a": table("mock_source_a", "测试目录"),
+                "mock_source_b": table("mock_source_b", "第二目录"),
+            }
+            _write_json(root / "entities.json", {
+                "tables": sources, "scopes": {"all": list(sources), "phase1": list(sources)},
+            })
+            _write_json(root / "metrics.json", {"metrics": [{
+                "metric_id": "mock_metric", "name": "第二目录别名", "primary_tables": ["mock_source_b"],
+            }]})
+            _write_json(root / "relations.json", {"relations": []})
+            _write_json(root / "enums_and_cleaning.json", {"enums": {}, "cleaning_rules": []})
+            _write_json(root / "policies_and_rules.json", {})
+            (root / "handbook.md").write_text("", encoding="utf-8")
+            before = {path.name: path.stat().st_mtime_ns for path in root.iterdir()}
+
+            distractors = {
+                f"mock_tbl_{index:02d}": table(f"mock_tbl_{index:02d}", "测试目录查询")
+                for index in range(1, 41)
+            }
+            questions = [
+                {"id": "mock_a", "question": "测试目录查询",
+                 "ground_truth_sql": "WITH mock_cte AS (SELECT * FROM mock_source_a) SELECT * FROM mock_cte"},
+                {"id": "mock_b", "question": "第二目录别名",
+                 "ground_truth_sql": "SELECT * FROM mock_source_b"},
+                {"id": "mock_c", "question": "范围澄清"},
+            ]
+            result = evaluate_table_retrieval_robustness(
+                questions, distractor_tables=distractors, top_k=1, catalog_dir=root,
+            )
+            self.assertEqual(result["baseline_table_recall"], 1.0)
+            self.assertEqual(result["distractor_table_recall"], 0.5)
+            self.assertEqual(result["drop_pp"], 50.0)
+            self.assertFalse(result["passed"])
+            self.assertEqual(result["distractor_count"], 40)
+            self.assertEqual(result["per_question_summary"][0]["required_tables"], ["mock_source_a"])
+            self.assertIn("mock_tbl_01", result["per_question_summary"][0]["distractor_candidates"])
+            self.assertEqual({path.name: path.stat().st_mtime_ns for path in root.iterdir()}, before)
+            self.assertEqual(CatalogStore(root, scope="phase1").get_scope_tables(), list(sources))
+
+
+class BlindEvalTests(unittest.TestCase):
+    @staticmethod
+    def _payload():
+        return {"questions": [{
+            "id": "mock_private", "question": PRIVATE_QUESTION, "ground_truth_sql": PRIVATE_SQL,
+            "expected_behavior": "answer", "expected_answer_type": "scalar_number", "expected_value": 1729,
+            "tolerance": 0, "category": PRIVATE_QUESTION,
+        }]}
+
+    def _wait_for(self, manager, statuses, *, completed_attempts=0):
+        deadline = monotonic() + 8
+        while monotonic() < deadline:
+            state = manager.get_status()
+            if state["status"] in statuses and state["completed_attempts"] >= completed_attempts:
+                return state
+            sleep(0.01)
+        self.fail(f"盲测任务未到达预期状态（{manager.get_status()['status']}）")
+
+    def test_scoring_progress_audit_suppression_and_safe_exports(self):
+        def runner(question, *, eval_mode, scope, as_of):
+            self.assertEqual(question, PRIVATE_QUESTION)
+            self.assertTrue(eval_mode)
+            self.assertEqual(scope, "phase1")
+            self.assertTrue(as_of)
+            call_llm_audited("mock_stage", question, [], config={"model": "mock"})
+            return {
+                "status": "answered", "sql": PRIVATE_SQL, "rows": [[1729]],
+                "verification": {"status": "passed"}, "trace_steps": [{"detail": PRIVATE_TRACE}],
+            }
+
+        model_response = {"model": "mock", "tool_calls": [], "usage": {"total_tokens": 9}}
+        with TemporaryDirectory() as temp:
+            manager = BlindEvalManager(runs_dir=temp)
+            with patch("llm_audit.request_chat_completion", return_value=model_response) as model, patch(
+                "llm_audit._write_log"
+            ) as audit:
+                job = manager.start_job(self._payload(), runs=3, save_summary=True, query_runner=runner)
+                state = self._wait_for(manager, {"finished", "failed"})
+                self.assertEqual(state["status"], "finished")
+                self.assertEqual(manager.get_status(job)["completed_attempts"], 3)
+                self.assertEqual(model.call_count, 3)
+                audit.assert_not_called()
+
+            summary = state["summary"]
+            self.assertEqual(summary["numeric_accuracy"], 1)
+            self.assertEqual(summary["consistent_numeric_rate"], 1)
+            self.assertEqual(summary["catalog_revision"], state["catalog_revision"])
+            details = manager.get_details()
+            self.assertEqual(details[0]["question"]["question"], PRIVATE_QUESTION)
+            self.assertEqual(details[0]["result"]["trace_steps"][0]["detail"], PRIVATE_TRACE)
+            details.clear()
+            self.assertEqual(len(manager.get_details()), 3)
+
+            saved, = Path(temp).glob("blind_summary_*.json")
+            raw_json = saved.read_text(encoding="utf-8")
+            self.assertEqual(json.loads(raw_json), summary)
+            excel = manager.export_summary_excel()
+            workbook = load_workbook(BytesIO(excel))
+            cells = list(workbook.active.values)
+            workbook.close()
+            self.assertIn("数值正确率", [row[1] for row in cells])
+            archive = manager.export_proctor_archive()
+            for text in (raw_json, json.dumps(cells, ensure_ascii=False), archive.decode("utf-8")):
+                for private in (PRIVATE_QUESTION, PRIVATE_SQL, PRIVATE_TRACE, "records", "mock_private"):
+                    self.assertNotIn(private, text)
+
+            with patch("blind_eval_runner.MAX_ARCHIVE_BYTES", len(archive) - 1):
+                with self.assertRaisesRegex(ValueError, "64 MiB"):
+                    manager.import_proctor_archive(archive)
+                with self.assertRaisesRegex(ValueError, "64 MiB"):
+                    manager.export_proctor_archive()
+            restored = manager.import_proctor_archive(archive)
+            self.assertEqual(restored["status"], "imported")
+            self.assertEqual(restored["summary"], summary)
+            self.assertEqual(manager.get_details(), [])
+            self.assertEqual(manager.clear_job()["status"], "idle")
+
+    def test_cancel_stops_pending_work_and_clear_releases_details(self):
+        entered, release = Event(), Event()
+        calls = []
+
+        def runner(question, **options):
+            calls.append(question)
+            if len(calls) > 1:
+                entered.set()
+                release.wait(8)
+            return {"status": "answered", "answer_text": "回答", "verification": {"status": "passed"}}
+
+        payload = [{"question": f"占位问题 {index}", "expected_behavior": "doc_rag"} for index in range(4)]
+        with TemporaryDirectory() as temp:
+            manager = BlindEvalManager(runs_dir=temp)
+            job = manager.start_job(payload, concurrency=1, query_runner=runner)
+            try:
+                self.assertTrue(entered.wait(8))
+                state = self._wait_for(manager, {"running"}, completed_attempts=1)
+                self.assertEqual(state["status"], "running")
+                self.assertEqual(state["total_attempts"], 4)
+                self.assertEqual(manager.cancel_job(job)["status"], "cancelling")
+                with self.assertRaises(RuntimeError):
+                    manager.clear_job()
+            finally:
+                release.set()
+            state = self._wait_for(manager, {"cancelled", "failed"})
+            self.assertEqual(state["status"], "cancelled")
+            self.assertEqual(state["completed_attempts"], 1)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(len(manager.get_details()), 1)
+            self.assertEqual(list(Path(temp).iterdir()), [])
+            manager.clear_job()
+            self.assertEqual(manager.get_details(), [])
+
+
+class Phase1EvalTests(unittest.TestCase):
+    def test_phase1_selects_exact_sql_cohort_and_non_sql(self):
+        benchmark = json.loads(phase1_eval.PUBLIC_BENCHMARK.read_text(encoding="utf-8"))
+        catalog = CatalogStore(scope="phase1")
+        self.assertEqual(len(catalog.get_scope_tables()), 7)
+        sql = phase1_eval.select_questions(benchmark, catalog=catalog, include_non_sql=False)
+        full = phase1_eval.select_questions(benchmark, catalog=catalog)
+        self.assertEqual(len(sql), 30)
+        self.assertEqual(len(full), 39)
+        self.assertEqual({item["expected_behavior"] for item in full if item not in sql},
+                         {"doc_rag", "clarify", "reject"})
+        self.assertEqual(len(phase1_eval.select_questions(benchmark, scope="all", include_non_sql=False)), 39)
+
+    def test_public_report_summary_and_baseline_gate(self):
+        question = {
+            "id": "mock_public", "question": "示例问题", "expected_behavior": "answer",
+            "expected_answer_type": "scalar_number", "expected_value": 2, "tolerance": 0,
+            "ground_truth_sql": "SELECT 2 WHERE 2 = 2",
+        }
+        calls = []
+
+        def runner(text, **options):
+            calls.append(options)
+            return {
+                "status": "answered", "sql": question["ground_truth_sql"], "route": "direct_metric",
+                "verification": {"status": "passed"}, "llm_call_count": 1, "latency_ms": 123,
+                "total_tokens": 20, "shadow_comparison": {"status": "answered"},
+            }
+
+        with patch.object(phase1_eval, "select_questions", return_value=[question]):
+            report = phase1_eval.run_phase1_eval(query_runner=runner, thinking="disabled", shadow_fallback=True)
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(all(call["eval_mode"] and call["shadow_fallback"] for call in calls))
+        self.assertEqual({call["thinking_mode"] for call in calls}, {"disabled"})
+        self.assertEqual(report["sql_metrics"]["numeric_accuracy"], 1.0)
+        self.assertEqual(report["sql_metrics"]["consistent_numeric_rate"], 1.0)
+        self.assertEqual(report["by_route"]["direct_metric"]["p90_latency_ms"], 123)
+        self.assertIsNone(report["acceptance"]["numeric_accuracy"]["passed"])
+        self.assertEqual(report["records"][0]["shadow_comparison"], {"status": "answered"})
+
+        for row in report["records"]:
+            row["stage_diagnostics"].update(table_recall=1.0, field_recall=1.0)
+        accepted = phase1_eval.summarize_report(
+            report["records"], runs=3, metadata=report["metadata"], v2_baseline=1.0,
+        )
+        self.assertTrue(accepted["passed"])
+        self.assertIn("工具循环", phase1_eval.render_markdown(accepted))
+        report["records"][0]["condition_loss"] = True
+        failed = phase1_eval.summarize_report(report["records"], runs=3, metadata=report["metadata"], v2_baseline=1.0)
+        self.assertFalse(failed["passed"])
+
+    def test_condition_diagnostics_use_final_verifier_and_reference_ast(self):
+        question = {"ground_truth_sql": "SELECT 1 WHERE 2 = 2"}
+        sql = {"status": "answered", "sql": "SELECT 1"}
+        self.assertEqual(phase1_eval._condition_diagnostic(question, sql), (False, True))
+        issue = {"rule_id": "V4", "severity": "failed"}
+        final = {**sql, "verification": {"issues": [issue]}}
+        self.assertEqual(phase1_eval._condition_diagnostic(question, final), (True, False))
+        self.assertEqual(phase1_eval._condition_diagnostic(question, {**final, "status": "error"}), (False, False))

@@ -1,0 +1,310 @@
+"""运行仓库公开开发集的阶段 1 评测。"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from functools import partial
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from sqlglot import exp, parse_one
+from sqlglot.errors import SqlglotError
+
+from blind_eval_runner import _current_catalog_revision, _load_query_runner, _run_scored_attempt, _validate_options
+from catalog import CatalogStore
+from distractor_eval import physical_tables
+from eval_isolation import is_blind_benchmark
+from eval_scoring import aggregate_eval_report
+from project_paths import DEFAULT_AS_OF, EVAL_DIR, EVAL_RUNS_DIR
+
+
+PUBLIC_BENCHMARK = EVAL_DIR / "dev_benchmark_v2.json"
+_NON_SQL_BEHAVIORS = {"doc_rag", "clarify", "reject"}
+_ROUTE_LABELS = {"direct_metric": "直算", "tool_loop": "工具循环"}
+_CONDITION_RULES = {"V3", "V4", "V5"}
+
+
+def select_questions(benchmark, *, scope="phase1", include_non_sql=True, catalog=None):
+    catalog = CatalogStore(scope=scope) if catalog is None else catalog
+    allowed = {name.casefold() for name in catalog.get_scope_tables(scope)}
+    selected = []
+    for question in benchmark["questions"]:
+        sql = question.get("ground_truth_sql")
+        if sql:
+            required = physical_tables(sql)
+            if required and required <= allowed:
+                selected.append(question)
+        elif include_non_sql and question.get("expected_behavior") in _NON_SQL_BEHAVIORS:
+            selected.append(question)
+    return selected
+
+
+def _condition_shapes(sql):
+    """抽取可对比的谓词、分组表达式，忽略列限定符与大小写。"""
+    tree = parse_one(sql, read="sqlite")
+    if tree is None:
+        return set()
+    normalized = tree.transform(
+        lambda node: exp.column(node.name.casefold()) if isinstance(node, exp.Column)
+        and isinstance(node.this, exp.Identifier) else node
+    )
+
+    def conjuncts(node):
+        if isinstance(node, exp.Paren):
+            yield from conjuncts(node.this)
+        elif isinstance(node, exp.And):
+            for term in (node.this, node.expression):
+                yield from conjuncts(term)
+        else:
+            yield node
+
+    shapes = {
+        (clause.key, term.sql(dialect="sqlite", comments=False))
+        for clause in normalized.find_all(exp.Where, exp.Having)
+        for term in conjuncts(clause.this)
+    }
+    shapes.update(
+        ("group", term.sql(dialect="sqlite", comments=False))
+        for group in normalized.find_all(exp.Group) for term in group.expressions
+    )
+    return shapes
+
+
+def _condition_diagnostic(question, result):
+    """核对已交付结果，另外标记需要复核的参考 SQL 结构差异。"""
+    if not question.get("ground_truth_sql") or result.get("status") not in {
+        "answered", "unverified_fallback", "no_data",
+    }:
+        return False, False
+    issues = (result.get("verification") or {}).get("issues") or []
+    known = any(
+        issue.get("rule_id") in _CONDITION_RULES and issue.get("severity") == "failed"
+        for issue in issues
+    )
+    if known:
+        return True, False
+    try:
+        required = _condition_shapes(question["ground_truth_sql"])
+        actual = _condition_shapes(result["sql"]) if result.get("sql") else set()
+        return False, bool(required - actual)
+    except SqlglotError:
+        return False, True
+
+
+def _gate(actual, target, *, minimum=True):
+    if actual is None or target is None:
+        passed = None
+    else:
+        passed = actual >= target if minimum else actual <= target
+    return {"actual": actual, "target": target, "passed": passed}
+
+
+def summarize_report(records, *, runs, metadata, v2_baseline=None, complete_cohort=True):
+    report = aggregate_eval_report(records, runs=runs, metadata=metadata)
+    sql_records = [row for row in records if row["is_sql"]]
+    sql_metrics = aggregate_eval_report(sql_records, runs=runs)
+    report["total_questions"] = len({row["question_id"] for row in records})
+    report["sql_questions"] = len({row["question_id"] for row in sql_records})
+    report["catalog_revision"] = metadata["catalog_revision"]
+    report["sql_metrics"] = sql_metrics
+    report["condition_loss_or_replacement_count"] = sum(row.get("condition_loss", False) for row in sql_records)
+    report["condition_review_count"] = sum(row.get("condition_review", False) for row in sql_records)
+    report["by_route"] = {}
+    for route in _ROUTE_LABELS:
+        attempts = [row for row in records if row.get("route") == route]
+        metrics = aggregate_eval_report(attempts, runs=runs)
+        report["by_route"][route] = {
+            key: metrics[key] for key in (
+                "total_attempts", "p50_latency_ms", "p90_latency_ms", "avg_llm_calls", "avg_tokens",
+            )
+        }
+    direct = report["by_route"]["direct_metric"]
+    confirmed = report["condition_loss_or_replacement_count"]
+    gates = {
+        "complete_cohort": _gate(1 if complete_cohort and runs >= 3 and sql_records else None, 1),
+        "numeric_accuracy": _gate(sql_metrics["numeric_accuracy"] if sql_records else None, v2_baseline),
+        "condition_loss_or_replacement_count": _gate(
+            None if not confirmed and report["condition_review_count"] else confirmed, 0, minimum=False,
+        ),
+        **{
+            key: _gate(sql_metrics[key] if any(
+                row["stage_diagnostics"].get(key) is not None for row in sql_records
+            ) else None, 0.95)
+            for key in ("table_recall", "field_recall")
+        },
+        "false_block_rate": _gate(
+            sql_metrics["false_block_rate"] if sql_metrics["numeric_passed"] else None, 0.05, minimum=False,
+        ),
+        "direct_p50_latency_ms": _gate(
+            direct["p50_latency_ms"] if direct["total_attempts"] else None, 5000, minimum=False,
+        ),
+        "direct_avg_llm_calls_min": _gate(
+            direct["avg_llm_calls"] if direct["total_attempts"] else None, 1,
+        ),
+        "direct_avg_llm_calls_max": _gate(
+            direct["avg_llm_calls"] if direct["total_attempts"] else None, 2, minimum=False,
+        ),
+    }
+    checks = [item["passed"] for item in gates.values()]
+    report["acceptance"] = gates
+    report["passed"] = False if False in checks else (None if None in checks else True)
+    report["records"] = records
+    return report
+
+
+def run_phase1_eval(*, scope="phase1", include_non_sql=True, runs=3, concurrency=4,
+                    thinking=None, shadow_fallback=False, limit=None, v2_baseline=None, query_runner=None):
+    _validate_options(runs, scope, concurrency)
+    if limit is not None and (type(limit) is not int or limit < 1):
+        raise ValueError("调试题量必须为正整数")
+    if v2_baseline is not None and not 0 <= v2_baseline <= 1:
+        raise ValueError("同日 v2 基线正确率须介于 0 和 1 之间")
+    benchmark = json.loads(PUBLIC_BENCHMARK.read_text(encoding="utf-8"))
+    if is_blind_benchmark(PUBLIC_BENCHMARK, benchmark=benchmark):
+        raise ValueError("公开开发集脚本仅接受仓库指定的公开题集")
+    questions = select_questions(benchmark, scope=scope, include_non_sql=include_non_sql)
+    all_count = len(questions)
+    if limit is not None:
+        questions = questions[:limit]
+    if not questions:
+        raise ValueError("当前范围没有可评测题目")
+    as_of = benchmark.get("as_of", DEFAULT_AS_OF)
+    metadata = {
+        "scope": scope, "as_of": as_of, "catalog_revision": _current_catalog_revision(),
+        "benchmark_version": benchmark.get("version"), "thinking_mode": thinking,
+        "shadow_fallback": shadow_fallback, "report_date": datetime.now().astimezone().date().isoformat(),
+        "same_day_v2_baseline": v2_baseline,
+    }
+    records = []
+    runner = query_runner if query_runner is not None else _load_query_runner()
+    with ThreadPoolExecutor(max_workers=min(len(questions), concurrency)) as executor:
+        for run in range(1, runs + 1):
+            attempt = partial(
+                _run_scored_attempt, runner=runner, run=run, scope=scope, as_of=as_of,
+                thinking_mode=thinking, shadow_fallback=shadow_fallback,
+            )
+            for detail in executor.map(attempt, questions):
+                result = detail["result"]
+                question = detail["question"]
+                loss, review = _condition_diagnostic(question, result)
+                records.append({
+                    **detail["score"], "run": run, "is_sql": bool(question.get("ground_truth_sql")),
+                    "route": result.get("route"), "condition_loss": loss, "condition_review": review,
+                    "catalog_revision": result.get("catalog_revision", metadata["catalog_revision"]),
+                    **({"shadow_comparison": result.get("shadow_comparison")} if shadow_fallback else {}),
+                })
+    return summarize_report(records, runs=runs, metadata=metadata, v2_baseline=v2_baseline,
+                            complete_cohort=len(questions) == all_count)
+
+
+def render_markdown(report):
+    sql = report["sql_metrics"]
+    outcome = {True: "通过", False: "未通过", None: "待判定"}[report["passed"]]
+    lines = [
+        "# 阶段 1 公开开发集评测", "",
+        f"目录版本 `{report['catalog_revision']}` · 作用域 `{report['metadata']['scope']}` · "
+        f"{report['total_questions']} 题（SQL {report['sql_questions']} 题） · {report['runs']} 轮", "",
+        f"**阶段验收结果** {outcome}", "",
+        "| SQL 题指标 | 结果 |",
+        "| --- | ---: |",
+    ]
+    for key, label in (
+        ("numeric_accuracy", "数值正确率"), ("process_compliance_rate", "过程合规率"),
+        ("table_recall", "表召回率"), ("field_recall", "字段召回率"),
+        ("false_block_rate", "核对误拦率"), ("verified_wrong_number_rate", "已核实错数率"),
+        ("unverified_fallback_rate", "未核实占比"), ("unverified_fallback_accuracy", "未核实正确率"),
+        ("unverified_wrong_number_rate", "未核实错数率"), ("consistent_numeric_rate", "多轮数值一致率"),
+    ):
+        value = "待评测" if key == "consistent_numeric_rate" and report["runs"] < 3 else f"{sql[key]:.2%}"
+        if key == "unverified_fallback_accuracy" and not sql["unverified_fallback_rate"]:
+            value = "无兜底样本"
+        lines.append(f"| {label} | {value} |")
+    lines.extend([
+        f"| 条件或分组丢失或替换 | {report['condition_loss_or_replacement_count']} 次 |",
+        f"| 条件或分组结构待复核 | {report['condition_review_count']} 次 |", "",
+        "SQL 结构差异可能来自等价改写，待复核项会阻止自动判定该项通过。", "",
+        "## 阶段验收检查", "",
+        "| 检查项 | 结果 |",
+        "| --- | --- |",
+    ])
+    for key, label in (
+        ("complete_cohort", "完整题集与至少三轮"),
+        ("numeric_accuracy", "数值正确率不低于同日 v2 基线"),
+        ("condition_loss_or_replacement_count", "条件或分组悄悄丢失或替换为零"),
+        ("table_recall", "表召回率至少 95%"), ("field_recall", "字段召回率至少 95%"),
+        ("false_block_rate", "核对误拦率至多 5%"),
+        ("direct_p50_latency_ms", "直算中位耗时至多 5 秒"),
+        ("direct_avg_llm_calls_min", "直算平均调用至少 1 次"),
+        ("direct_avg_llm_calls_max", "直算平均调用至多 2 次"),
+    ):
+        state = {True: "通过", False: "未通过", None: "待判定"}[report["acceptance"][key]["passed"]]
+        lines.append(f"| {label} | {state} |")
+    baseline = report["metadata"].get("same_day_v2_baseline")
+    if baseline is not None:
+        lines.extend(["", f"同日 v2 基线正确率 {baseline:.2%}。"])
+    lines.extend([
+        "", "## 执行路径", "",
+        "| 路径 | 次数 | P50（毫秒） | P90（毫秒） | 平均模型调用 | 平均词元数 |",
+        "| --- | ---: | ---: | ---: | ---: | ---: |",
+    ])
+    route_metrics = [(label, report["by_route"][route]) for route, label in _ROUTE_LABELS.items()]
+    for label, metrics in [*route_metrics, ("全部路径", report)]:
+        count = metrics["total_attempts"]
+        values = [f"{metrics[key]:.2f}" if count else "—" for key in (
+            "p50_latency_ms", "p90_latency_ms", "avg_llm_calls", "avg_tokens",
+        )]
+        lines.append(f"| {label} | {count} | " + " | ".join(values) + " |")
+    return "\n".join(lines) + "\n"
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="运行阶段 1 公开开发集评测", add_help=False)
+    parser._optionals.title = "选项"
+    parser.add_argument("-h", "--help", action="help", help="显示帮助并退出")
+    parser.add_argument("--scope", choices=("phase1", "all"), default="phase1", help="目录作用域")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--include-non-sql", dest="include_non_sql", action="store_true",
+                           help="包含纯制度、澄清与拒答题（默认）")
+    selection.add_argument("--sql-only", dest="include_non_sql", action="store_false", help="仅运行 SQL 题")
+    parser.set_defaults(include_non_sql=True)
+    parser.add_argument("--runs", type=int, default=3, help="评测轮数")
+    parser.add_argument("--concurrency", type=int, default=4, help="每轮并发数")
+    parser.add_argument("--thinking", choices=("disabled", "enabled"), help="覆盖思考模式")
+    parser.add_argument("--shadow-fallback", action="store_true", help="记录影子兜底对照")
+    parser.add_argument("--limit", type=int, help="仅运行前若干题，用于调试")
+    parser.add_argument("--v2-baseline", type=float, help="同日同题 SQL 题 v2 数值正确率，取 0 至 1")
+    parser.add_argument("--out", type=Path, help="JSON 报告路径")
+    parser.add_argument("--md-out", type=Path, help="Markdown 报告路径")
+    args = parser.parse_args(argv)
+    stamp = datetime.now().strftime("%Y%m%dT%H%M%S%f")
+    out = args.out or EVAL_RUNS_DIR / f"phase1_eval_{stamp}.json"
+    md_out = args.md_out or out.with_suffix(".md")
+    if out.resolve() == md_out.resolve() or any(
+        is_blind_benchmark(PUBLIC_BENCHMARK, report_path=path) for path in (out, md_out)
+    ):
+        parser.error("请为公开 JSON 与 Markdown 报告指定两个不同且非盲测命名的路径")
+    try:
+        report = run_phase1_eval(
+            scope=args.scope, include_non_sql=args.include_non_sql, runs=args.runs, concurrency=args.concurrency,
+            thinking=args.thinking, shadow_fallback=args.shadow_fallback, limit=args.limit,
+            v2_baseline=args.v2_baseline,
+        )
+        for path, content in (
+            (out, json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n"),
+            (md_out, render_markdown(report)),
+        ):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+    except (OSError, RuntimeError, ValueError) as error:
+        parser.exit(2, f"评测失败（{error}）\n")
+    print(f"已生成 JSON 报告 {out} 与 Markdown 报告 {md_out}")
+    return {True: 0, False: 1, None: 3}[report["passed"]]
+
+
+if __name__ == "__main__":
+    sys.exit(main())

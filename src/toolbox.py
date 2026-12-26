@@ -317,6 +317,20 @@ class UnifiedToolbox:
             lowest = min((key for key in _CATALOG_LIMITS if result[key]),
                          key=lambda key: result[key][-1].get("score", 0))
             result[lowest].pop()
+        tables = {item["table"] for key in ("tables", "fields", "enums") for item in result[key]}
+        tables.update(table for item in result["metrics"] for table in item.get("primary_tables", ()))
+        classes = {(self.catalog.get_table(table) or {}).get("class_id") for table in tables}
+        policies = self.catalog._data["policies"]
+        related = {
+            "selection_notes": [note for note in policies.get("selection_notes", ())
+                                if tables.intersection(re.findall(r"\b(\w+)\.\w+\b", note))],
+            "table_selection_policies": [item for item in policies.get("table_selection_policies", ())
+                                         if classes.intersection([*item.get("preferred_classes", ()),
+                                                                     item.get("override_class")])],
+        }
+        for key, items in related.items():
+            if items and len(_json({**result, key: items})) <= 4000:
+                result[key] = items
         return result
 
     @staticmethod

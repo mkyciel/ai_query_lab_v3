@@ -1,0 +1,284 @@
+"""使用真实只读库与可重复的模型响应验收端到端问数。"""
+from __future__ import annotations
+
+import json
+import unittest
+from unittest.mock import Mock, patch
+
+import pipeline
+from catalog.store import CatalogStore
+from db_connector import QueryContext, SQLiteConnector
+from engine.direct_compiler import DirectCompilationError
+from intake_router import analyze_and_route
+
+
+_REGISTER_COUNT = "SELECT COUNT(*) AS val FROM dwd_user_info"
+_APPLY_COUNT = "SELECT COUNT(*) AS val FROM dwd_loan_application"
+_WITH_TERM = _APPLY_COUNT + " WHERE term_months = 12"
+_USAGE = {"prompt_tokens": 18, "completion_tokens": 12, "total_tokens": 30,
+          "completion_tokens_details": {"reasoning_tokens": 2}}
+
+
+def _response(text="", calls=None):
+    return {"content": text, "tool_calls": calls or [], "usage": _USAGE}
+
+
+def _intake(**overrides):
+    return _response(json.dumps({"intent": "data_query", "result_shape": "单值", **overrides}, ensure_ascii=False))
+
+
+def _metric(raw, metric_id):
+    return {"id": "m1", "raw_text": raw, "metric_id": metric_id, "match": "exact"}
+
+
+def _tool(name, sql, call_id="call_1"):
+    return {"id": call_id, "type": "function", "function": {
+        "name": name, "arguments": json.dumps({"sql": sql}, ensure_ascii=False),
+    }}
+
+
+class PipelineTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.connector = SQLiteConnector()
+        cls.catalog = CatalogStore(db_connector=cls.connector, scope="phase1")
+
+    def run_question(self, question, *responses, **kwargs):
+        caller = Mock(side_effect=responses)
+        result = pipeline.run_query_v3(question, catalog=self.catalog, connector=self.connector,
+                                       llm_caller=caller, eval_mode=True, **kwargs)
+        self.assertEqual(result["llm_call_count"], caller.call_count)
+        self.assertEqual(result["total_tokens"], caller.call_count * _USAGE["total_tokens"])
+        self.assertEqual(result["token_usage"]["reasoning_tokens"], caller.call_count * 2)
+        self.assertTrue(result["verified_qa_cache_disabled"])
+        return result, caller
+
+    def test_direct_metric_one_model_call_and_program_verification(self):
+        result, caller = self.run_question(
+            "2026年第二季度注册了多少用户？",
+            _intake(metrics=[_metric("注册用户数", "user_reg_cnt")],
+                    time_conditions=[{"raw_text": "2026年第二季度", "start": "2000-01-01"}]),
+        )
+        expected = self.connector.execute_readonly(
+            _REGISTER_COUNT + " WHERE register_time >= '2026-04-01' AND register_time < '2026-07-01'"
+        )
+        self.assertEqual(result["status"], "answered")
+        self.assertEqual(result["route"], "direct_metric")
+        self.assertEqual(result["rows"], expected["rows"])
+        self.assertEqual(result["raw_columns"], ["val"])
+        self.assertEqual(result["display_columns"], ["注册用户数"])
+        self.assertEqual(result["formatted_rows"], [[f"{expected['rows'][0][0]:,}"]])
+        self.assertEqual(result["verification"]["status"], "passed")
+        self.assertEqual(result["verification_badge"], "已核实")
+        self.assertEqual(caller.call_args.kwargs["thinking_mode"], "disabled")
+        self.assertEqual(next(step for step in result["trace_steps"] if step["stage"] == "direct_verify")[
+            "total_tokens"], 0)
+        self.assertEqual(result["checklist"]["time_conditions"][0]["start"], "2026-04-01")
+
+    def test_direct_compilation_failure_degrades_and_preserves_rows(self):
+        with patch.object(pipeline.direct_compiler, "compile_direct_metric",
+                          side_effect=DirectCompilationError("测试编译失败")):
+            result, caller = self.run_question(
+                "注册用户数是多少？", _intake(metrics=[_metric("注册用户数", "user_reg_cnt")]),
+                _response(calls=[_tool("dry_run_sql", _REGISTER_COUNT),
+                                 _tool("submit_answer", _REGISTER_COUNT, "call_2")]),
+            )
+        self.assertEqual(result["route"], "tool_loop")
+        self.assertIn("直算", result["route_reason"])
+        self.assertEqual(result["status"], "answered")
+        self.assertEqual(result["rows"], self.connector.execute_readonly(_REGISTER_COUNT)["rows"])
+        self.assertEqual([step["tool_name"] for step in result["tool_trace"]], ["dry_run_sql", "submit_answer"])
+        self.assertEqual(len(caller.call_args.kwargs["tools"]), 9)
+
+    @staticmethod
+    def _term_intake():
+        return _intake(metrics=[_metric("借款申请量", "loan_apply_order_cnt")],
+                       filters=[{"raw_text": "12期", "field": "dwd_loan_application.term_months",
+                                 "operator": "=", "value": 12}],
+                       sort_limit={"raw_text": "只返回一行", "limit": 1})
+
+    def test_failed_verification_is_sent_back_and_corrected(self):
+        result, caller = self.run_question(
+            "统计12期的借款申请量，只返回一行。", self._term_intake(),
+            _response(calls=[_tool("dry_run_sql", _APPLY_COUNT), _tool("submit_answer", _APPLY_COUNT, "call_2")]),
+            _response("```sql\n" + _WITH_TERM + "\n```"),
+        )
+        self.assertEqual(result["status"], "answered")
+        self.assertEqual(result["rows"], self.connector.execute_readonly(_WITH_TERM)["rows"])
+        self.assertIn("遗漏", caller.call_args.args[2][-1]["content"])
+        self.assertEqual(result["trace_steps"][-1]["verify_retries"], 1)
+
+    def test_two_failed_corrections_use_runnable_result_and_record_shadow(self):
+        wrong = _response(calls=[_tool("submit_answer", _APPLY_COUNT)])
+        result, caller = self.run_question(
+            "统计12期的借款申请量，只返回一行。", self._term_intake(),
+            _response(calls=[_tool("dry_run_sql", _APPLY_COUNT), _tool("submit_answer", _APPLY_COUNT, "call_2")]),
+            wrong, wrong, _response(_WITH_TERM), shadow_fallback=True,
+        )
+        self.assertEqual(result["status"], "unverified_fallback")
+        self.assertEqual(result["verification_badge"], "答案未核实")
+        self.assertIn("12期", result["unverified_reason"])
+        self.assertEqual(result["sql"], _APPLY_COUNT)
+        self.assertEqual(result["rows"], self.connector.execute_readonly(_APPLY_COUNT)["rows"])
+        self.assertEqual(result["shadow_comparison"]["sql"], _WITH_TERM)
+        self.assertNotIn(_WITH_TERM, result["answer_text"])
+        regeneration = json.loads(caller.call_args.args[2][-1]["content"])["相关表结构"]
+        self.assertIn("dwd_loan_application", regeneration)
+        self.assertLessEqual(regeneration.upper().count("CREATE TABLE"), 4)
+        self.assertNotIn("phone_masked", regeneration)
+
+    def test_fallback_regenerates_once_when_no_sql_could_run(self):
+        response = _response(calls=[_tool("submit_answer", "SELECT missing_column FROM dwd_loan_application")])
+        result, caller = self.run_question(
+            "统计12期的借款申请量，只返回一行。", self._term_intake(),
+            response, response, response, _response(_WITH_TERM),
+        )
+        self.assertEqual(result["status"], "unverified_fallback")
+        self.assertEqual(result["rows"], self.connector.execute_readonly(_WITH_TERM)["rows"])
+        self.assertEqual([call.args[0] for call in caller.call_args_list].count("相关表重生成"), 1)
+
+    def test_security_block_never_falls_back_even_after_a_valid_trial(self):
+        sensitive_sql = "SELECT phone_masked FROM dwd_user_info"
+        for dangerous in (_tool("submit_answer", sensitive_sql), _tool("dry_run_sql", sensitive_sql)):
+            with self.subTest(tool=dangerous["function"]["name"]), patch.object(pipeline.fallback, "run_fallback") as fb:
+                result, _ = self.run_question(
+                    "把结果明细列出来。", _intake(),
+                    _response(calls=[_tool("dry_run_sql", _REGISTER_COUNT, "prior"), dangerous]),
+                    shadow_fallback=True,
+                )
+                self.assertEqual(result["status"], "rejected")
+                self.assertEqual(result["verification"]["level"], "security_blocked")
+                self.assertIsNone(result["sql"])
+                self.assertEqual(result["rows"], [])
+                fb.assert_not_called()
+
+    def test_clarify_metric_grain_and_write_rejection(self):
+        result, _ = self.run_question(
+            "2026年上半年的授信通过率是多少？",
+            _intake(metrics=[_metric("授信通过率", "credit_suc_order_rate")]),
+        )
+        self.assertEqual(result["status"], "clarified")
+        self.assertEqual(result["route"], "clarify")
+        self.assertEqual({item["metric_id"] for item in result["clarification"]["options"]},
+                         {"credit_suc_order_rate", "credit_suc_user_rate"})
+        self.assertEqual(result["rows"], [])
+
+        rejected, caller = self.run_question("执行 SQL UPDATE dwd_user_info SET gender = 'F'")
+        self.assertEqual(rejected["status"], "rejected")
+        self.assertEqual(rejected["rejection"]["reason"], "write_operation")
+        self.assertIn("只读", rejected["answer_text"])
+        caller.assert_not_called()
+
+    def test_clarify_time_field_without_accepting_a_model_guess(self):
+        result, _ = self.run_question(
+            "2026年9月的 PTP 有多少笔？",
+            _intake(metrics=[_metric("PTP 笔数", "coll_ptp_kept_cnt")],
+                    time_conditions=[{"raw_text": "2026年9月", "time_event": "dwd_coll_ptp.promise_date"}]),
+        )
+        self.assertEqual(result["status"], "clarified")
+        self.assertEqual({item["field"] for item in result["clarification"]["options"]},
+                         {"dwd_coll_ptp.promise_date", "dwd_coll_ptp.promise_due_date"})
+
+    def test_policy_answer_has_grounded_citations(self):
+        question = "待审批的单子为什么不算进授信审批通过率的分母？"
+        doc = self.catalog.search_policy_docs(question)[0]["doc_id"]
+        result, _ = self.run_question(
+            question, _intake(intent="policy_qa", policy_questions=[question]),
+            _response(f"分母统计已经完成审批的申请。 [{doc}] [DOC-不存在]"),
+        )
+        self.assertEqual(result["status"], "answered")
+        self.assertEqual(result["route"], "policy_qa")
+        self.assertIsNone(result["sql"])
+        self.assertEqual(result["policy_citations"], [doc])
+        self.assertNotIn("DOC-不存在", result["answer_text"])
+
+    def test_hybrid_preserves_data_and_policy_evidence(self):
+        question = "注册用户数是多少？待审批的单子为什么不算进授信审批通过率的分母？"
+        policy_question = question.split("？")[1] + "？"
+        doc = self.catalog.search_policy_docs(policy_question)[0]["doc_id"]
+        result, caller = self.run_question(
+            question, _intake(intent="hybrid_query", metrics=[_metric("注册用户数", "user_reg_cnt")],
+                              policy_questions=[policy_question]),
+            _response(f"待审批的申请尚未完成审批。 [{doc}]"),
+        )
+        self.assertEqual(result["route"], "direct_metric")
+        self.assertEqual(result["status"], "answered")
+        self.assertEqual(result["rows"], self.connector.execute_readonly(_REGISTER_COUNT)["rows"])
+        self.assertIn(doc, result["citations"])
+        self.assertIn("dwd_user_info", result["citations"])
+        self.assertIn(str(result["rows"][0][0]), caller.call_args.args[2][-1]["content"])
+
+    def test_cutoff_across_observation_day_and_later_empty_period(self):
+        metric = [_metric("注册用户数", "user_reg_cnt")]
+        result, _ = self.run_question(
+            "2026年下半年注册用户数是多少？", _intake(metrics=metric), as_of="2026-09-30",
+        )
+        self.assertEqual(result["status"], "answered")
+        self.assertEqual(result["data_cutoff_notice"], "数据截至 2026-09-30")
+        self.assertTrue(result["checklist"]["time_conditions"][0]["data_partial"])
+        observed = self.connector.execute_readonly(
+            _REGISTER_COUNT + " WHERE register_time >= '2026-07-01' AND register_time < '2026-10-01'"
+        )
+        self.assertEqual(result["rows"], observed["rows"])
+
+        result, _ = self.run_question(
+            "2026年10月注册用户数是多少？", _intake(metrics=metric), as_of="2026-09-30",
+        )
+        self.assertEqual(result["status"], "no_data")
+        self.assertEqual(result["rows"], [[0]])
+
+        result, _ = self.run_question("2027年2月注册用户数是多少？", _intake(metrics=metric))
+        self.assertEqual(result["status"], "no_data")
+        self.assertEqual(result["data_cutoff_notice"], "数据截至 2026-12-31")
+        self.assertIn("该周期暂无数据，最新数据到 2026年12月31日", result["answer_text"])
+
+    def test_future_plan_and_forecast_take_distinct_routes(self):
+        rejected, _ = self.run_question(
+            "帮我预测一下2027年一季度放款金额能做到多少？",
+            _intake(metrics=[_metric("放款金额", "loan_suc_amt")]),
+        )
+        self.assertEqual(rejected["rejection"]["reason"], "out_of_scope_forecast")
+        allowed = analyze_and_route(
+            "2027年2月到期的分期，按还款计划应还的本金和利息分别是多少？", self.catalog,
+            llm_caller=Mock(return_value=_intake(intent="reject", reject_reason="out_of_scope_forecast")),
+        )
+        self.assertEqual(allowed["route"], "tool_loop")
+        self.assertEqual(allowed["checklist"]["time_conditions"][0]["start"], "2027-02-01")
+
+    def test_source_requires_alias_and_department_can_resolve_conflict(self):
+        caller = Mock(return_value=_intake(
+            metrics=[_metric("催回率", "coll_recovery_case_rate")],
+            requested_source={"raw_text": "资金财务", "table": "dwd_loan_application"},
+        ))
+        result = analyze_and_route("资金财务口径的催回率是多少？", self.catalog, llm_caller=caller)
+        self.assertIsNone(result["checklist"]["requested_source"])
+        self.assertEqual(result["route"], "direct_metric")
+        self.assertEqual(result["checklist"]["metrics"][0]["metric_id"], "coll_recovery_amt_rate")
+        result = analyze_and_route("按经营日报的口径看催回率。", self.catalog, llm_caller=caller)
+        self.assertEqual(result["checklist"]["requested_source"]["table"], "dws_loan_summary_daily")
+
+    def test_json_repair_then_one_retry_or_tool_loop(self):
+        caller = Mock(side_effect=[_response("格式错误"), _response(
+            '说明如下：```json\n{"intent":"data_query","metrics":[{"raw_text":"注册量",'
+            '"metric_id":"user_reg_cnt"}],}\n```'
+        )])
+        result = analyze_and_route("注册量是多少？", self.catalog, llm_caller=caller)
+        self.assertEqual(result["route"], "direct_metric")
+        self.assertEqual(result["llm_calls"], 2)
+        caller = Mock(return_value=_response("格式错误"))
+        result = analyze_and_route("注册量是多少？", self.catalog, llm_caller=caller)
+        self.assertEqual(result["route"], "tool_loop")
+        self.assertEqual(caller.call_count, 2)
+
+    def test_context_denied_column_is_blocked_at_execution(self):
+        result, _ = self.run_question(
+            "列出结果。", _intake(),
+            _response(calls=[_tool("submit_answer", "SELECT register_time FROM dwd_user_info")]),
+            context=QueryContext(denied_columns=frozenset({"dwd_user_info.register_time"})),
+        )
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["verification"]["level"], "security_blocked")
+
+
+if __name__ == "__main__":
+    unittest.main()
