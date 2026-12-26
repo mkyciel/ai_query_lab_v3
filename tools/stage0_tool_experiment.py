@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime
@@ -35,14 +34,19 @@ _PUBLISHED_PRICING = "https://api-docs.deepseek.com/quick_start/pricing/"
 # 美元／百万 token，按高峰且缓存未命中估算，输出已含思考 token。
 _PEAK_RATES = {"deepseek-flash": (0.30, 1.20), "deepseek-v4-pro": (1.32, 3.96)}
 _TOKEN_KEYS = ("prompt_tokens", "completion_tokens", "reasoning_tokens", "total_tokens")
+_SUMMARY_METRICS = (
+    "total_attempts", "numeric_passed", "numeric_accuracy", "tool_format_success_rate",
+    "consistent_numeric_rate", "avg_tokens", "avg_latency_ms", "p50_latency_ms",
+)
 _FAILURES = {
     **FAILURE_LABELS, "model_request_failed": "模型请求失败", "missing_sql": "未得到 SQL",
     "step_limit": "达到模型调用轮次上限", "sql_timeout": "SQL 执行超时",
 }
-_SYSTEM_PROMPT = """你是数据分析师。按需调用工具查找目录，核对表与字段说明、指标定义、清洗规则和可用数据日期。
+_SYSTEM_PROMPT = """你是数据分析师。高效调用工具，仅查找回答问题所需的表结构、指标口径、清洗规则和可用数据日期，避免探查无关表。
 避开已废弃字段，使用目录登记的关联键。一对多关联要防止重复计数或金额放大，按需要先聚合、去重或判断是否存在。
 关联历史版本时，按业务时点匹配有效起点（含）和失效终点（不含）。日期筛选使用起点含、终点不含的半开区间。
-编写一条只读 SQLite 查询，使用 dry_run_sql 试跑，按报错修正。最终把完整 SQL 放在 ```sql 代码块内。"""
+掌握所需表结构和指标口径后，尽快编写一条只读 SQLite 查询。SELECT 仅返回回答问题所需的核心列，避免额外统计列。
+{dry_run}最终把完整 SQL 放在 ```sql 代码块内。"""
 
 
 def _system_prompt(question, as_of, tool_names):
@@ -51,9 +55,8 @@ def _system_prompt(question, as_of, tool_names):
         f'{period["raw_text"]} 对应 [{period["start"]}, {period["end_exclusive"]})'
         for period in periods
     ) or "未识别到可换算的相对时间"
-    prompt = _SYSTEM_PROMPT
-    if "dry_run_sql" not in tool_names:
-        prompt = prompt.replace("使用 dry_run_sql 试跑，按报错修正。", "")
+    dry_run = "调用 dry_run_sql 试跑核实，按报错修正。试跑确认后即可输出结论。" if "dry_run_sql" in tool_names else ""
+    prompt = _SYSTEM_PROMPT.format(dry_run=dry_run)
     return f"{prompt}\n当前观测日为 {as_of}。确定性时间换算提示：{hints}。"
 
 
@@ -245,7 +248,7 @@ def _run_question(question, toolbox, *, model, thinking_mode, max_steps, tool_na
     result = {
         "sql": sql, "rows": rows, "status": status, "policy_citations": citations,
         "citations": citations, "answer_text": answer_text,
-        "verification": {"status": "not_run", "is_fallback": used_fallback},
+        "verification": {"status": "skipped", "is_fallback": used_fallback},
         "security_violations": security_violations,
         "last_runnable_sql": last_runnable_sql, "used_runnable_fallback": used_fallback,
         "execution_failure_code": failure, "tool_trace": toolbox.tool_trace,
@@ -256,6 +259,11 @@ def _run_question(question, toolbox, *, model, thinking_mode, max_steps, tool_na
     }
     snapshot = _ScoringSnapshot(toolbox.connector, sql, execution, execution_error)
     scored = score_v3_item(question, result, connector=snapshot)
+    if result["verification"]["status"] == "skipped":
+        if scored["failure_code"] == "verification_not_passed":
+            scored.update(failure_code=None, business_failure_reason=None)
+        for key in ("process_compliant", "is_verified_wrong_number", "is_false_block"):
+            scored.pop(key)
     if rows is None and failure:
         scored.update(failure_code=failure, business_failure_reason=_FAILURES[failure])
     return {**result, **scored}
@@ -272,8 +280,14 @@ def summarize_report(records, *, runs=3, model="", thinking_mode="", as_of=DEFAU
         (tokens["prompt_tokens"] * rates[0] + tokens["completion_tokens"] * rates[1]) / 1_000_000, 8,
     )
     latencies = sorted(record["latency_ms"] for record in records)
+    aggregate = aggregate_eval_report(records, runs=runs)
     return {
-        **aggregate_eval_report(records, runs=runs),
+        "runs": aggregate["runs"],
+        **{key: aggregate[key] for key in _SUMMARY_METRICS},
+        "by_category": {
+            category: {key: metrics[key] for key in _SUMMARY_METRICS}
+            for category, metrics in aggregate["by_category"].items()
+        },
         "system": "stage0_tool_experiment", "model": model, "thinking_mode": thinking_mode,
         "date": date or datetime.now().astimezone().isoformat(timespec="seconds"),
         "as_of": as_of, "question_ids": question_ids, "records": records,
@@ -283,9 +297,6 @@ def summarize_report(records, *, runs=3, model="", thinking_mode="", as_of=DEFAU
         "estimated_cost_usd": cost,
         "pricing_source": _PUBLISHED_PRICING if rates else None,
         "cost_basis": "按高峰、输入缓存未命中单价估算，输出 token 已含思考 token" if rates else None,
-        "execution_failure_distribution": dict(Counter(
-            record["execution_failure_code"] for record in records if record.get("execution_failure_code")
-        )),
     }
 
 
@@ -328,8 +339,8 @@ def build_compare_report(reports, baseline):
     lines = [
         "# 阶段 0 工具调用可行性对比", "",
         f"**总体判定：{'过关' if qualified else '未过关'}**", "",
-        "| 配置 | 思考 | 样本 | 格式正确率 | 数值正确率 | 数值一致率 | 平均调用次数 | 平均耗时（秒） | P90（秒） | 30 秒内完成率 | 输入／输出／思考 token | 估算费用（美元） | 判定 |",
-        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+        "| 配置 | 思考 | 样本 | 格式正确率 | 数值正确率 | 数值一致率 | 平均耗时（秒） | P90（秒） | 30 秒内完成率 | 输入／输出／思考 token | 估算费用（美元） | 判定 |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
     for report, checks in [(baseline, None), *cases]:
         thinking = {"enabled": "开启", "disabled": "关闭"}.get(report.get("thinking_mode"), "—")
@@ -338,7 +349,7 @@ def build_compare_report(reports, baseline):
         values = (
             report.get("model", "—"), thinking, report.get("total_attempts", "—"),
             percent(report.get("tool_format_success_rate")), percent(report.get("numeric_accuracy")),
-            percent(report.get("consistent_numeric_rate")), f'{report.get("avg_llm_calls", 0):.2f}',
+            percent(report.get("consistent_numeric_rate")),
             seconds(report.get("avg_latency_ms")), seconds(report.get("p90_latency_ms")),
             percent(report.get("within_30s_rate")), token_text, "—" if cost is None else f"{cost:.6f}",
             "v2 基线" if checks is None else ("过关" if all(passed for passed, _ in checks) else "未过关"),

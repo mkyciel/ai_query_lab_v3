@@ -63,16 +63,50 @@ class EvalScoringTests(unittest.TestCase):
     def test_grouped_uses_full_matching_across_multiple_values(self):
         expected = [
             {"period": "2026-01", "quantity": 10, "share": 0.25},
-            {"period": "2026-01", "quantity": 11, "share": 0.25},
+            {"period": "2026-02", "quantity": 11, "share": 0.25},
         ]
         units = {"quantity": "number", "share": "rate"}
-        rows = [("2026年1月", 10.5, "25%"), ("2026/1", 9.5, 25), ("合计", 20, 0.5)]
+        rows = [("2026/2", 10.5, "25%"), ("2026年1月", 9.5, 25), ("合计", 20, 0.5)]
         self.assertTrue(compare_grouped_rows(rows, expected, 0.51, units))
         self.assertFalse(compare_grouped_rows(rows[:1], expected, 0.51, units))
         self.assertFalse(compare_grouped_rows(rows[2:] + rows[:2], expected, 0.51, units))
         self.assertFalse(compare_grouped_rows([rows[0], ("2026-1", 9.5, 100)], expected, 0.51, units))
         self.assertTrue(compare_grouped_rows([("2026年第2季度", 3)], [{"period": "2026-Q2", "v": 3}], 0))
         self.assertTrue(compare_grouped_rows([("一线城市", 3)], [{"city_level": "first", "v": 3}], 0))
+
+    def test_grouped_allows_extra_columns_with_a_fixed_metric_mapping(self):
+        expected = [{"group": "a", "value": 10}, {"group": "b", "value": 20}]
+        for rows in ([("a", 1, 10), ("b", 2, 20)], [("b", 20, 2), ("a", 10, 1)]):
+            with self.subTest(rows=rows):
+                self.assertTrue(compare_grouped_rows(rows, expected, 0))
+        self.assertFalse(compare_grouped_rows([("a", 1, 10), ("b", 20, 2)], expected, 0))
+        self.assertTrue(compare_grouped_rows(
+            [("a", 10), ("b", 20), (None, 30), (" ", 30)], expected, 0,
+        ))
+        self.assertFalse(compare_grouped_rows([("a", 10), (" A ", 20)], expected, 0))
+        self.assertFalse(compare_grouped_rows(
+            [("a", 10), (" A ", 20)], [expected[0], {"group": "a", "value": 20}], 0,
+        ))
+
+    def test_grouped_requires_distinct_columns_for_each_metric(self):
+        expected = [{"group": "a", "first": 10, "second": 10.5}]
+        self.assertTrue(compare_grouped_rows([("a", 10.5, 9.5, 1)], expected, 0.51))
+        self.assertFalse(compare_grouped_rows([("a", 10.5, 1, 2)], expected, 0.51))
+
+    def test_grouped_consistency_ignores_auxiliary_columns(self):
+        question = _question(expected_answer_type="table_grouped",
+                             expected_value=[{"group": "a", "value": 10}, {"group": "b", "value": 20}])
+        records = [
+            score_v3_item(question, _result(rows=rows))
+            for rows in (
+                [("a", 10), ("b", 20)],
+                [("a", 3, 10), ("b", 4, 20)],
+                [("b", 20, 5), ("a", 10, 6), (None, 30, 11)],
+            )
+        ]
+        report = aggregate_eval_report(records, runs=3)
+        self.assertEqual(report["numeric_accuracy"], 1)
+        self.assertEqual(report["consistent_numeric_rate"], 1)
 
     def test_sql_extraction(self):
         self.assertEqual(extract_sql_from_text("说明\n```sql\nSELECT 1;\n```"), "SELECT 1;")

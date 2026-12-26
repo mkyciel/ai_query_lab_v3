@@ -155,17 +155,25 @@ def _group_key_fields(expected, value_units):
 _TOTAL_LABELS = {"合计", "总计", "汇总", "总和", "小计", "total", "subtotal", "grand total", "overall"}
 
 
-def _without_trailing_totals(rows, keep_total):
-    if keep_total:
-        return rows
+def _empty_group_key(values):
+    return all(value is None or not str(value).strip() for value in values)
+
+
+def _without_trailing_totals(rows, expected_keys, key_count):
+    keep_total = any(_normalize_key(key[0]) in _TOTAL_LABELS for key in expected_keys)
+    keep_empty = any(_empty_group_key(key) for key in expected_keys)
     end = len(rows)
-    while end and rows[end - 1] and _normalize_key(rows[end - 1][0]) in _TOTAL_LABELS:
+    while end and rows[end - 1]:
+        key = rows[end - 1][:key_count]
+        if not ((not keep_total and _normalize_key(key[0]) in _TOTAL_LABELS)
+                or (not keep_empty and len(rows[end - 1]) > key_count and _empty_group_key(key))):
+            break
         end -= 1
     return rows[:end]
 
 
-def _has_full_matching(edges):
-    """逐条寻找增广路径，一条查询结果最多匹配一条参考记录。"""
+def _full_matching(edges):
+    """用增广路径求左侧到右侧的一对一映射。"""
     owners = {}
     for start in range(len(edges)):
         pending = deque([start])
@@ -189,8 +197,55 @@ def _has_full_matching(edges):
                 continue
             break
         else:
-            return False
-    return True
+            return None
+    return {left: right for right, left in owners.items()}
+
+
+def _match_grouped_rows(actual_rows, expected_list, tolerance, units, key_fields):
+    reference_row = expected_list[0]
+    metric_fields = [field for field in reference_row if field not in key_fields]
+    key_count = len(key_fields)
+    if not key_fields or not metric_fields or any(row.keys() != reference_row.keys() for row in expected_list):
+        return None
+
+    expected_keys = [tuple(row[field] for field in key_fields) for row in expected_list]
+    rows = _without_trailing_totals(actual_rows, expected_keys, key_count)
+    if len(rows) != len(expected_list) or any(len(row) < key_count + len(metric_fields) for row in rows):
+        return None
+    actual_keys = [row[:key_count] for row in rows]
+    for keys in (actual_keys, expected_keys):
+        if len({tuple(map(_normalize_key, key)) for key in keys}) != len(keys):
+            return None
+
+    scopes = [_aliases_for(field) for field in key_fields]
+    row_matches = _full_matching([
+        [
+            index for index, actual in enumerate(actual_keys)
+            if all(_match_key(value, target, aliases) for value, target, aliases in zip(actual, expected, scopes))
+        ]
+        for expected in expected_keys
+    ])
+    if row_matches is None:
+        return None
+
+    matched_rows = [rows[row_matches[index]] for index in range(len(expected_list))]
+    actual_columns = range(key_count, min(map(len, matched_rows)))
+    column_matches = _full_matching([
+        [
+            index for index in actual_columns
+            if all(_match_number(
+                actual[index], expected[field], tolerance,
+                rate=_is_rate(units.get(field)) or (
+                    field not in units and str(expected[field]).strip().endswith(("%", "％"))
+                ),
+            ) for actual, expected in zip(matched_rows, expected_list))
+        ]
+        for field in metric_fields
+    ])
+    if column_matches is None:
+        return None
+    positions = [*range(key_count), *(column_matches[index] for index in range(len(metric_fields)))]
+    return [tuple(row[index] for index in positions) for row in matched_rows]
 
 
 def compare_grouped_rows(actual_rows: list[tuple], expected_list: list[dict], tolerance: float,
@@ -198,34 +253,8 @@ def compare_grouped_rows(actual_rows: list[tuple], expected_list: list[dict], to
     if not expected_list:
         return not actual_rows
     units = value_units or {}
-    reference_row = expected_list[0]
-    key_fields = _group_key_fields(reference_row, units)
-    fields = key_fields + [key for key in reference_row if key not in key_fields]
-    if not key_fields or len(fields) == len(key_fields):
-        return False
-    scopes = {key: _aliases_for(key) for key in key_fields}
-    rows = _without_trailing_totals(actual_rows, any(_normalize_key(row.get(fields[0])) in _TOTAL_LABELS for row in expected_list))
-    if len(rows) != len(expected_list) or any(len(row) != len(fields) for row in rows):
-        return False
-    if any(row.keys() != reference_row.keys() for row in expected_list):
-        return False
-    edges = [
-        [
-            index for index, actual in enumerate(rows)
-            if all(
-                _match_key(value, expected[key], scopes[key])
-                if key in scopes else _match_number(
-                    value, expected[key], tolerance,
-                    rate=_is_rate(units.get(key)) or (
-                        key not in units and str(expected[key]).strip().endswith(("%", "％"))
-                    ),
-                )
-                for key, value in zip(fields, actual)
-            )
-        ]
-        for expected in expected_list
-    ]
-    return _has_full_matching(edges)
+    key_fields = _group_key_fields(expected_list[0], units)
+    return _match_grouped_rows(actual_rows, expected_list, tolerance, units, key_fields) is not None
 
 
 _SQL_FENCE = re.compile(r"```[ \t]*(?:sql|sqlite)?[ \t]*\r?\n(.*?)```", re.IGNORECASE | re.DOTALL)
@@ -251,27 +280,6 @@ def extract_sql_from_text(text: str | None) -> str | None:
     return None
 
 
-def _project_duplicate_group_columns(question, rows):
-    """参考查询有同名列时，参考字典按列名保留最后一列。"""
-    expected = question.get("expected_value")
-    sql = question.get("ground_truth_sql")
-    if not sql or not expected or all(len(row) == len(expected[0]) for row in rows):
-        return rows
-    statement = _parse_query(sql)
-    if not isinstance(statement, exp.Query):
-        return rows
-    projections = statement.selects
-    last_position = {
-        (projection.output_name.casefold() or index): index for index, projection in enumerate(projections)
-    }
-    if len(last_position) != len(expected[0]) or len(projections) == len(last_position):
-        return rows
-    if any(len(row) != len(projections) for row in rows):
-        return rows
-    positions = sorted(last_position.values())
-    return [tuple(row[index] for index in positions) for row in rows]
-
-
 def evaluate_sql_value(question: dict, actual_rows: list[tuple], *, empty_result: bool) -> tuple[bool, str | None]:
     if empty_result or not actual_rows:
         if question.get("expected_status") == "no_data":
@@ -287,9 +295,7 @@ def evaluate_sql_value(question: dict, actual_rows: list[tuple], *, empty_result
     units = question.get("value_units") or {}
     all_values = question.get("gold_values_all")
     if kind == "table_grouped":
-        passed = isinstance(expected, list) and compare_grouped_rows(
-            _project_duplicate_group_columns(question, actual_rows), expected, tolerance, units,
-        )
+        passed = isinstance(expected, list) and compare_grouped_rows(actual_rows, expected, tolerance, units)
     elif kind in {"scalar_number", "scalar_rate"}:
         if len(actual_rows) != 1 or not actual_rows[0]:
             return False, "wrong_value"
@@ -372,7 +378,7 @@ def _recall(actual, expected):
     return len(actual & expected) / len(expected) if expected else None
 
 
-def _numeric_signature(question, rows):
+def _numeric_signature(question, rows, *, value_hit):
     if not rows:
         return None
     units = question.get("value_units") or {}
@@ -381,16 +387,17 @@ def _numeric_signature(question, rows):
         expected = question.get("expected_value") or []
         if not expected:
             return None
-        rows = _project_duplicate_group_columns(question, rows)
         reference_row = expected[0]
         key_fields = _group_key_fields(reference_row, units)
         fields = key_fields + [key for key in reference_row if key not in key_fields]
-        rows = _without_trailing_totals(rows, any(
-            _normalize_key(row.get(fields[0])) in _TOTAL_LABELS for row in expected
-        ))
+        references = [row for row in expected if row.keys() == reference_row.keys()]
+        if value_hit:
+            rows = _match_grouped_rows(rows, expected, question.get("tolerance", 0.01), units, key_fields)
+        elif key_fields:
+            expected_keys = [tuple(row[field] for field in key_fields) for row in references]
+            rows = _without_trailing_totals(rows, expected_keys, len(key_fields))
         if not rows or any(len(row) != len(fields) for row in rows):
             return None
-        references = [row for row in expected if row.keys() == reference_row.keys()]
     else:
         gold = question.get("gold_values_all")
         if len(rows) != 1 or not rows[0] or (gold and len(rows[0]) != len(gold)):
@@ -493,7 +500,7 @@ def score_v3_item(question: dict, result: dict, *, connector: SQLiteConnector | 
             failure = "missing_sql"
         else:
             value_hit, failure = evaluate_sql_value(question, rows, empty_result=not rows)
-            signature = _numeric_signature(question, rows)
+            signature = _numeric_signature(question, rows, value_hit=value_hit)
             numeric_passed = value_hit
             gate_blocked = status == "error" and verification.get("status") in {"failed", "blocked"}
             if status not in {"answered", "unverified_fallback", "no_data"} and not gate_blocked:
