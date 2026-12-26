@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -541,20 +542,91 @@ def _checklist_metrics(checklist, condition):
     return [metric for metric in checklist.get("metrics") or [] if not applies or metric.get("id") in applies]
 
 
+def _semijoin_links(analysis, outer, inner, term, local):
+    boundary, links = {}, {}
+
+    def add_keys(edges, left_scope, left, right_scope, right):
+        if not (_key_expression(analysis, left_scope, left) and _key_expression(analysis, right_scope, right)):
+            return
+        left_refs, right_refs = analysis.refs(left_scope, left), analysis.refs(right_scope, right)
+        if len(left_refs) == len(right_refs) == 1:
+            (parent, parent_column), (child, child_column) = next(iter(left_refs)), next(iter(right_refs))
+            edges.setdefault((parent, child), set()).add((parent_column, child_column))
+
+    if isinstance(term, exp.In) and len(inner.expression.selects) == 1:
+        add_keys(boundary, outer, term.this, inner, inner.expression.selects[0].unalias())
+    for scope, predicate in analysis.conditions(scopes=local):
+        if isinstance(predicate.parent, exp.Join) and predicate.parent.side in {"LEFT", "RIGHT", "FULL"}:
+            continue
+        for part in _conjuncts(predicate):
+            if not isinstance(part, exp.EQ) or not all(isinstance(side, exp.Column) for side in (part.left, part.right)):
+                continue
+            left, right = (analysis._sources_for(scope, side, outer=False) for side in (part.left, part.right))
+            if left and right:
+                add_keys(links, scope, part.left, scope, part.right)
+                add_keys(links, scope, part.right, scope, part.left)
+            elif scope is inner and bool(left) != bool(right):
+                outer_column, inner_column = (part.right, part.left) if left else (part.left, part.right)
+                add_keys(boundary, outer, outer_column, inner, inner_column)
+    return boundary, links
+
+
+def _semijoin_key_path(analysis, boundary, links, target, hint):
+    def catalog_edges(edges):
+        for (parent, child), keys in edges.items():
+            relation = _relation(analysis, parent, child)
+            if relation:
+                required = {(pair["from_column"], pair["to_column"]) for pair in relation["join_columns"]}
+                if required and required <= keys:
+                    yield parent, child, any(hint in pair for pair in required)
+
+    hint = hint.rsplit(".", 1)[-1].casefold() if isinstance(hint, str) else ""
+    internal = list(catalog_edges(links))
+    pending = [(child, matched) for _, child, matched in catalog_edges(boundary)]
+    seen = set()
+    while pending:
+        table, matched = pending.pop()
+        if (table, matched) in seen:
+            continue
+        if table == target:
+            if matched or not hint:
+                return True
+            continue
+        seen.add((table, matched))
+        pending.extend((child, matched or edge_matches) for parent, child, edge_matches in internal if parent == table)
+    return False
+
+
 def _existence_evidence(analysis, condition):
+    """返回存在性核对及是否仍可复核自然语言限定。"""
     target = (condition.get("target_table") or "").casefold()
-    hint = condition.get("join_hint")
-    expected_predicate = condition.get("predicate")
     if not target:
-        return False
+        return False, False
+    predicate = str(condition.get("predicate") or "").strip()
+    try:
+        expected = sqlglot.parse_one(predicate, read="sqlite") if predicate else None
+    except SqlglotError:
+        expected = None
+    specifications = [_predicate(part) for part in _conjuncts(expected)] if expected is not None else []
+    structured = bool(specifications) and all(term and isinstance(term[0], exp.Column) for term in specifications)
+    natural = bool(predicate) and not structured and not re.search(
+        r"[=<>!]|\b(?:IN|IS|LIKE|BETWEEN|GLOB|REGEXP)\b", predicate, re.I
+    )
+    reviewable = False
     by_expression = {id(scope.expression): scope for scope in analysis.scopes}
-    for _, root in analysis.conditions(filters=True):
+    for outer, root in analysis.conditions(filters=True):
         for term in _conjuncts(root):
             negated = isinstance(term, exp.Not)
-            exists = _unwrap(term.this) if negated else term
-            if not isinstance(exists, exp.Exists) or negated != bool(condition.get("negated")):
+            term = _unwrap(term.this) if negated else term
+            if negated != bool(condition.get("negated")):
                 continue
-            inner = by_expression.get(id(exists.this))
+            if isinstance(term, exp.Exists):
+                query = _unwrap(term.this)
+            elif isinstance(term, exp.In) and term.args.get("query"):
+                query = term.args["query"].this
+            else:
+                continue
+            inner = by_expression.get(id(query))
             if inner is None or target not in analysis.source_tables(inner):
                 continue
             local = {inner}
@@ -565,56 +637,33 @@ def _existence_evidence(analysis, condition):
                     if isinstance(source, Scope) and source not in local:
                         local.add(source)
                         pending.append(source)
-            correlated = {}
-            for scope, predicate in analysis.conditions(scopes={inner}):
-                for part in _conjuncts(predicate):
-                    if not isinstance(part, exp.EQ) or not all(isinstance(side, exp.Column)
-                                                                for side in (part.left, part.right)):
-                        continue
-                    left, right = (analysis._sources_for(scope, side, outer=False) for side in (part.left, part.right))
-                    if bool(left) == bool(right):
-                        continue
-                    local_column = part.left if left else part.right
-                    outer_column = part.right if left else part.left
-                    local_refs = analysis.refs(scope, local_column)
-                    outer_refs = analysis.refs(scope, outer_column)
-                    if len(local_refs) == len(outer_refs) == 1:
-                        child, child_column = next(iter(local_refs))
-                        parent, parent_column = next(iter(outer_refs))
-                        if child == target:
-                            correlated.setdefault(parent, set()).add((parent_column, child_column))
-            if not any(_correlated_keys(analysis, parent, target, keys, hint) for parent, keys in correlated.items()):
+            boundary, links = _semijoin_links(analysis, outer, inner, term, local)
+            if not _semijoin_key_path(analysis, boundary, links, target, condition.get("join_hint")):
                 continue
-            if not expected_predicate:
-                return True
-            try:
-                expected = sqlglot.parse_one(expected_predicate, read="sqlite")
-            except SqlglotError:
-                continue
-            for part in _conjuncts(expected):
-                term_spec = _predicate(part)
-                if not term_spec or not isinstance(term_spec[0], exp.Column):
-                    break
-                column, operator, values = term_spec
-                value = values if operator in {"in", "not_in"} else (values[0] if values else None)
-                if not _filter_evidence(analysis, (target, column.name.casefold()), operator, value, scopes=local):
-                    break
-            else:
-                return True
-    return False
-
-
-def _correlated_keys(analysis, parent, target, keys, hint):
-    relation = _relation(analysis, parent, target)
-    if not relation:
-        return False
-    required = {(pair["from_column"], pair["to_column"]) for pair in relation["join_columns"]}
-    return (bool(required) and required <= keys
-            and (not hint or any(hint.rsplit(".", 1)[-1].casefold() in pair for pair in required)))
+            if not predicate:
+                return True, False
+            if natural:
+                reviewable = True
+                for scope in local:
+                    where = scope.expression.args.get("where")
+                    for part in _conjuncts(where.this) if where is not None else ():
+                        spec = _options(analysis, scope, part)
+                        refs = analysis.refs(scope, spec[0]) if spec else set()
+                        if refs and all(table == target for table, _ in refs):
+                            return True, False
+            elif structured:
+                for column, operator, values in specifications:
+                    value = values if operator in {"in", "not_in"} else (values[0] if values else None)
+                    if not _filter_evidence(analysis, (target, column.name.casefold()), operator, value, scopes=local):
+                        break
+                else:
+                    return True, False
+    return False, reviewable
 
 
 def _check_filters(checklist, sql, analysis, result, semantic_reviewer):
     pending = []
+    reviewable_exists = set()
     for condition in checklist.get("filters") or []:
         field_name = condition.get("field")
         ref = _field_ref(analysis, field_name)
@@ -629,7 +678,8 @@ def _check_filters(checklist, sql, analysis, result, semantic_reviewer):
         else:
             pending.append(("filters", condition, ref))
     for condition in checklist.get("exists_conditions") or []:
-        if _existence_evidence(analysis, condition):
+        covered, reviewable = _existence_evidence(analysis, condition)
+        if covered:
             continue
         raw = condition.get("raw_text") or ""
         metrics = _checklist_metrics(checklist, condition)
@@ -639,12 +689,17 @@ def _check_filters(checklist, sql, analysis, result, semantic_reviewer):
             for item in coverage:
                 result.add("V4", f"「{raw}」已包含在所选指标的固定口径中。{item.get('evidence') or ''}", "note")
             continue
+        if reviewable:
+            reviewable_exists.add(len(pending))
         pending.append(("exists_conditions", condition, None))
 
     nested = len(analysis.active_scopes) >= 3 or next(analysis.tree.find_all(exp.Window), None) is not None
     complex_sql = nested or analysis.untraced or next(analysis.tree.find_all(exp.Case), None) is not None
-    reviewed = {}
-    if semantic_reviewer is not None and (pending and complex_sql or nested and analysis.untraced):
+    reviewed, confirmed_exists = {}, set()
+    unmapped = any(section == "filters" and ref is None for section, _, ref in pending)
+    if semantic_reviewer is not None and (
+        unmapped or reviewable_exists or pending and complex_sql or nested and analysis.untraced
+    ):
         result.semantic_review_triggered = True
         try:
             # 复核可给出未映射筛选的候选字段，仍须由 AST 确认具体条件。
@@ -654,6 +709,10 @@ def _check_filters(checklist, sql, analysis, result, semantic_reviewer):
             if isinstance(response, dict) and isinstance(response.get("filters"), list):
                 reviewed = {item["index"]: item for item in response["filters"]
                             if isinstance(item, dict) and type(item.get("index")) is int}
+            if isinstance(response, dict) and isinstance(response.get("exists_conditions"), list):
+                confirmed_exists = {item["index"] for item in response["exists_conditions"]
+                                    if isinstance(item, dict) and type(item.get("index")) is int
+                                    and item.get("covered") is True}
         except Exception:
             # 复核失败时保留静态核对结论。
             pass
@@ -669,7 +728,7 @@ def _check_filters(checklist, sql, analysis, result, semantic_reviewer):
             label = condition.get("field") or _physical_field(ref)
             result.add("V4", f"SQL 遗漏了查询清单中的筛选条件「{raw}」（对应字段 {label}），"
                        "该条件未包含在所选指标固定口径中，请补充该条件后重试。")
-        else:
+        elif index not in reviewable_exists or index not in confirmed_exists:
             result.add("V4", f"SQL 遗漏了查询清单中的存在性条件「{raw}」，"
                        "请按目录关联键补充相关 EXISTS 或 NOT EXISTS 子查询及子表筛选条件后重试。")
 

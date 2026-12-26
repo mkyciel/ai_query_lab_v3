@@ -268,6 +268,96 @@ class PipelineTests(unittest.TestCase):
         self.assertIn("dwd_user_info", result["citations"])
         self.assertIn(str(result["rows"][0][0]), caller.call_args.args[2][-1]["content"])
 
+    def test_policy_answers_keep_top_retrieved_sources_when_model_omits_citations(self):
+        policy_question = "为什么待审批的单子不算进授信审批通过率的分母？"
+        docs = [chunk["doc_id"] for chunk in self.catalog.search_policy_docs(policy_question)[:2]]
+        explanation = "待审批的申请尚未完成审批。"
+        self.assertEqual(len(docs), 2)
+        metric_text = "按进件笔数算的授信审批通过率"
+        for metrics in ([], [_metric(metric_text, "credit_audit_suc_order_rate")]):
+            with self.subTest(hybrid=bool(metrics)):
+                question = (f"{metric_text}是多少？" if metrics else "") + policy_question
+                result, _ = self.run_question(
+                    question, _intake(intent="hybrid_query" if metrics else "policy_qa", metrics=metrics,
+                                      policy_questions=[policy_question], unmapped_terms=["进件笔数"] if metrics else []),
+                    _response(explanation),
+                )
+                self.assertEqual(result["policy_citations"], docs)
+                self.assertIn(explanation, result["answer_text"])
+                self.assertIn("参考依据：" + " ".join(f"[{doc}]" for doc in docs), result["answer_text"])
+                self.assertTrue(all(doc in result["citations"] for doc in docs))
+                if metrics:
+                    self.assertEqual(result["route"], "direct_metric")
+                    self.assertEqual(result["checklist"]["unmapped_terms"], [])
+
+    def test_intake_keeps_dimension_hint_and_reconciles_metric_terms(self):
+        raw = "新注册了多少用户"
+        dimension = "按注册渠道拆开"
+        intake = analyze_and_route(
+            f"{raw}？{dimension}。", self.catalog, llm_caller=Mock(return_value=_intake(
+                metrics=[_metric(raw, "user_reg_cnt")],
+                group_by=[{"raw_text": dimension, "field": "dwd_user_info.channel", "grain": "raw"}],
+                unmapped_terms=["新注册", "注册渠道", "独立未知词"],
+            )),
+        )
+        checklist = intake["checklist"]
+        self.assertEqual(checklist["metrics"][0]["match"], "alias")
+        self.assertEqual(checklist["group_by"][0]["field"], "dwd_user_info.channel")
+        self.assertEqual(checklist["group_by"][0]["match"], "alias")
+        self.assertEqual(checklist["unmapped_terms"], ["独立未知词"])
+
+    def test_intake_backfills_enum_filter_and_removes_duplicate_existence_filters(self):
+        exists_text = "后来真的成功借过钱"
+        intake = analyze_and_route(
+            f"审批通过的授信里，{exists_text}的批的额度是多少？", self.catalog,
+            llm_caller=Mock(return_value=_intake(
+                metrics=[_metric("批的额度", "credit_suc_amt")],
+                filters=[{"raw_text": "审批通过", "field": None, "operator": "=", "value": "approved"},
+                         {"raw_text": exists_text, "operator": "exists"},
+                         {"raw_text": "成功借过钱", "operator": "="}],
+                exists_conditions=[{"raw_text": exists_text, "target_table": "dwd_loan_application"}],
+                unmapped_terms=["审批通过", "成功借过钱"],
+            )),
+        )
+        self.assertEqual(intake["checklist"]["filters"], [
+            {"raw_text": "审批通过", "field": "dwd_credit_application.credit_status",
+             "operator": "=", "value": "approved", "match": "alias"},
+        ])
+        self.assertEqual(intake["checklist"]["unmapped_terms"], [])
+
+    def test_verifier_checks_natural_language_semijoins_and_unmapped_filters(self):
+        checklist = {
+            "exists_conditions": [{"target_table": "dwd_loan_application", "join_hint": "credit_apply_id",
+                                   "predicate": "后来真的成功借过钱"}],
+            "filters": [{"field": None, "raw_text": "审批通过", "operator": "=", "value": "approved"}],
+        }
+        base = ("SELECT COUNT(*) FROM dwd_credit_application AS c "
+                "WHERE c.credit_status = 'approved' AND ")
+        for clause, hint, expected in (
+            ("EXISTS (SELECT 1 FROM dwd_loan_application AS l "
+             "WHERE l.credit_apply_id = c.credit_apply_id AND l.loan_status = 'disbursed')", "credit_apply_id", True),
+            ("c.credit_apply_id IN (SELECT l.credit_apply_id FROM dwd_loan_application AS l "
+             "WHERE l.loan_status = 'disbursed')", "credit_apply_id", True),
+            ("c.user_id IN (SELECT u.user_id FROM dwd_user_info AS u JOIN dwd_loan_application AS l "
+             "ON u.user_id = l.user_id WHERE l.loan_status = 'disbursed')", "user_id", True),
+            ("c.user_id IN (SELECT u.user_id FROM dwd_user_info AS u JOIN dwd_loan_application AS l "
+             "ON u.user_id = l.user_id WHERE l.loan_status = 'disbursed')", "credit_apply_id", False),
+            ("EXISTS (SELECT 1 FROM dwd_loan_application AS l "
+             "WHERE l.credit_apply_id = c.credit_apply_id)", "credit_apply_id", False),
+            ("EXISTS (SELECT 1 FROM dwd_loan_application AS l WHERE l.loan_status = 'disbursed')",
+             "credit_apply_id", False),
+        ):
+            with self.subTest(clause=clause, hint=hint):
+                checklist["exists_conditions"][0]["join_hint"] = hint
+                sql = base + clause
+                reviewer = Mock(return_value={"filters": [
+                    {"index": 0, "field": "dwd_credit_application.credit_status"},
+                ]})
+                result = verify_before_delivery(checklist, sql, self.connector.execute_readonly(sql),
+                                                self.catalog, self.connector, semantic_reviewer=reviewer)
+                reviewer.assert_called_once()
+                self.assertEqual(result["passed"], expected, result["issues"])
+
     def test_intake_accepts_array_intent_and_normalizes_grouping_and_time_field(self):
         caller = Mock(return_value=_intake(
             intent=["data_query"], metrics=[_metric("注册用户数", "user_reg_cnt")],

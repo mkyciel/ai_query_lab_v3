@@ -6,14 +6,14 @@ import re
 from datetime import date, timedelta
 
 if __package__ == "src":
-    from .catalog.store import CatalogStore, _has_term, _text
+    from .catalog.store import CatalogStore, _grams, _has_term, _text
     from .llm_audit import call_llm_audited
     from .model_config import parse_json
     from .project_paths import DEFAULT_AS_OF
     from .security_policy import effective_sensitive_columns
     from .time_resolver import normalize_period_bounds, resolve_time_expression
 else:
-    from catalog.store import CatalogStore, _has_term, _text
+    from catalog.store import CatalogStore, _grams, _has_term, _text
     from llm_audit import call_llm_audited
     from model_config import parse_json
     from project_paths import DEFAULT_AS_OF
@@ -102,10 +102,10 @@ def _hard_rejection(question, catalog, guard):
     return None
 
 
-def _names(entry, field=False):
+def _names(entry, field=False, *, time_aliases=False):
     if field:
         return (entry["column"], f'{entry["table"]}.{entry["column"]}', entry.get("business_name"),
-                *entry.get("short_aliases", ()), *entry.get("time_aliases", ()))
+                *entry.get("short_aliases", ()), *(entry.get("time_aliases", ()) if time_aliases else ()))
     return (entry["metric_id"], entry["name"], *entry.get("aliases", ()))
 
 
@@ -113,14 +113,14 @@ def _meaning(text):
     return _text(text or "")
 
 
-def _match_strength(entry, text, field=False):
-    names = _names(entry, field)
+def _match_strength(entry, text, field=False, *, time_aliases=False):
+    names = _names(entry, field, time_aliases=time_aliases)
     matches = [len(_meaning(name)) for name in names if _term(name, text)]
     return max(matches, default=0)
 
 
-def _matching(entries, text, field=False):
-    ranked = [(_match_strength(entry, text, field), entry) for entry in entries]
+def _matching(entries, text, field=False, *, time_aliases=False):
+    ranked = [(_match_strength(entry, text, field, time_aliases=time_aliases), entry) for entry in entries]
     best = max((score for score, _ in ranked), default=0)
     return [entry for score, entry in ranked if score == best and score]
 
@@ -180,16 +180,17 @@ def _intake_messages(question, as_of, catalog, scope, guard):
     ]
 
 
-def _canonical_match(entry, raw, field=False):
+def _canonical_match(entry, raw, field=False, *, time_aliases=False):
     normalized = _meaning(raw)
-    names = [_meaning(name) for name in _names(entry, field) if name]
+    names = [_meaning(name) for name in _names(entry, field, time_aliases=time_aliases) if name]
     if normalized in names[:3 if field else 2]:
         return "exact"
-    return "alias" if normalized in names or _match_strength(entry, raw, field) else "inferred"
+    return "alias" if normalized in names or _match_strength(entry, raw, field, time_aliases=time_aliases) else "inferred"
 
 
-def _synonym_strength(entry, raw, catalog, field=False):
-    return max((_match_strength(entry, alias, field) for group in catalog._data["policies"].get("synonym_groups", ())
+def _synonym_strength(entry, raw, catalog, field=False, *, time_aliases=False):
+    return max((_match_strength(entry, alias, field, time_aliases=time_aliases)
+                for group in catalog._data["policies"].get("synonym_groups", ())
                 if any(_term(alias, raw) for alias in group) for alias in group), default=0)
 
 
@@ -259,15 +260,37 @@ def _qualified(field):
     return f'{field["table"]}.{field["column"]}'
 
 
-def _field_match(raw, hint, fields, catalog, preferred=()):
-    matches = _matching(fields, raw, field=True)
-    synonym = False
-    if not matches:
-        scores = [(_synonym_strength(field, raw, catalog, field=True), field) for field in fields]
+def _shared_bigrams(raw, names):
+    grams = _grams(_meaning(raw))
+    return {gram for name in names if name for gram in grams & _grams(_meaning(name)) if len(gram) == 2}
+
+
+def _field_match(raw, hint, fields, catalog, preferred=(), *, time_aliases=False):
+    hinted = next((field for field in fields if _meaning(_qualified(field)) == _meaning(hint)), None)
+    if hinted and not time_aliases and hinted.get("semantic_role") != "time":
+        names = _names(hinted, field=True)
+        roots = set(re.findall(r"[a-z0-9]+", _meaning(raw)))
+        if _shared_bigrams(raw, names) or any(
+            roots.intersection(re.findall(r"[a-z0-9]{2,}", _meaning(name))) for name in names if name
+        ):
+            match = _canonical_match(hinted, raw, field=True)
+            return hinted, "alias" if match == "inferred" else match
+    pools = [fields] if time_aliases else [
+        [field for field in fields if field.get("semantic_role") != "time"],
+        [field for field in fields if field.get("semantic_role") == "time"],
+    ]
+    matches, synonym = [], False
+    for pool in pools:
+        matches = _matching(pool, raw, field=True, time_aliases=time_aliases)
+        if matches:
+            break
+        scores = [(_synonym_strength(field, raw, catalog, field=True, time_aliases=time_aliases), field)
+                  for field in pool]
         best = max((score for score, _ in scores), default=0)
         matches = [field for score, field in scores if score == best and score]
-        synonym = bool(matches)
-    hinted = next((field for field in fields if _meaning(_qualified(field)) == _meaning(hint)), None)
+        if matches:
+            synonym = True
+            break
     if len(matches) > 1:
         preferred_matches = [field for field in matches if _qualified(field) in preferred]
         if len(preferred_matches) == 1:
@@ -276,7 +299,7 @@ def _field_match(raw, hint, fields, catalog, preferred=()):
             return None, "unmapped"
     if matches:
         chosen = hinted if hinted in matches else matches[0]
-        match = "alias" if synonym else _canonical_match(chosen, raw, field=True)
+        match = "alias" if synonym else _canonical_match(chosen, raw, field=True, time_aliases=time_aliases)
         return chosen, "inferred" if len(matches) > 1 else match
     return (hinted, "inferred") if hinted else (None, "unmapped")
 
@@ -320,32 +343,75 @@ def _enum_value(item, field, catalog):
     item["value"] = mapped if is_list else mapped[0]
 
 
+def _reverse_enum(item, fields, catalog, main_table):
+    matches = []
+    raw = item.get("raw_text") or ""
+    for field in fields:
+        enums = catalog._data["values"]["enums"].get(_qualified(field))
+        if not enums:
+            continue
+        candidate = dict(item, match="alias")
+        _enum_value(candidate, field, catalog)
+        if candidate.get("value") is None or candidate["match"] != "alias":
+            continue
+        values = candidate["value"] if isinstance(candidate["value"], list) else [candidate["value"]]
+        if not values:
+            continue
+        strength = max((len(_meaning(alias)) for code in values for alias in
+                        (code, enums[code].get("label"), *enums[code].get("aliases", ()))
+                        if _term(alias, raw)), default=0)
+        matches.append(((field["table"] == main_table, strength), field, candidate["value"]))
+    best = max((score for score, _, _ in matches), default=None)
+    winners = [(field, value) for score, field, value in matches if score == best]
+    return winners[0] if len(winners) == 1 else (None, None)
+
+
 def _map_dimensions(checklist, catalog, fields, primary_metric):
     preferred = _direct_fields(primary_metric or {}, fields)
+    main_table = (checklist.get("requested_source") or {}).get("table") or _main_table(primary_metric or {})
+    checklist["filters"] = [
+        item for item in checklist["filters"] if _meaning(item.get("operator")) != "exists"
+        and not any(_term(item.get("raw_text"), condition.get("raw_text") or "")
+                    for condition in checklist["exists_conditions"])
+    ]
     for section in ("group_by", "filters"):
         for item in checklist[section]:
             raw = item.get("raw_text") or ""
-            field, match = _field_match(raw, item.get("field"), fields, catalog, preferred)
-            if section == "group_by" and not field and item.get("grain") in {"month", "quarter", "year"}:
+            time_group = section == "group_by" and item.get("grain") in {"month", "quarter", "year"}
+            field, match = _field_match(raw, item.get("field"), fields, catalog, preferred, time_aliases=time_group)
+            if time_group and not field:
                 default = (primary_metric or {}).get("default_time_field")
                 events = {condition.get("time_event") for condition in checklist["time_conditions"]} - {None}
                 target = next(iter(events)) if len(events) == 1 else default if not events else None
                 field = next((field for field in fields if _qualified(field) == target), None)
                 match = "alias" if field else "unmapped"
-            if section == "filters" and match in {"inferred", "unmapped"}:
-                enum_hits = catalog.search(raw, types=("enum",), top_k=10)
-                codes = {(entry["table"], entry["column"]) for entry in enum_hits["enums"]
-                         if any(_term(alias, raw) for alias in
-                                (entry["code"], entry["label"], *entry.get("aliases", ())))}
-                candidates = [entry for entry in fields if (entry["table"], entry["column"]) in codes]
-                narrowed = [entry for entry in candidates if _qualified(entry) in preferred]
-                if len(narrowed or candidates) == 1:
-                    candidate = (narrowed or candidates)[0]
-                    if field is None or _qualified(field) == _qualified(candidate):
-                        field, match = candidate, "alias"
+            if (section == "filters" and (not item.get("field") or match not in _EXACT)
+                    and item.get("operator") not in {"is_null", "is_not_null"}):
+                candidate, value = _reverse_enum(item, fields, catalog, main_table)
+                if candidate and (not item.get("field") or field is None or field == candidate):
+                    item.update(field=_qualified(candidate), value=value, match="alias")
+                    continue
             item.update(field=_qualified(field) if field else None, match=match)
             if section == "filters" and field:
                 _enum_value(item, field, catalog)
+
+
+def _clear_mapped_terms(checklist, metrics, fields, tables):
+    names = {metric_id: _names(metric) for metric_id, metric in metrics.items()}
+    names.update({_qualified(field): _names(field, field=True) for field in fields})
+    for table in tables:
+        names[table["table"]] = (table["table"], table.get("name"), *table.get("search_aliases", ()))
+    covered = []
+    for section, key in (("metrics", "metric_id"), ("group_by", "field"), ("filters", "field"),
+                         ("exists_conditions", "target_table"), ("time_conditions", "time_event")):
+        for item in checklist[section]:
+            identifier = item.get(key)
+            aliases = names.get(identifier) if isinstance(identifier, str) else None
+            if aliases and item.get("match") != "unmapped":
+                covered.extend((item.get("raw_text"), *aliases))
+    checklist["unmapped_terms"] = [
+        term for term in checklist["unmapped_terms"] if not any(_term(term, name or "") for name in covered)
+    ]
 
 
 def _dates(checklist, resolved, as_of, question):
@@ -437,7 +503,7 @@ def _time_events(checklist, question, metric_by_id, tables, catalog):
         for metric in chosen:
             for name in sorted(_names(metric), key=len, reverse=True):
                 event_text = re.sub(re.escape(name), "", event_text, flags=re.I)
-        matches = _matching(fields, event_text, field=True)
+        matches = _matching(fields, event_text, field=True, time_aliases=True)
         hinted = next((field for field in fields if _qualified(field) == hint), None)
         candidates = [field for field in fields if field.get("clarify_candidate")]
         period_requires_event = (
@@ -580,11 +646,18 @@ def analyze_and_route(
                 checklist["ambiguities"].append(ambiguity)
             if chosen and chosen != metric:
                 match = "alias"
+            elif chosen and not ambiguity and match == "inferred" and chosen["metric_id"] == item.get("metric_id"):
+                raw = item.get("raw_text") or ""
+                ranked = catalog.search(raw, types=("metric",), top_k=1, scope=scope)["metrics"]
+                if (ranked and ranked[0]["metric_id"] == chosen["metric_id"]
+                        or len(_shared_bigrams(raw, _names(chosen)[1:])) >= 2):
+                    match = "alias"
             item.update(metric_id=chosen["metric_id"] if chosen else None, match=match)
             if len(checklist["metrics"]) == 1:
                 primary_metric = chosen
         _time_events(checklist, question, metric_by_id, tables, catalog)
         _map_dimensions(checklist, catalog, fields, primary_metric)
+        _clear_mapped_terms(checklist, metric_by_id, fields, tables)
 
     if reason := _semantic_rejection(question, checklist, guard, rules, resolved):
         return reject(reason)

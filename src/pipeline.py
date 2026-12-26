@@ -66,8 +66,10 @@ def _policy_chunks(question, checklist, catalog):
     chunks = {}
     for item in subquestions[:4]:
         for chunk in catalog.search_policy_docs(item, top_k=4):
-            chunks.setdefault(chunk["doc_id"], chunk)
-    return list(chunks.values())[:6]
+            existing = chunks.get(chunk["doc_id"])
+            if existing is None or chunk["score"] > existing["score"]:
+                chunks[chunk["doc_id"]] = chunk
+    return sorted(chunks.values(), key=lambda chunk: chunk["score"], reverse=True)[:6]
 
 
 def _answer_policy(question, checklist, chunks, data, deadline, caller, config):
@@ -79,7 +81,7 @@ def _answer_policy(question, checklist, chunks, data, deadline, caller, config):
         selection.update(columns=execution["columns"], rows=execution["rows"][:12])
     messages = [
         {"role": "system", "content": (
-            "用简体中文回答制度问题，每条关键说明附对应的 [DOC-...] 引用。"
+            "用简体中文回答制度问题，在正文每条关键说明后按 [DOC-x.x] 格式标明出处，使用片段的实际编号。"
             "只引用提供的手册片段，缺少证据时明确指出。复合查询结合提供的数据结果说明口径，"
             "保留结果的核对状态，禁止推测缺失数据或修改结果数值。"
         )},
@@ -96,11 +98,15 @@ def _answer_policy(question, checklist, chunks, data, deadline, caller, config):
         response = {}
     text = (response.get("content") or "").strip()
     citations = list(dict.fromkeys(doc for doc in _DOC_REFERENCE.findall(text) if doc in documents))
+    text = _DOC_REFERENCE.sub(lambda match: match[0] if match[1] in documents else "", text).strip()
     if citations:
-        return _DOC_REFERENCE.sub(lambda match: match[0] if match[1] in documents else "", text), citations
-    chunk = chunks[0]
-    summary = chunk["content"][:300].strip()
-    return f"制度手册中的相关说明如下。\n\n{summary} [{chunk['doc_id']}]", [chunk["doc_id"]]
+        return text, citations
+    citations = list(documents)[:2]
+    if not text:
+        summary = chunks[0]["content"][:300].strip()
+        text = f"制度手册中的相关说明如下。\n\n{summary}"
+    references = " ".join(f"[{doc}]" for doc in citations)
+    return f"{text}\n\n参考依据：{references}", citations
 
 
 def _run_data(state, catalog, connector, context, as_of, config, thinking_mode, shadow_fallback, caller, deadline):
