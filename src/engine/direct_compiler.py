@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-import re
 from datetime import date, timedelta
 
 import sqlglot
@@ -11,12 +10,12 @@ from sqlglot import exp
 from sqlglot.errors import SqlglotError
 
 if __package__ == "src.engine":
-    from ..catalog.store import CatalogStore
+    from ..catalog.store import CatalogStore, _FORMULA_REF
     from ..project_paths import DEFAULT_AS_OF
     from ..security_policy import sql_identifier
     from ..time_resolver import normalize_period_bounds
 else:
-    from catalog.store import CatalogStore
+    from catalog.store import CatalogStore, _FORMULA_REF
     from project_paths import DEFAULT_AS_OF
     from security_policy import sql_identifier
     from time_resolver import normalize_period_bounds
@@ -28,7 +27,6 @@ class DirectCompilationError(ValueError):
 
 _COMPARISONS = {"=", "!=", ">", ">=", "<", "<="}
 _AGGREGATIONS = {"COUNT", "COUNT_DISTINCT", "SUM", "AVG"}
-_FORMULA_REF = re.compile(r"\{([a-zA-Z0-9_]+)\}")
 
 
 def _parse(sql):

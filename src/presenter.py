@@ -1,6 +1,7 @@
 """把查询结果、目录口径和执行轨迹整理为统一响应。"""
 from __future__ import annotations
 
+import json
 import re
 from datetime import date, timedelta
 
@@ -167,6 +168,21 @@ def _cutoff(checklist, catalog, used_tables, as_of, execution, verification):
     return notice, None
 
 
+def _catalog_revision(catalog):
+    fallback = catalog._data["entities"].get("revision", 0)
+    try:
+        history = (catalog.catalog_dir / "revisions" / "changelog.jsonl").read_bytes()
+    except FileNotFoundError:
+        return fallback
+    try:
+        revisions = [json.loads(line)["revision"] for line in history.splitlines() if line.strip()]
+        if any(type(revision) is not int for revision in revisions):
+            raise ValueError("版本号必须是整数")
+    except (ValueError, KeyError, TypeError) as error:
+        raise ValueError(f"版本变更日志 changelog.jsonl 无法解析（{error}）") from error
+    return max(revisions, default=fallback)
+
+
 def present_result(query_state: dict, catalog: CatalogStore, *, as_of: str = DEFAULT_AS_OF) -> dict:
     catalog.reload_if_changed()
     checklist = query_state.get("checklist") or {}
@@ -213,12 +229,11 @@ def present_result(query_state: dict, catalog: CatalogStore, *, as_of: str = DEF
     else:
         documents = []
     citations = [*dict.fromkeys([*documents, *used_tables])]
-    catalog_revision = max(value.get("revision", 0) for key, value in catalog._data.items()
-                           if key in {"entities", "metrics", "values", "relations", "policies"})
     return {
         "status": status, "verification_badge": badge, "unverified_reason": unverified_reason,
         "answer_text": answer, "sql": sql, "columns": columns, "raw_columns": columns,
         "display_columns": [label for label, _ in meta], "rows": rows, "formatted_rows": formatted,
+        "truncated": bool(execution.get("truncated")),
         "data_cutoff_notice": notice, "metric_summary": metrics, "citations": citations,
         "policy_citations": documents, "used_tables": used_tables, "used_fields": used_fields,
         "checklist": checklist, "route": query_state.get("route"), "route_reason": query_state.get("route_reason"),
@@ -226,7 +241,7 @@ def present_result(query_state: dict, catalog: CatalogStore, *, as_of: str = DEF
         "trace_steps": query_state.get("trace_steps") or [], "clarification": query_state.get("clarification"),
         "rejection": query_state.get("rejection"), "llm_call_count": query_state.get("llm_call_count", 0),
         "total_tokens": query_state.get("total_tokens", 0), "token_usage": query_state.get("token_usage") or {},
-        "latency_ms": query_state.get("latency_ms", 0), "catalog_revision": catalog_revision,
+        "latency_ms": query_state.get("latency_ms", 0), "catalog_revision": _catalog_revision(catalog),
         "shadow_comparison": query_state.get("shadow_comparison"),
         "verified_qa_cache_disabled": query_state.get("verified_qa_cache_disabled", False),
     }

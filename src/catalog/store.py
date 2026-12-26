@@ -31,6 +31,7 @@ _JSON_FILES = {
 _CHUNKS = re.compile(r"^##\s+\[(DOC-[^\]\n]+)\]\s*(.+)$", re.MULTILINE)
 _HAN = re.compile(r"[\u3400-\u9fff]+")
 _LEXICAL = re.compile(r"[a-z0-9_]+|[\u3400-\u9fff]+")
+_FORMULA_REF = re.compile(r"\{([a-zA-Z0-9_]+)\}")
 
 
 def _text(value):
@@ -183,9 +184,9 @@ def _predicates(node):
             yield node.this, node.expressions[0], node
 
 
-def _metric_predicates(metric):
+def _metric_predicates(metric, sections=("base_where", "formula", "custom_sql")):
     default_table = metric.get("source_table")
-    for section in ("base_where", "formula", "custom_sql"):
+    for section in sections:
         expressions = metric.get(section) or []
         if isinstance(expressions, str):
             expressions = [expressions]
@@ -459,6 +460,37 @@ class CatalogStore:
                                if rule["table"] == table_name and rule["field"] == column_name],
         })
 
+    def _resolved_metric_predicates(self, metric, *, base_only=False):
+        predicates = _metric_predicates(metric, ("base_where",)) if base_only else _metric_predicates(metric)
+        for section, column, literal, predicate, table in predicates:
+            possible_tables = {table} if table else _metric_tables(metric)
+            possible_tables = {name for name in possible_tables
+                               if column.name in self._data["tables"].get(name, {}).get("fields", {})}
+            if len(possible_tables) == 1:
+                yield section, column, literal, predicate, next(iter(possible_tables))
+
+    def _composite_predicates(self, metric):
+        yield from self._resolved_metric_predicates(metric, base_only=True)
+        if metric.get("compose_mode") == "ratio":
+            references = [metric.get("numerator_id"), metric.get("denominator_id")]
+        else:
+            references = _FORMULA_REF.findall(metric.get("formula") or "")
+        components = [self._data["metric_index"].get(ref) for ref in dict.fromkeys(references)]
+        if not components or any(component is None for component in components):
+            return
+        common = None
+        for component in components:
+            predicates = {
+                (table, column.name, literal): ("各分项共有的 base_where", column, literal, predicate, table)
+                for _, column, literal, predicate, table in self._resolved_metric_predicates(component, base_only=True)
+            }
+            common = predicates if common is None else {
+                key: evidence for key, evidence in common.items() if key in predicates
+            }
+            if not common:
+                return
+        yield from common.values()
+
     def check_term_in_metric_definition(self, metric_id, raw_text, field=None, value=None):
         """依据字段、取值和指标卡固定口径返回可追溯的证据。"""
         metric = self.get_metric(metric_id)
@@ -476,14 +508,10 @@ class CatalogStore:
             if item_id in seen:
                 continue
             seen.add(item_id)
-            for section, column, literal, predicate, table in _metric_predicates(item):
+            composite = item.get("compose_mode") in {"ratio", "formula"}
+            predicates = self._composite_predicates(item) if composite else self._resolved_metric_predicates(item)
+            for section, column, literal, predicate, table in predicates:
                 name = column.name.casefold()
-                possible_tables = {table} if table else _metric_tables(item)
-                possible_tables = {name for name in possible_tables
-                                   if column.name in self._data["tables"].get(name, {}).get("fields", {})}
-                if len(possible_tables) != 1:
-                    continue
-                table = next(iter(possible_tables))
                 if (field_name and field_name != name) or (field_table and field_table.casefold() != table.casefold()):
                     continue
                 enum = self._data["values"]["enums"].get(f"{table}.{column.name}", {}).get(str(literal.this), {})
@@ -496,6 +524,8 @@ class CatalogStore:
                 if matched:
                     sql = predicate.sql(dialect="sqlite")
                     return {"covered": True, "evidence": f"指标 {item_id} 的 {section} 固定条件：{sql}"}
+            if composite:
+                continue
             if not field and value is None and raw:
                 for key in ("name", "aliases", "business_definition"):
                     entries = item.get(key) or []

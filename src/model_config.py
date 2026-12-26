@@ -73,6 +73,12 @@ def _base_url(value: str) -> str:
     return value.rstrip("/")
 
 
+def _base_origin(value: str) -> tuple:
+    parts = urlsplit(value)
+    default_port = {"http": 80, "https": 443}.get(parts.scheme)
+    return parts.scheme, parts.hostname, parts.port or default_port
+
+
 def _normalize_config(payload: dict, current: dict | None = None) -> dict:
     if not isinstance(payload, dict):
         raise ValueError("模型配置必须是一个 JSON 对象")
@@ -253,8 +259,11 @@ def test_model_connection(payload=None) -> dict:
 
     try:
         payload = {} if payload is None else payload
-        config = _normalize_config(payload, load_config())
-        key = _secret_overrides(payload, config).get(config["api_key_env"])
+        saved = load_config()
+        config = _normalize_config(payload, saved)
+        key = _secret_overrides({"api_key": payload.get("api_key")}, config).get(config["api_key_env"])
+        if not key and _base_origin(config["base_url"]) != _base_origin(saved["base_url"]):
+            return {"ok": False, "message": "更改模型接口地址测试连通性时，请填写对应的新 API Key，系统不会将已保存的密钥发送到其他地址。"}
         if key:
             config["api_key"] = key
         request_chat_completion(

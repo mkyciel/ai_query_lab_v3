@@ -20,7 +20,7 @@ from catalog import CatalogStore
 from distractor_eval import physical_tables
 from eval_isolation import is_blind_benchmark
 from eval_scoring import aggregate_eval_report
-from project_paths import DEFAULT_AS_OF, EVAL_DIR, EVAL_RUNS_DIR
+from project_paths import DEFAULT_AS_OF, EVAL_DIR, EVAL_RUNS_DIR, PROJECT_ROOT
 
 
 PUBLIC_BENCHMARK = EVAL_DIR / "dev_benchmark_v2.json"
@@ -164,6 +164,8 @@ def run_phase1_eval(*, scope="phase1", include_non_sql=True, runs=3, concurrency
         raise ValueError("调试题量必须为正整数")
     if v2_baseline is not None and not 0 <= v2_baseline <= 1:
         raise ValueError("同日 v2 基线正确率须介于 0 和 1 之间")
+    if is_blind_benchmark(benchmark_path=PUBLIC_BENCHMARK):
+        raise ValueError("公开开发集脚本仅接受仓库指定的公开题集")
     benchmark = json.loads(PUBLIC_BENCHMARK.read_text(encoding="utf-8"))
     if is_blind_benchmark(PUBLIC_BENCHMARK, benchmark=benchmark):
         raise ValueError("公开开发集脚本仅接受仓库指定的公开题集")
@@ -176,7 +178,9 @@ def run_phase1_eval(*, scope="phase1", include_non_sql=True, runs=3, concurrency
     as_of = benchmark.get("as_of", DEFAULT_AS_OF)
     metadata = {
         "scope": scope, "as_of": as_of, "catalog_revision": _current_catalog_revision(),
-        "benchmark_version": benchmark.get("version"), "thinking_mode": thinking,
+        "benchmark_path": str(PUBLIC_BENCHMARK.resolve().relative_to(PROJECT_ROOT)),
+        "benchmark_version": benchmark.get("version"),
+        "thinking_mode": thinking,
         "shadow_fallback": shadow_fallback, "report_date": datetime.now().astimezone().date().isoformat(),
         "same_day_v2_baseline": v2_baseline,
     }

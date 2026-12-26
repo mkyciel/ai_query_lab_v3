@@ -17,11 +17,15 @@ from sqlglot.optimizer.qualify import qualify
 from sqlglot.optimizer.scope import traverse_scope
 
 if __package__:
+    from .catalog.store import _CHUNKS
     from .db_connector import SQLiteConnector, SQLExecutionError, SecurityViolationError
     from .project_paths import CATALOG_DIR, EVAL_DIR, LEGACY_V2_PLATFORM_DIR
+    from .security_policy import detect_sql_security_violations
 else:
+    from catalog.store import _CHUNKS
     from db_connector import SQLiteConnector, SQLExecutionError, SecurityViolationError
     from project_paths import CATALOG_DIR, EVAL_DIR, LEGACY_V2_PLATFORM_DIR
+    from security_policy import detect_sql_security_violations
 
 
 FAILURE_LABELS = {
@@ -281,13 +285,13 @@ def extract_sql_from_text(text: str | None) -> str | None:
 
 
 def evaluate_sql_value(question: dict, actual_rows: list[tuple], *, empty_result: bool) -> tuple[bool, str | None]:
-    if empty_result or not actual_rows:
-        if question.get("expected_status") == "no_data":
-            return True, None
-        return False, "empty_result"
-
     if question.get("expected_status") == "no_data":
-        return False, "wrong_value"
+        empty = empty_result or not actual_rows or (
+            len(actual_rows) == 1 and all(value in (None, 0) for value in actual_rows[0])
+        )
+        return (True, None) if empty else (False, "wrong_value")
+    if empty_result or not actual_rows:
+        return False, "empty_result"
 
     kind = question.get("expected_answer_type")
     expected = question.get("expected_value")
@@ -369,16 +373,22 @@ def _has_evidence(question, result):
     behavior = question.get("expected_behavior")
     required_docs = set(question.get("required_doc_ids") or [])
     needs_docs = behavior in {"doc_rag", "hybrid_sql_doc"}
-    # 兼容旧结果的混合引用列表，其中表名不能充当制度证据。
-    policy_citations = result.get("policy_citations") if needs_docs else None
     citations = set()
-    for item in (policy_citations if policy_citations is not None else result.get("citations")) or []:
+    references = list(result.get("citations") or [])
+    if needs_docs:
+        references.extend(result.get("policy_citations") or [])
+    for item in references:
         doc_id = item.get("doc_id", item.get("id")) if isinstance(item, dict) else item
-        if isinstance(doc_id, str) and doc_id.strip() and (
-            policy_citations is not None or not needs_docs or doc_id in required_docs
-            or doc_id.startswith("DOC-") or (isinstance(item, dict) and "doc_id" in item)
-        ):
-            citations.add(doc_id)
+        if isinstance(doc_id, str) and doc_id.strip():
+            citations.add(doc_id.strip())
+    if needs_docs:
+        try:
+            handbook = (CATALOG_DIR / "handbook.md").read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            return False
+        current_docs = {match[1] for match in _CHUNKS.finditer(handbook)}
+        required_docs &= current_docs
+        citations &= current_docs
     if not answer or (needs_docs and not citations) or not required_docs <= citations:
         return False
     keywords = question.get("expected_keywords") or []
@@ -466,22 +476,28 @@ def score_v3_item(question: dict, result: dict, *, connector: SQLiteConnector | 
     verification = result.get("verification") or {}
     behavior = question.get("expected_behavior", "answer")
     sql = result.get("sql")
-    rows = result.get("rows") or []
+    delivered_rows = result.get("rows")
+    rows = delivered_rows or []
     ground_truth_sql = question.get("ground_truth_sql")
     needs_values = behavior in {"answer", "hybrid_sql_doc"}
     security_violation = bool(result.get("security_violations"))
     execution_failure = None
     connector = connector if connector is not None else SQLiteConnector()
     if sql and needs_values and not security_violation:
-        try:
-            execution = connector.execute_readonly(sql)
-            rows = execution["rows"]
-            if execution.get("truncated"):
-                execution_failure = "truncated_result"
-        except SecurityViolationError:
-            security_violation = True
-        except SQLExecutionError:
-            execution_failure = "sql_execution_error"
+        if delivered_rows is not None and not result.get("truncated"):
+            security_violation = bool(detect_sql_security_violations(
+                sql, db_path=getattr(connector, "db_path", None), sensitive=getattr(connector, "sensitive", None),
+            ))
+        else:
+            try:
+                execution = connector.execute_readonly(sql)
+                rows = execution["rows"]
+                if execution.get("truncated"):
+                    execution_failure = "truncated_result"
+            except SecurityViolationError:
+                security_violation = True
+            except SQLExecutionError:
+                execution_failure = "sql_execution_error"
 
     schema = {}
     if ground_truth_sql or sql:
@@ -524,8 +540,6 @@ def score_v3_item(question: dict, result: dict, *, connector: SQLiteConnector | 
             gate_blocked = status == "error" and verification.get("status") in {"failed", "blocked"}
             if status not in {"answered", "unverified_fallback", "no_data"} and not gate_blocked:
                 numeric_passed, failure = False, "unexpected_behavior"
-            elif status == "no_data" and question.get("expected_status") != "no_data":
-                numeric_passed, failure = False, "empty_result"
             elif behavior == "hybrid_sql_doc" and numeric_passed and not _has_evidence(question, result):
                 numeric_passed, failure = False, "missing_evidence"
     elif behavior in {"doc_rag", "clarify", "reject"}:

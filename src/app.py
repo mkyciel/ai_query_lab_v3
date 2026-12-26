@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import re
+import socket
 from collections import deque
 from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -226,8 +227,6 @@ def _public_reports(runs_dir):
         except (OSError, ValueError, TypeError, AttributeError, RecursionError):
             continue
     companions = {Path(item["id"]).stem: item["phase"] for item in reports}
-    if STAGE0_FILES.keys() & {item["id"] for item in reports}:
-        companions["stage0_experiment_report"] = 0
     for stem, phase in companions.items():
         path = directory / f"{stem}.md"
         try:
@@ -451,7 +450,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         bound = self.connection.getsockname()
         if isinstance(bound, tuple):
             hosts.add(bound[0])
-        accepted = {f"{value}:{local[1]}" for value in hosts}
+        accepted = {f"{_url_host(value)}:{local[1]}" for value in hosts}
         if local[1] == 80:
             accepted |= {value.rsplit(":", 1)[0] for value in accepted}
         if host.casefold() not in accepted or (origin is not None and origin != f"http://{host}"):
@@ -522,8 +521,22 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         self._handle("POST")
 
 
-def create_server(host="127.0.0.1", port=8765, *, editor=None, runs_dir=EVAL_RUNS_DIR):
-    server = ThreadingHTTPServer((host, port), WorkbenchHandler)
+class _IPv6HTTPServer(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+
+def _url_host(host):
+    return f"[{host}]" if ":" in host else host
+
+
+def create_server(host="127.0.0.1", port=8765, *, editor=None, runs_dir=EVAL_RUNS_DIR,
+                  allow_remote=False):
+    if host.casefold() not in {"127.0.0.1", "localhost", "::1"} and not allow_remote:
+        raise ValueError("为保护盲测详情和元数据写入接口，工作台默认仅监听回环地址。"
+                         "确认需要远程访问时，请显式添加 --allow-remote。")
+    address = "127.0.0.1" if host.casefold() == "localhost" else host
+    server_class = _IPv6HTTPServer if ":" in address else ThreadingHTTPServer
+    server = server_class((address, port), WorkbenchHandler)
     server.bind_host = host.casefold()
     server.workbench = Workbench(editor if editor is not None else CatalogEditor(), runs_dir)
     return server
@@ -535,13 +548,16 @@ def main():
     parser.add_argument("-h", "--help", action="help", help="显示启动选项")
     parser.add_argument("--host", default="127.0.0.1", help="监听地址")
     parser.add_argument("--port", default=8765, type=int, help="监听端口")
+    parser.add_argument("--allow-remote", action="store_true", help="显式允许监听非回环地址")
     args = parser.parse_args()
     try:
-        server = create_server(args.host, args.port)
+        server = create_server(args.host, args.port, allow_remote=args.allow_remote)
+    except ValueError as error:
+        parser.exit(1, f"{error}\n")
     except (OSError, OverflowError) as error:
         parser.exit(1, f"无法监听 {args.host}:{args.port}，请检查地址、端口和本地监听权限（{error}）\n")
     with server:
-        print(f"工作台已启动： http://{args.host}:{server.server_port}", flush=True)
+        print(f"工作台已启动： http://{_url_host(args.host)}:{server.server_port}", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

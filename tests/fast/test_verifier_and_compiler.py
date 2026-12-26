@@ -2,7 +2,7 @@
 
 import json
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from catalog.store import CatalogStore
 from db_connector import SQLiteConnector
@@ -62,6 +62,26 @@ class _DatabaseTestCase(unittest.TestCase):
 
 
 class DirectCompilerTests(_DatabaseTestCase):
+    def test_composite_coverage_requires_the_whole_population(self):
+        field = "dwd_loan_application.loan_status"
+        condition = _filter(field, "disbursed")
+        ratio, formula = "loan_suc_order_rate", "loan_avg_amt"
+        check = self.catalog.check_term_in_metric_definition
+        self.assertFalse(check(ratio, "已放款", field, "disbursed")["covered"])
+        self.assertFalse(check(ratio, "已放款")["covered"])
+        self.assertTrue(check(formula, "已放款", field, "disbursed")["covered"])
+
+        checklist = _checklist(ratio, filters=[condition])
+        compiled = compile_direct_metric(checklist, self.catalog)
+        self.assertEqual(compiled["applied_filters"], [condition])
+        self.assertFalse(compiled["covered_by_metric_notes"])
+        self.assertEqual(self.connector.execute_readonly(compiled["sql"])["rows"], [[1.0]])
+        self.assert_passed(self.verify(compiled["sql"], checklist, path_type="direct_metric"))
+
+        ratio_card = dict(self.catalog.get_metric(ratio), base_where=["loan_status = 'disbursed'"])
+        with patch.dict(self.catalog._data["metric_index"], {ratio: ratio_card}):
+            self.assertTrue(check(ratio, "已放款", field, "disbursed")["covered"])
+
     def test_public_benchmark_rows_match_gold(self):
         campaign = "dws_mkt_channel_cost_daily"
         loan = "dwd_loan_application"
@@ -285,6 +305,38 @@ class VerifierTests(_DatabaseTestCase):
         self.assert_rule_failed("V4", self.verify(self.gold["D23"].replace("l.credit_apply_id = c.credit_apply_id", "1 = 1"),
                                                   checklist))
 
+    def test_v3_duration_modifier_without_calendar_bounds(self):
+        sql = "SELECT COUNT(*) FROM dwd_user_info"
+        condition = dict(_time("dwd_user_info.register_time", None, None), raw_text="一年里")
+        self.assert_passed(self.verify(sql, _checklist(time_conditions=[condition])))
+
+    def test_v5_unmapped_group_uses_catalog_or_reviewed_actual_group(self):
+        sql = "SELECT channel, COUNT(*) FROM dwd_user_info GROUP BY 1"
+        dimension = dict(_group(None), raw_text="按归因入口细分")
+        checklist = _checklist(group_by=[dimension])
+        self.assert_passed(self.verify(sql, checklist))
+        dimension["raw_text"] = "按来源细分"
+        self.assert_rule_failed("V5", self.verify(sql, checklist))
+        reviewer = Mock(return_value={"group_by": [{"index": 0, "field": "dwd_user_info.channel"}]})
+        self.assert_passed(self.verify(sql, checklist, semantic_reviewer=reviewer))
+        reviewer.assert_called_once()
+        self.assert_rule_failed("V5", self.verify(sql.replace(" GROUP BY 1", ""), checklist,
+                                                  semantic_reviewer=reviewer))
+
+    def test_aggregate_filter_and_sort_limit_structure(self):
+        query = "SELECT channel, COUNT(*) AS total FROM dwd_user_info GROUP BY 1"
+        checklist = _checklist(aggregate_conditions=[{"agg_expr": "COUNT(*) > 2"}],
+                               sort_limit={"by": "total", "order": "desc", "limit": 3})
+        order = " ORDER BY total DESC LIMIT 3"
+        self.assert_passed(self.verify(query + " HAVING total > 2" + order, checklist))
+        self.assert_passed(self.verify(
+            f"WITH counts AS ({query}) SELECT channel, total FROM counts WHERE total > 2" + order, checklist))
+        self.assert_rule_failed("V7", self.verify(query + order, checklist), "HAVING")
+        self.assert_rule_failed("V7", self.verify(
+            f"SELECT channel, total FROM ({query}) WHERE channel IS NOT NULL" + order, checklist), "HAVING")
+        self.assert_rule_failed("V7", self.verify(query + " HAVING total > 2 LIMIT 3", checklist), "ORDER BY")
+        self.assert_rule_failed("V7", self.verify(query + " HAVING total > 2" + order[:-1] + "2", checklist), "LIMIT")
+
     def test_v5_group_alias_position_rollup_and_temporal_interval(self):
         checklist = _checklist(group_by=[_group("dwd_loan_application.product_id")])
         sql = """WITH q AS (SELECT product_id AS detail, product_type AS category FROM dwd_loan_application)
@@ -351,6 +403,13 @@ class VerifierTests(_DatabaseTestCase):
         existing = template.format("app")
         result = self.verify(existing, checklist, self.connector.execute_readonly(existing))
         self.assert_passed(result)
+        self.assertFalse(result["is_empty_no_data"])
+        self.assertIsNone(result["empty_data_message"])
+
+        empty = existing + " GROUP BY channel"
+        result = self.verify(empty, checklist, self.connector.execute_readonly(empty))
+        self.assert_passed(result)
+        self.assertFalse(result["is_empty_no_data"])
         self.assertEqual(result["empty_data_message"], "没有符合条件的记录")
 
 

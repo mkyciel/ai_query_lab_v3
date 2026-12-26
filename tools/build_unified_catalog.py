@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from catalog.editor import catalog_file_lock
 from db_connector import SQLiteConnector
 from project_paths import CATALOG_DIR, LEGACY_V2_PLATFORM_DIR
 from security_policy import effective_sensitive_columns, is_sensitive_column
@@ -23,6 +24,7 @@ REMARK = re.compile(r"[。；，、（(]")
 REMARK_CLAUSE = re.compile(r"[。；;，,（(]")
 NAME_PREFIX = re.compile(r"^(?:(?:本有效期内|该版本|本次|此次|当次|当前|本期|当期|实际|正式)\s*的?\s*)+")
 PHYSICAL_KEYS = {"column", "type", "nullable", "primary_key", "default"}
+ALIAS_STOP_WORDS = {"一个", "一种", "一定", "一些", "任何", "其他", "其中", "相应", "有关", "相关", "对应", "所有"}
 
 
 def read_json(path):
@@ -44,6 +46,19 @@ def write_json(path, data):
     _write_bytes(path, (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
 
 
+def _noun_aliases(*texts):
+    for text in texts:
+        _, separator, suffix = text.rpartition("的")
+        if not separator:
+            continue
+        phrase = re.match(r"[\u3400-\u9fff]{2,}", suffix.lstrip())
+        if phrase:
+            noun = phrase.group()
+            for alias in (noun, noun[-2:]):
+                if alias not in ALIAS_STOP_WORDS:
+                    yield alias
+
+
 def _field_entry(table, physical, old, manual, sensitive_columns):
     column = physical["name"]
     description = old["description"]
@@ -62,7 +77,9 @@ def _field_entry(table, physical, old, manual, sensitive_columns):
     core = NAME_PREFIX.sub("", stem).strip() or stem
     name = description if direct else core
     phrase = re.sub(r"(?:的)?(?:字段|标记|代码|编码|编号|时间戳|时间|日期)$", "", core)
-    aliases = [alias for alias in dict.fromkeys((core, stem, phrase)) if len(alias) >= 2]
+    names = () if direct else (core, stem, phrase)
+    aliases = [alias for alias in dict.fromkeys((*names, *_noun_aliases(name, description)))
+               if len(alias) >= 2]
     if physical["pk"]:
         role = "primary_key"
     elif time_role:
@@ -84,7 +101,7 @@ def _field_entry(table, physical, old, manual, sensitive_columns):
         "column": column, "type": physical["type"],
         "nullable": not bool(physical["notnull"]), "primary_key": physical["pk"],
         "default": physical["dflt_value"], "business_name": name,
-        "short_aliases": [] if direct else aliases or [core],
+        "short_aliases": aliases or ([] if direct else [core]),
         "name_source": "auto_direct" if direct else "auto_extracted",
         "review_status": review, "review_priority": priority, "semantic_role": role,
         "status": status, "sensitive": sensitive, "exposed": old["exposed"] and not sensitive,
@@ -226,8 +243,18 @@ def _enums_and_cleaning(obda, ontology):
     return {"enums": enums, "cleaning_rules": rules}
 
 
-def build_catalog(catalog_dir=CATALOG_DIR, legacy_dir=LEGACY_V2_PLATFORM_DIR, db_connector=None):
-    catalog_dir, legacy_dir = Path(catalog_dir), Path(legacy_dir)
+def build_catalog(catalog_dir=CATALOG_DIR, legacy_dir=LEGACY_V2_PLATFORM_DIR, db_connector=None, *, force=False):
+    catalog_dir = Path(catalog_dir).resolve()
+    catalog_dir.mkdir(parents=True, exist_ok=True)
+    with catalog_file_lock(catalog_dir):
+        changelog = catalog_dir / "revisions" / "changelog.jsonl"
+        has_edits = changelog.exists() and sum(bool(line.strip()) for line in changelog.read_bytes().splitlines()) > 1
+        if has_edits and not force:
+            raise ValueError("统一语义目录已有治理编辑历史，已取消覆盖。确认需要重建时，请显式添加 --force。")
+        return _build_catalog(catalog_dir, Path(legacy_dir), db_connector, refresh_initial=force and not has_edits)
+
+
+def _build_catalog(catalog_dir, legacy_dir, db_connector, *, refresh_initial):
     connector = db_connector if db_connector is not None else SQLiteConnector()
     obda = read_json(legacy_dir / "ontology/obda_mappings_v2.json")
     ontology = read_json(legacy_dir / "ontology/ontology_mappings_v2.json")
@@ -272,7 +299,6 @@ def build_catalog(catalog_dir=CATALOG_DIR, legacy_dir=LEGACY_V2_PLATFORM_DIR, db
             },
         },
     }
-    catalog_dir.mkdir(parents=True, exist_ok=True)
     for name, asset in assets.items():
         path = catalog_dir / name
         payload = {**asset, **stamp}
@@ -292,6 +318,12 @@ def build_catalog(catalog_dir=CATALOG_DIR, legacy_dir=LEGACY_V2_PLATFORM_DIR, db
             for name in (*assets, "handbook.md"):
                 (staged / name).write_bytes((catalog_dir / name).read_bytes())
             staged.rename(snapshot)
+    elif refresh_initial:
+        for name in (*assets, "handbook.md"):
+            content = (catalog_dir / name).read_bytes()
+            target = snapshot / name
+            if not target.is_file() or target.read_bytes() != content:
+                _write_bytes(target, content)
     changelog = revisions / "changelog.jsonl"
     if not changelog.exists():
         with changelog.open("x", encoding="utf-8") as stream:
@@ -304,9 +336,10 @@ def build_catalog(catalog_dir=CATALOG_DIR, legacy_dir=LEGACY_V2_PLATFORM_DIR, db
 def main():
     parser = argparse.ArgumentParser(description="构建统一语义目录及初始快照")
     parser.add_argument("--catalog-dir", type=Path, default=CATALOG_DIR, help="统一语义目录路径")
+    parser.add_argument("--force", action="store_true", help="允许重建已有治理历史的目录")
     args = parser.parse_args()
     try:
-        result = build_catalog(args.catalog_dir)
+        result = build_catalog(args.catalog_dir, force=args.force)
     except (OSError, ValueError, KeyError, RuntimeError) as error:
         parser.exit(1, f"构建统一语义目录失败（{error}）\n")
     print(f"统一语义目录构建完成，共 {len(result['tables'])} 张表")

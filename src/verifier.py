@@ -13,7 +13,7 @@ from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.scope import Scope, traverse_scope, walk_in_scope
 
 if __package__ == "src":
-    from .catalog.store import CatalogStore
+    from .catalog.store import CatalogStore, _grams, _has_term, _text
     from .db_connector import SQLiteConnector
     from .engine.direct_compiler import (
         DirectCompilationError, _cleaning_rules, _covered_filter, _enum_code, compile_direct_metric,
@@ -24,7 +24,7 @@ if __package__ == "src":
     )
     from .time_resolver import _shift_month, normalize_period_bounds
 else:
-    from catalog.store import CatalogStore
+    from catalog.store import CatalogStore, _grams, _has_term, _text
     from db_connector import SQLiteConnector
     from engine.direct_compiler import (
         DirectCompilationError, _cleaning_rules, _covered_filter, _enum_code, compile_direct_metric,
@@ -450,6 +450,14 @@ def _time_operand(analysis, scope, node, ref):
     return isinstance(origin, exp.DPipe) and isinstance(origin.this, exp.Column) and _literal_value(origin.expression) == "-01"
 
 
+def _time_bounds(condition, as_of):
+    start, end = condition.get("start"), condition.get("end_exclusive")
+    if not (start or end) and condition.get("raw_text") and condition.get("time_mode") != "as_of_snapshot":
+        bounds = normalize_period_bounds(condition["raw_text"], condition.get("as_of") or as_of) or {}
+        return bounds.get("start"), bounds.get("end_exclusive")
+    return start, end
+
+
 def _check_times(checklist, analysis, result, as_of):
     conditions_by_scope = {}
     for scope, root in analysis.conditions():
@@ -457,14 +465,10 @@ def _check_times(checklist, analysis, result, as_of):
     for condition in checklist.get("time_conditions") or []:
         event = condition.get("time_event")
         ref = _field_ref(analysis, event)
-        start, end = condition.get("start"), condition.get("end_exclusive")
+        start, end = _time_bounds(condition, as_of)
         mode = condition.get("time_mode") or "range"
-        if not (start or end) and condition.get("raw_text") and mode != "as_of_snapshot":
-            bounds = normalize_period_bounds(condition["raw_text"], condition.get("as_of") or as_of) or {}
-            start, end = bounds.get("start"), bounds.get("end_exclusive")
-        if mode == "as_of_snapshot":
-            if start is None and end is None:
-                continue
+        if not (start or end):
+            continue
         start_day, end_day = _day(start), _day(end)
         if mode == "up_to_as_of" and end is None:
             reference = _day(condition.get("as_of") or as_of)
@@ -597,6 +601,38 @@ def _semijoin_key_path(analysis, boundary, links, target, hint):
     return False
 
 
+def _field_texts(catalog, ref):
+    field = catalog.get_field(*ref) or {}
+    return (field.get("business_name"), *(field.get("short_aliases") or []), field.get("description"))
+
+
+def _shares_term(raw, terms):
+    """使用目录文本中的中文词根或字母、数字词元核对映射。"""
+    han = _grams(_text(raw))
+    words = set(re.findall(r"[a-z0-9]+", raw.casefold()))
+    for term in terms:
+        if term and (han & _grams(_text(term))
+                     or words.intersection(re.findall(r"[a-z0-9]+", term.casefold()))):
+            return True
+    return False
+
+
+def _natural_predicate_matches(catalog, ref, operator, values, predicate):
+    raw = _text(predicate)
+    synonyms = set(catalog._synonyms(raw))
+
+    def mentioned(term):
+        return term is not None and (_has_term(_text(term), raw) or _text(term) in synonyms)
+
+    info = _enum_info(catalog, ref)
+    if info["enums"]:
+        codes = {code for code, entry in info["enums"].items()
+                 if any(mentioned(term) for term in (code, entry.get("label"), *entry.get("aliases", ())))}
+        return (operator in {"=", "in"} and bool(codes)
+                and {_enum_code(value, info) for value in values} == codes)
+    return bool(values) and _shares_term(predicate, _field_texts(catalog, ref)) and all(map(mentioned, values))
+
+
 def _existence_evidence(analysis, condition):
     """返回存在性核对及是否仍可复核自然语言限定。"""
     target = (condition.get("target_table") or "").casefold()
@@ -643,13 +679,22 @@ def _existence_evidence(analysis, condition):
             if not predicate:
                 return True, False
             if natural:
-                reviewable = True
-                for scope in local:
-                    where = scope.expression.args.get("where")
-                    for part in _conjuncts(where.this) if where is not None else ():
+                for scope, root in analysis.conditions(scopes=local):
+                    if isinstance(root.parent, exp.Join) and root.parent.side in {"LEFT", "RIGHT", "FULL"}:
+                        continue
+                    for part in _conjuncts(root):
                         spec = _options(analysis, scope, part)
-                        refs = analysis.refs(scope, spec[0]) if spec else set()
-                        if refs and all(table == target for table, _ in refs):
+                        operand = spec[0] if spec else part
+                        refs = analysis.refs(scope, operand)
+                        if not refs or any(table != target for table, _ in refs) or not all(
+                            analysis._sources_for(scope, column, outer=False)
+                            for column in walk_in_scope(operand) if isinstance(column, exp.Column)
+                        ):
+                            continue
+                        reviewable = True
+                        if spec and len(refs) == 1 and _natural_predicate_matches(
+                            analysis.catalog, next(iter(refs)), spec[1], spec[2], predicate
+                        ):
                             return True, False
             elif structured:
                 for column, operator, values in specifications:
@@ -661,7 +706,7 @@ def _existence_evidence(analysis, condition):
     return False, reviewable
 
 
-def _check_filters(checklist, sql, analysis, result, semantic_reviewer):
+def _check_filters(checklist, sql, analysis, result, semantic_reviewer, unresolved_groups):
     pending = []
     reviewable_exists = set()
     for condition in checklist.get("filters") or []:
@@ -685,7 +730,8 @@ def _check_filters(checklist, sql, analysis, result, semantic_reviewer):
         metrics = _checklist_metrics(checklist, condition)
         coverage = [analysis.catalog.check_term_in_metric_definition(metric.get("metric_id"), raw, None, None)
                     for metric in metrics] if raw else []
-        if coverage and not condition.get("negated") and all(item.get("covered") for item in coverage):
+        if (not condition.get("predicate") and coverage and not condition.get("negated")
+                and all(item.get("covered") for item in coverage)):
             for item in coverage:
                 result.add("V4", f"「{raw}」已包含在所选指标的固定口径中。{item.get('evidence') or ''}", "note")
             continue
@@ -693,33 +739,34 @@ def _check_filters(checklist, sql, analysis, result, semantic_reviewer):
             reviewable_exists.add(len(pending))
         pending.append(("exists_conditions", condition, None))
 
+    pending.extend(("group_by", dimension, candidates) for dimension, candidates in unresolved_groups)
     nested = len(analysis.active_scopes) >= 3 or next(analysis.tree.find_all(exp.Window), None) is not None
     complex_sql = nested or analysis.untraced or next(analysis.tree.find_all(exp.Case), None) is not None
-    reviewed, confirmed_exists = {}, set()
+    reviewed = {}
     unmapped = any(section == "filters" and ref is None for section, _, ref in pending)
     if semantic_reviewer is not None and (
-        unmapped or reviewable_exists or pending and complex_sql or nested and analysis.untraced
+        unmapped or reviewable_exists or unresolved_groups or pending and complex_sql or nested and analysis.untraced
     ):
         result.semantic_review_triggered = True
         try:
-            # 复核可给出未映射筛选的候选字段，仍须由 AST 确认具体条件。
-            response = semantic_reviewer(checklist=checklist, sql=sql,
-                                         unresolved_conditions=[condition.copy() for _, condition, _ in pending],
+            conditions = [dict(condition, section=section) for section, condition, _ in pending]
+            for index, (section, _, candidates) in enumerate(pending):
+                if section == "group_by":
+                    conditions[index]["candidate_fields"] = [_physical_field(ref) for ref in candidates]
+            response = semantic_reviewer(checklist=checklist, sql=sql, unresolved_conditions=conditions,
                                          ast_untraced_columns=sorted(analysis.untraced))
-            if isinstance(response, dict) and isinstance(response.get("filters"), list):
-                reviewed = {item["index"]: item for item in response["filters"]
-                            if isinstance(item, dict) and type(item.get("index")) is int}
-            if isinstance(response, dict) and isinstance(response.get("exists_conditions"), list):
-                confirmed_exists = {item["index"] for item in response["exists_conditions"]
-                                    if isinstance(item, dict) and type(item.get("index")) is int
-                                    and item.get("covered") is True}
+            if isinstance(response, dict):
+                for section in ("filters", "exists_conditions", "group_by"):
+                    if isinstance(response.get(section), list):
+                        reviewed.update({(section, item["index"]): item for item in response[section]
+                                         if isinstance(item, dict) and type(item.get("index")) is int})
         except Exception:
             # 复核失败时保留静态核对结论。
             pass
     for index, (section, condition, ref) in enumerate(pending):
         raw = condition.get("raw_text") or condition.get("field") or condition.get("target_table") or "未映射条件"
+        candidate = reviewed.get((section, index), {})
         if section == "filters":
-            candidate = reviewed.get(index, {})
             alternative = _field_ref(analysis, candidate.get("field"))
             if ref is None and alternative and analysis.catalog.get_field(*alternative):
                 matches = _filter_evidence(analysis, alternative, condition.get("operator"), condition.get("value"))
@@ -728,7 +775,15 @@ def _check_filters(checklist, sql, analysis, result, semantic_reviewer):
             label = condition.get("field") or _physical_field(ref)
             result.add("V4", f"SQL 遗漏了查询清单中的筛选条件「{raw}」（对应字段 {label}），"
                        "该条件未包含在所选指标固定口径中，请补充该条件后重试。")
-        elif index not in reviewable_exists or index not in confirmed_exists:
+        elif section == "group_by":
+            alternative = _field_ref(analysis, candidate.get("field"))
+            if alternative is None and candidate.get("covered") is True and len(ref) == 1:
+                alternative = ref[0]
+            if alternative in ref:
+                _check_group_interval(analysis, result, condition, alternative)
+            else:
+                _missing_group(analysis, result, condition, None)
+        elif index not in reviewable_exists or candidate.get("covered") is not True:
             result.add("V4", f"SQL 遗漏了查询清单中的存在性条件「{raw}」，"
                        "请按目录关联键补充相关 EXISTS 或 NOT EXISTS 子查询及子表筛选条件后重试。")
 
@@ -765,9 +820,43 @@ def _contains_interval(analysis, conditions, event, history, interval):
     return False
 
 
+def _missing_group(analysis, result, dimension, ref):
+    label = dimension.get("field") or "未映射字段"
+    raw = dimension.get("raw_text") or label
+    metadata = analysis.catalog.get_field(*ref) if ref else {}
+    parent = (metadata or {}).get("rollup_parent")
+    suffix = f"目录中的上卷字段「{parent}」粒度更粗。" if parent else ""
+    result.add("V5", f"SQL 的分组维度与要求不符：清单要求按「{raw}」（{label}）分组，"
+               f"当前 SQL 缺少该分组或粒度不匹配，请修正。{suffix}")
+
+
+def _check_group_interval(analysis, result, dimension, ref):
+    point = dimension.get("point_in_time")
+    if point:
+        event = _field_ref(analysis, point)
+        relation = _relation(analysis, event[0], ref[0]) if event else None
+        interval = relation.get("valid_interval") if relation else None
+        if not interval or not _contains_interval(analysis, analysis.conditions(), event, ref[0], interval):
+            raw = dimension.get("raw_text") or _physical_field(ref)
+            result.add("V5", f"历史时点分组「{raw}」缺少有效版本的生效和失效区间条件，"
+                       f"请用「{point}」按目录登记的边界关联历史版本。")
+
+
 def _check_groups(checklist, analysis, result):
-    grouped = [(scope, expression) for scope in analysis.active_scopes
-               for expression in analysis.group_expressions(scope)]
+    grouped = {}
+    for scope in analysis.active_scopes:
+        for expression in analysis.group_expressions(scope):
+            refs = analysis.refs(scope, expression)
+            if len(refs) != 1:
+                continue
+            ref = next(iter(refs))
+            _, origin = analysis.origin(scope, expression)
+            grain = _time_grain(origin)
+            grains = grouped.setdefault(ref, set())
+            grains.add(grain or "raw")
+            if isinstance(origin, exp.Column) and (analysis.catalog.get_field(*ref) or {}).get("time_grain") == "month":
+                grains.add("month")
+
     output = analysis.scopes[-1] if analysis.scopes else None
     output_refs = set()
     if output:
@@ -780,37 +869,28 @@ def _check_groups(checklist, analysis, result):
                 _, origin = analysis.origin(output, item.unalias())
                 if not next(origin.find_all(exp.AggFunc), None):
                     output_refs.update(analysis.refs(output, item))
+    unresolved = []
     for dimension in checklist.get("group_by") or []:
         field_name = dimension.get("field")
         ref = _field_ref(analysis, field_name)
         grain = dimension.get("grain") or "raw"
-        matches = []
-        for scope, expression in grouped:
-            if not ref or analysis.refs(scope, expression) != {ref}:
-                continue
-            _, origin = analysis.origin(scope, expression)
-            if grain == "raw" and _time_grain(origin) is None or grain == _time_grain(origin):
-                matches.append((scope, expression))
-            elif grain == "month" and isinstance(origin, exp.Column):
-                if (analysis.catalog.get_field(*ref) or {}).get("time_grain") == "month":
-                    matches.append((scope, expression))
-        label = field_name or "未映射字段"
-        raw = dimension.get("raw_text") or label
-        if not matches or ref not in output_refs:
-            metadata = analysis.catalog.get_field(*ref) if ref else {}
-            parent = (metadata or {}).get("rollup_parent")
-            suffix = f"目录中的上卷字段「{parent}」粒度更粗。" if parent else ""
-            result.add("V5", f"SQL 的分组维度与要求不符：清单要求按「{raw}」（{label}）分组，"
-                       f"当前 SQL 缺少该分组或粒度不匹配，请修正。{suffix}")
-            continue
-        point = dimension.get("point_in_time")
-        if point:
-            event = _field_ref(analysis, point)
-            relation = _relation(analysis, event[0], ref[0]) if event else None
-            interval = relation.get("valid_interval") if relation else None
-            if not interval or not _contains_interval(analysis, analysis.conditions(), event, ref[0], interval):
-                result.add("V5", f"历史时点分组「{raw}」缺少有效版本的生效和失效区间条件，"
-                           f"请用「{point}」按目录登记的边界关联历史版本。")
+        candidates = sorted(field for field in output_refs & grouped.keys()
+                            if (not field_name and not dimension.get("grain")) or grain in grouped[field])
+        if field_name:
+            if ref in candidates:
+                _check_group_interval(analysis, result, dimension, ref)
+            else:
+                _missing_group(analysis, result, dimension, ref)
+        elif candidates:
+            raw = dimension.get("raw_text") or ""
+            match = next((field for field in candidates if _shares_term(raw, _field_texts(analysis.catalog, field))), None)
+            if match:
+                _check_group_interval(analysis, result, dimension, match)
+            else:
+                unresolved.append((dimension, candidates))
+        else:
+            _missing_group(analysis, result, dimension, None)
+    return unresolved
 
 
 def _join_side(analysis, scope, operand, target):
@@ -1093,21 +1173,30 @@ def _latest_outside(checklist, analysis, as_of):
     starts = []
     time_tables = set()
     for condition in conditions:
-        start = condition.get("start")
         if condition.get("time_mode") == "as_of_snapshot":
             return None
-        if not start and condition.get("raw_text"):
-            start = (normalize_period_bounds(condition["raw_text"], condition.get("as_of") or as_of) or {}).get("start")
+        start, end = _time_bounds(condition, as_of)
+        if not (start or end):
+            continue
+        if not start and condition.get("time_mode") == "up_to_as_of" and any(
+            other.get("start") and all(other.get(key) == condition.get(key)
+                                      for key in ("raw_text", "time_event", "applies_to_metrics"))
+            for other in conditions
+        ):
+            # 同一周期附加的观测日上界不构成独立周期。
+            continue
         if (start_date := _day(start)) is None:
             return None
         starts.append(start_date)
         ref = _field_ref(analysis, condition.get("time_event"))
         if ref:
             time_tables.add(ref[0])
+    if not starts:
+        return None
     latest = analysis.catalog.get_table_max_dates(as_of)
     if any(_day(latest.get(table)) is None for table in time_tables):
         return None
-    dates = [day for table in analysis.tables if (day := _day(latest.get(table))) is not None]
+    dates = [day for table in (time_tables or analysis.tables) if (day := _day(latest.get(table))) is not None]
     if dates and min(starts) > max(dates):
         return max(dates)
     return None
@@ -1165,11 +1254,44 @@ def _check_empty(checklist, analysis, execution, connector, result, as_of, sensi
             if not found.get("rows"):
                 result.add("V7", f"筛选条件「{table}.{column}={value}」在数据库中不存在该取值，"
                            "请调用 lookup_field_values 核对真实码值后重写 SQL。")
-    result.is_empty_no_data = True
-    result.empty_data_message = "没有符合条件的记录"
+    if not rows or all(value is None for value in rows[0]):
+        result.empty_data_message = "没有符合条件的记录"
+
+
+def _uses_aggregate(analysis, scope, expression, seen=frozenset()):
+    marker = (scope, id(expression))
+    if marker in seen:
+        return False
+    for node in walk_in_scope(expression):
+        if isinstance(node, exp.AggFunc):
+            return True
+        if isinstance(node, exp.Column):
+            origin_scope, origin = analysis.origin(scope, node)
+            if (origin_scope, id(origin)) != (scope, id(node)) and _uses_aggregate(
+                analysis, origin_scope, origin, seen | {marker}
+            ):
+                return True
+    return False
 
 
 def _check_shape(checklist, analysis, execution, result):
+    if checklist.get("aggregate_conditions") and not any(
+        clause is not None and _uses_aggregate(analysis, scope, clause.this)
+        for scope in analysis.active_scopes for clause in (
+            scope.expression.args.get("having"), scope.expression.args.get("where"),
+        )
+    ):
+        result.add("V7", "查询清单要求按聚合值筛选，请添加 HAVING 或在外层查询中筛选已计算的聚合值。")
+    sort = checklist.get("sort_limit")
+    if sort:
+        if not analysis.tree.args.get("order"):
+            result.add("V7", "查询清单要求排序，请在交付查询中添加 ORDER BY。")
+        expected = sort.get("limit")
+        if expected is not None:
+            limit = analysis.tree.args.get("limit")
+            actual = limit.expression if limit is not None else None
+            if not isinstance(actual, exp.Literal) or not actual.is_int or str(actual.this) != str(expected):
+                result.add("V7", f"查询清单要求限制返回 {expected} 行，请在交付查询中添加匹配的 LIMIT。")
     if not execution or execution.get("ok") is False:
         return
     if checklist.get("group_by") and not any(analysis.group_expressions(scope) for scope in analysis.active_scopes):
@@ -1204,7 +1326,8 @@ def verify_before_delivery(
     """返回交付判定、退回指引与可追溯的表字段。
 
     可选复核器接收 SQL、清单、未确认条件及未追溯字段。
-    返回的 filters 为带 index 和 field 的候选映射，须通过 AST 复查。
+    返回各清单分组的候选映射或确认结果，索引对应未确认条件列表，
+    仍须满足 AST 核对的实际分组、子查询关联键和筛选条件。
     """
     result = VerificationResult()
     catalog_dir = getattr(catalog, "catalog_dir", None)
@@ -1256,8 +1379,8 @@ def verify_before_delivery(
         _check_direct(checklist, analysis, catalog, result, as_of)
     else:
         _check_times(checklist, analysis, result, as_of)
-        _check_filters(checklist, sql, analysis, result, semantic_reviewer)
-        _check_groups(checklist, analysis, result)
+        unresolved_groups = _check_groups(checklist, analysis, result) if checklist.get("group_by") else []
+        _check_filters(checklist, sql, analysis, result, semantic_reviewer, unresolved_groups)
         _check_joins(checklist, analysis, result)
         _check_cleaning(analysis, result)
         _check_shape(checklist, analysis, execution_result, result)

@@ -105,13 +105,12 @@ def call_before(deadline, caller, stage, question, messages, *, config=None, **k
 
 
 class ReadonlyExecution:
-    """让工具复用原有试跑逻辑，同时保留裁剪前的结果并约束作用域。"""
+    """让试跑和交付共享只读执行及作用域检查。"""
 
     def __init__(self, connector, catalog, *, deadline=None):
         self.connector = connector
         self.allowed_tables = {name.casefold() for name in catalog.get_scope_tables()}
         self.deadline = deadline
-        self.last_execution = None
 
     def __getattr__(self, name):
         return getattr(self.connector, name)
@@ -134,9 +133,7 @@ class ReadonlyExecution:
             timeout_seconds = min(timeout_seconds, self.deadline - monotonic())
             if timeout_seconds <= 0:
                 raise QueryTimeoutError("只读查询已达到时间上限")
-        result = self.connector.execute_readonly(sql, params, timeout_seconds=timeout_seconds, **kwargs)
-        self.last_execution = result
-        return result
+        return self.connector.execute_readonly(sql, params, timeout_seconds=timeout_seconds, **kwargs)
 
 
 def execution_verification(error):
@@ -184,13 +181,16 @@ def _calls(response):
     return result
 
 
+_MAX_TOTAL_TOKENS = 40000
+
+
 class _LoopBudget:
     def __init__(self, caller, question, config, timeout, tokens):
         self.caller = caller
         self.question = question
         self.config = config
         self.deadline = monotonic() + max(0, min(timeout, 25))
-        self.max_tokens = max(0, min(tokens, 28000))
+        self.max_tokens = max(0, min(tokens, _MAX_TOTAL_TOKENS))
         self.call_count = 0
         self.tokens = 0
 
@@ -236,7 +236,7 @@ def run_tool_loop(
     question: str, checklist: dict, catalog: CatalogStore, connector: SQLiteConnector, *,
     as_of: str = DEFAULT_AS_OF, scope: str | None = None, config: dict | None = None,
     thinking_mode: str | None = None, context: QueryContext | None = None, llm_caller=None,
-    max_main_steps: int = 7, max_verify_retries: int = 2, max_total_tokens: int = 28000,
+    max_main_steps: int = 7, max_verify_retries: int = 2, max_total_tokens: int = _MAX_TOTAL_TOKENS,
     soft_timeout_sec: float = 25.0,
 ) -> dict:
     budget = _LoopBudget(llm_caller or call_llm_audited, question, config, soft_timeout_sec, max_total_tokens)
@@ -249,9 +249,8 @@ def run_tool_loop(
         "search_catalog", "get_table_detail", "get_metric_detail", "lookup_field_values", "find_join_paths",
         "resolve_time_expr", "search_policy_docs", "dry_run_sql", "submit_answer",
     ])
-    last_sql = last_result = last_verification = None
-    executed_sql = executed_result = None
-    runnable_verifications = {}
+    last_sql = last_verification = None
+    executed_sql = executed_result = executed_verification = None
     main_steps = retries = 0
     reviewing = semantic_review_used = False
 
@@ -262,8 +261,9 @@ def run_tool_loop(
         semantic_review_used = True
         response = budget.call("轻量语义复核", [
             {"role": "system", "content": (
-                "只为核对器给出未映射筛选条件的候选物理字段。按未确认条件的零起始顺序，"
-                '返回 JSON 对象，键为 filters，每项含 index 和 field（表.字段）。无法追溯的项省略。'
+                "按未确认条件的零起始顺序返回 JSON 对象。filters 每项含 index 和实际筛选的 field（表.字段）。"
+                "group_by 每项含 index 和满足要求的候选 field。exists_conditions 每项含 index 和 covered，"
+                "仅当已关联的子查询确实按自然语言要求筛选时填写 covered 为 true。无法追溯或确认的项省略。"
             )},
             {"role": "user", "content": dump_json(evidence)},
         ], max_tokens=450, thinking_mode="disabled", response_format={"type": "json_object"})
@@ -298,7 +298,7 @@ def run_tool_loop(
                           "needs_fallback": False}
 
     def submit(*, sql, explanation="", policy_citations=()):
-        nonlocal executed_sql, executed_result
+        nonlocal executed_sql, executed_result, executed_verification
         execution = None
         try:
             execution = execution_db.execute_readonly(sql, context=toolbox._query_context())
@@ -308,8 +308,7 @@ def run_tool_loop(
             reviewer = review if not semantic_review_used and budget.available() else None
             verification = verify(sql, execution, execution_db, reviewer)
             if verification["level"] != "security_blocked":
-                executed_sql, executed_result = sql, execution
-                runnable_verifications[sql] = verification
+                executed_sql, executed_result, executed_verification = sql, execution, verification
         finish_submission(sql, execution, verification, explanation, policy_citations)
         return {"ok": submission is not None and submission["status"] != "rejected",
                 "level": verification["level"], "retry_prompt": verification["retry_prompt"]}
@@ -361,7 +360,6 @@ def run_tool_loop(
                 submitted_this_turn = True
             if name == "dry_run_sql" and tool_result["ok"]:
                 last_sql = toolbox.tool_trace[-1]["arguments"]["sql"]
-                last_result = execution_db.last_execution
             if monotonic() >= budget.deadline:
                 break
         if not calls and (sql := extract_sql(content)):
@@ -377,13 +375,21 @@ def run_tool_loop(
         elif not calls and not reviewing:
             messages.append({"role": "user", "content": "请使用目录工具并提交一条试跑成功的只读 SQL。"})
 
-    runnable_sql = last_sql or executed_sql
-    runnable_result = last_result if last_sql else executed_result
-    if submission is None and runnable_sql and runnable_result:
-        verification = runnable_verifications.get(runnable_sql)
-        if verification is None:
-            # 模型预算耗尽后，仍用只读连接完成确定性核对，包括空结果所需的探查。
-            verification = verify(runnable_sql, runnable_result, ReadonlyExecution(connector, catalog))
+    runnable_sql = (submission or {}).get("sql") or last_sql or executed_sql
+    runnable_result = executed_result if runnable_sql == executed_sql else None
+    if submission is None and runnable_sql:
+        verification = executed_verification
+        if runnable_result is None:
+            # 收口查询仍受数据库行数、超时和访问范围限制。
+            final_db = ReadonlyExecution(connector, catalog)
+            try:
+                runnable_result = final_db.execute_readonly(runnable_sql, context=toolbox._query_context())
+            except SQLExecutionError as error:
+                verification = execution_verification(error)
+                if not verification["is_security_block"] and executed_sql:
+                    runnable_sql, runnable_result, verification = executed_sql, executed_result, executed_verification
+            else:
+                verification = verify(runnable_sql, runnable_result, final_db)
         finish_submission(runnable_sql, runnable_result, verification)
 
     return {

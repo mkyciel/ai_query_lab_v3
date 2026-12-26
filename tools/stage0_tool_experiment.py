@@ -18,10 +18,11 @@ if __package__ in (None, ""):
 
 from src.catalog.store import CatalogStore
 from src.db_connector import QueryTimeoutError, SQLiteConnector
+from src.eval_isolation import is_blind_benchmark
 from src.eval_scoring import FAILURE_LABELS, aggregate_eval_report, extract_sql_from_text, score_v3_item
 from src.llm_audit import call_llm_audited, capture_llm_calls, suppress_audit_disk_logging
 from src.model_config import load_config
-from src.project_paths import DEFAULT_AS_OF, EVAL_DIR, EVAL_RUNS_DIR
+from src.project_paths import DEFAULT_AS_OF, EVAL_DIR, EVAL_RUNS_DIR, PROJECT_ROOT
 from src.security_policy import SQLExecutionError, SecurityViolationError
 from src.time_resolver import resolve_time_expression
 from src.toolbox import STAGE0_TOOLS, UnifiedToolbox, openai_tool_schemas
@@ -30,6 +31,12 @@ from src.toolbox import STAGE0_TOOLS, UnifiedToolbox, openai_tool_schemas
 STAGE0_IDS = ["D01", "D03", "D10", "D15", "D11", "D16", "D19", "D22", "D08", "D17",
               "D18", "D20", "D23", "D24", "D26", "D27", "D43", "D45", "D46", "D47"]
 _BASELINE_PATH = EVAL_RUNS_DIR / "stage0_v2_baseline_20q.json"
+_PUBLIC_BENCHMARK = EVAL_DIR / "dev_benchmark_v2.json"
+_LEGACY_PUBLIC_REPORTS = {
+    _BASELINE_PATH: "v2_frozen_baseline",
+    **{EVAL_RUNS_DIR / f"stage0_{model}_{mode}_20q.json": "stage0_tool_experiment"
+       for model in ("flash", "v4pro") for mode in ("nothink", "think")},
+}
 _PUBLISHED_PRICING = "https://api-docs.deepseek.com/quick_start/pricing/"
 # 美元／百万 token，按高峰且缓存未命中估算，输出已含思考 token。
 _PEAK_RATES = {"deepseek-flash": (0.30, 1.20), "deepseek-v4-pro": (1.32, 3.96)}
@@ -292,6 +299,7 @@ def summarize_report(records, *, runs=3, model="", thinking_mode="", as_of=DEFAU
             for category, metrics in aggregate["by_category"].items()
         },
         "system": "stage0_tool_experiment", "model": model, "thinking_mode": thinking_mode,
+        "benchmark_path": str(_PUBLIC_BENCHMARK.relative_to(PROJECT_ROOT)),
         "date": date or datetime.now().astimezone().isoformat(timespec="seconds"),
         "as_of": as_of, "question_ids": question_ids, "records": records,
         **tokens,
@@ -379,6 +387,25 @@ def _read_json(path):
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
+def _read_public_report(path):
+    error = "阶段 0 对比仅接受公开开发集的 JSON 报告"
+    if (is_blind_benchmark(_PUBLIC_BENCHMARK, report_path=path)
+            or path.is_symlink() or not path.is_file()):
+        raise ValueError(error)
+    resolved = path.resolve()
+    if is_blind_benchmark(_PUBLIC_BENCHMARK, report_path=resolved):
+        raise ValueError(error)
+    report = _read_json(resolved)
+    if not isinstance(report, dict):
+        raise ValueError(error)
+    # 历史报告发布时未写入来源，只承认仓库内已登记的文件及其类型。
+    legacy_system = _LEGACY_PUBLIC_REPORTS.get(resolved)
+    source = _PUBLIC_BENCHMARK if legacy_system and report.get("system") == legacy_system else None
+    if is_blind_benchmark(source, report_path=path, report=report):
+        raise ValueError(error)
+    return report
+
+
 def _positive_int(text):
     try:
         value = int(text)
@@ -424,10 +451,14 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.compare_report:
-            output = build_compare_report([_read_json(path) for path in args.compare_report],
-                                          _read_json(_BASELINE_PATH))
+            output = build_compare_report([_read_public_report(path) for path in args.compare_report],
+                                          _read_public_report(_BASELINE_PATH))
         else:
-            dataset = _read_json(EVAL_DIR / "dev_benchmark_v2.json")
+            if is_blind_benchmark(benchmark_path=_PUBLIC_BENCHMARK):
+                raise ValueError("阶段 0 试验仅接受仓库指定的公开题集")
+            dataset = _read_json(_PUBLIC_BENCHMARK)
+            if is_blind_benchmark(_PUBLIC_BENCHMARK, benchmark=dataset):
+                raise ValueError("阶段 0 试验仅接受仓库指定的公开题集")
             questions = {item["id"]: item for item in dataset["questions"] if item["split"] == "dev"}
             selected = STAGE0_IDS[:args.limit]
             as_of = dataset.get("as_of", DEFAULT_AS_OF)

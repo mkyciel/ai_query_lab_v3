@@ -2,6 +2,8 @@
 
 import json
 import shutil
+import subprocess
+import sys
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -290,6 +292,40 @@ class CatalogEditorTests(unittest.TestCase):
         self.assertIn("entities", history[0]["after"])
         with self.assertRaisesRegex(ValueError, "找不到"):
             self.editor.rollback_revision("../rev_0000_init")
+
+    def test_write_and_rollback_hold_cross_process_lock_during_validation(self):
+        validate = self.editor._validate_for_save
+        probe = """
+import fcntl
+import sys
+
+with open(sys.argv[1], 'rb') as lock:
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(0)
+    sys.exit(1)
+"""
+
+        def validate_while_locked(data):
+            subprocess.run([sys.executable, "-c", probe, str(self.catalog_dir / ".catalog_write.lock")],
+                           check=True, timeout=5)
+            validate(data)
+
+        with patch.object(self.editor, "_validate_for_save", side_effect=validate_while_locked) as check:
+            self.editor.update_field(self.table, self.column, {"description": "锁内保存"})
+            self.editor.rollback_revision("rev_0000_init")
+        self.assertEqual(check.call_count, 2)
+        self.assertEqual(self.read("entities.json"), self.entities)
+
+    def test_rollback_staging_failure_keeps_current_revision(self):
+        saved = self.editor.update_field(self.table, self.column, {"description": "当前版本"})
+        current = self.read("entities.json")
+        with patch.object(self.editor, "_stage_snapshot", side_effect=OSError("模拟暂存失败")):
+            with self.assertRaisesRegex(ValueError, "无法恢复版本"):
+                self.editor.rollback_revision("rev_0000_init")
+        self.assertEqual(self.read("entities.json"), current)
+        self.assertEqual(self.editor.list_revisions()[0]["revision_id"], saved["revision_id"])
 
     def test_publish_failure_and_concurrent_editors(self):
         log = (self.catalog_dir / "revisions" / "changelog.jsonl").resolve()

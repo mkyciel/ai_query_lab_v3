@@ -168,6 +168,29 @@ class WebAppTests(unittest.TestCase):
         self.assertEqual(self.read("/api/model-status")["thinking_mode"], "enabled")
         self.read("/api/model-config", {**config, "base_url": "无效地址"}, status=400)
 
+    def test_model_connection_binds_saved_key_to_configured_origin(self):
+        self.read("/api/model-config", {"provider": "custom", "model": "local-test",
+                  "base_url": "https://model.example/v1", "api_key": "test-saved-key"})
+        with patch.object(app.llm_audit, "request_chat_completion", return_value={}) as request:
+            for address in ("https://other.example/v1", "https://model.example:444/v1", "http://model.example/v1"):
+                with self.subTest(address=address):
+                    result = self.read("/api/model-config/test", {"base_url": address})
+                    self.assertFalse(result["ok"])
+                    self.assertIn("新 API Key", result["message"])
+            request.assert_not_called()
+            self.assertTrue(self.read("/api/model-config/test", {"base_url": "https://MODEL.example:443/v2"})["ok"])
+            self.assertTrue(self.read("/api/model-config/test", {"base_url": "https://other.example/v1",
+                            "api_key": "test-new-key"})["ok"])
+            self.assertEqual(request.call_args.kwargs["config"]["api_key"], "test-new-key")
+
+    def test_remote_binding_requires_explicit_opt_in(self):
+        with patch.object(app, "ThreadingHTTPServer") as server:
+            with self.assertRaisesRegex(ValueError, "--allow-remote"):
+                app.create_server("0.0.0.0", port=0, editor=self.editor)
+            server.assert_not_called()
+            app.create_server("0.0.0.0", port=0, editor=self.editor, allow_remote=True)
+            server.assert_called_once_with(("0.0.0.0", 0), app.WorkbenchHandler)
+
     def test_examples_and_query_contract(self):
         for scope, count in (("phase1", 7), ("all", 20)):
             examples = self.read(f"/api/v3/examples?scope={scope}")
@@ -281,13 +304,21 @@ class WebAppTests(unittest.TestCase):
         (self.runs / "phase1_eval_test.json").write_text(json.dumps(report))
         (self.runs / "phase1_eval_test.md").write_text("# 阶段 1 公开开发集评测\n公开摘要")
         (self.runs / "phase1_eval_blind.json").write_text(json.dumps({**report, "split": "blind"}))
+        (self.runs / "phase1_eval_blind.md").write_text("# 阶段 1 示例\n私有摘要")
         (self.runs / "blind_eval.json").write_text(json.dumps(report))
         (self.runs / "phase1_eval_unknown.json").write_text(json.dumps({**report, "metadata": {}}))
         outside = self.directory / "outside.json"
         outside.write_text(json.dumps(report))
         (self.runs / "phase1_eval_symlink.json").symlink_to(outside)
-        data = self.read("/api/v3/eval-reports")["reports"]
-        self.assertEqual({item["id"] for item in data}, {*names, "phase1_eval_test.json", "phase1_eval_test.md"})
+        read_text = Path.read_text
+
+        def guarded_read(path, *args, **kwargs):
+            self.assertNotIn(path.name, {names[1], "phase1_eval_blind.md"})
+            return read_text(path, *args, **kwargs)
+
+        with patch.object(Path, "read_text", guarded_read):
+            data = app._public_reports(self.runs)
+        self.assertEqual({item["id"] for item in data}, {names[0], "phase1_eval_test.json", "phase1_eval_test.md"})
         phase1 = next(item for item in data if item["id"] == "phase1_eval_test.json")
         self.assertEqual(phase1["records"][0]["question"], question["question"])
         self.assertEqual(phase1["records"][0]["sql"], "SELECT 1")

@@ -2,22 +2,27 @@
 from __future__ import annotations
 
 import json
+import shutil
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import monotonic
 from unittest.mock import Mock, patch
 
 import pipeline
+from catalog.editor import CatalogEditor
 from catalog.store import CatalogStore
 from db_connector import QueryContext, SQLiteConnector
 from engine.direct_compiler import DirectCompilationError
 from eval_scoring import score_v3_item
 from intake_router import analyze_and_route
+from presenter import present_result
 from verifier import verify_before_delivery
 
 
 _REGISTER_COUNT = "SELECT COUNT(*) AS val FROM dwd_user_info"
 _APPLY_COUNT = "SELECT COUNT(*) AS val FROM dwd_loan_application"
-_WITH_TERM = _APPLY_COUNT + " WHERE term_months = 12"
+_WITH_TERM = _APPLY_COUNT + " WHERE term_months = 12 ORDER BY val LIMIT 1"
 _SKIPPED_VERIFICATION = {"level": "passed", "passed": True, "status": "skipped", "issues": [], "notes": []}
 _USAGE = {"prompt_tokens": 18, "completion_tokens": 12, "total_tokens": 30,
           "completion_tokens_details": {"reasoning_tokens": 2}}
@@ -144,6 +149,30 @@ class PipelineTests(unittest.TestCase):
                 )
         self.assertEqual(result["status"], "answered")
         self.assertTrue(result["verification"]["passed"])
+
+    def test_budget_close_delivers_full_rows_for_verified_and_fallback_results(self):
+        sql = "SELECT DISTINCT register_time FROM dwd_user_info ORDER BY 1 LIMIT 25"
+        expected = self.connector.execute_readonly(sql)["rows"]
+        self.assertEqual(len(expected), 25)
+        for intake, status in ((_intake(), "answered"), (self._term_intake(), "unverified_fallback")):
+            with self.subTest(status=status):
+                result, _ = self.run_question("查询登记时间。", intake,
+                                              _response(calls=[_tool("dry_run_sql", sql)]), *[_response()] * 6)
+                self.assertEqual(result["status"], status)
+                self.assertEqual(result["rows"], expected)
+                self.assertFalse(result["truncated"])
+
+    def test_thinking_mode_uses_budget_above_28000_tokens(self):
+        sql = _REGISTER_COUNT
+        responses = [_response() for _ in range(6)] + [_response(calls=[_tool("submit_answer", sql)])]
+        for response in responses:
+            response["usage"] = {"total_tokens": 5000}
+        caller = Mock(side_effect=responses)
+        result = pipeline.tool_loop.run_tool_loop("查询登记总数。", {}, self.catalog, self.connector,
+                                                  thinking_mode="enabled", llm_caller=caller)
+        self.assertEqual(caller.call_count, 7)
+        self.assertEqual(result["status"], "answered")
+        self.assertEqual(result["total_tokens"], 35000)
 
     def test_two_failed_corrections_use_runnable_result_and_record_shadow(self):
         wrong = _response(calls=[_tool("submit_answer", _APPLY_COUNT)])
@@ -328,7 +357,7 @@ class PipelineTests(unittest.TestCase):
     def test_verifier_checks_natural_language_semijoins_and_unmapped_filters(self):
         checklist = {
             "exists_conditions": [{"target_table": "dwd_loan_application", "join_hint": "credit_apply_id",
-                                   "predicate": "后来真的成功借过钱"}],
+                                   "predicate": "后来已放款"}],
             "filters": [{"field": None, "raw_text": "审批通过", "operator": "=", "value": "approved"}],
         }
         base = ("SELECT COUNT(*) FROM dwd_credit_application AS c "
@@ -344,6 +373,10 @@ class PipelineTests(unittest.TestCase):
              "ON u.user_id = l.user_id WHERE l.loan_status = 'disbursed')", "credit_apply_id", False),
             ("EXISTS (SELECT 1 FROM dwd_loan_application AS l "
              "WHERE l.credit_apply_id = c.credit_apply_id)", "credit_apply_id", False),
+            ("EXISTS (SELECT 1 FROM dwd_loan_application AS l "
+             "WHERE l.credit_apply_id = c.credit_apply_id AND l.term_months = 12)", "credit_apply_id", False),
+            ("EXISTS (SELECT 1 FROM dwd_loan_application AS l "
+             "WHERE l.credit_apply_id = c.credit_apply_id AND l.loan_status = 'rejected')", "credit_apply_id", False),
             ("EXISTS (SELECT 1 FROM dwd_loan_application AS l WHERE l.loan_status = 'disbursed')",
              "credit_apply_id", False),
         ):
@@ -357,6 +390,19 @@ class PipelineTests(unittest.TestCase):
                                                 self.catalog, self.connector, semantic_reviewer=reviewer)
                 reviewer.assert_called_once()
                 self.assertEqual(result["passed"], expected, result["issues"])
+
+        checklist["exists_conditions"][0].update(predicate="后来真的成功借过钱", join_hint="credit_apply_id")
+        sql = base + ("EXISTS (SELECT 1 FROM dwd_loan_application AS l "
+                      "WHERE l.credit_apply_id = c.credit_apply_id AND l.loan_status = 'disbursed')")
+        reviewer = Mock(return_value={
+            "filters": [{"index": 0, "field": "dwd_credit_application.credit_status"}],
+            "exists_conditions": [{"index": 1, "covered": True}],
+        })
+        self.assertTrue(verify_before_delivery(checklist, sql, None, self.catalog, self.connector,
+                                               semantic_reviewer=reviewer)["passed"])
+        sql = sql.replace(" AND l.loan_status = 'disbursed'", "")
+        self.assertFalse(verify_before_delivery(checklist, sql, None, self.catalog, self.connector,
+                                                semantic_reviewer=reviewer)["passed"])
 
     def test_intake_accepts_array_intent_and_normalizes_grouping_and_time_field(self):
         caller = Mock(return_value=_intake(
@@ -397,7 +443,7 @@ class PipelineTests(unittest.TestCase):
                 question = {"expected_behavior": behavior, "expected_keywords": ["依据"]}
                 result = {"status": status, "answer_text": "请确认依据。", "verification": _SKIPPED_VERIFICATION}
                 if behavior == "doc_rag":
-                    result["policy_citations"] = ["DOC-1"]
+                    result["policy_citations"] = ["DOC-1.1"]
                 record = score_v3_item(question, result, connector=self.connector)
                 self.assertTrue(record["process_compliant"])
                 self.assertIsNone(record["failure_code"])
@@ -429,6 +475,22 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(result["status"], "no_data")
         self.assertEqual(result["data_cutoff_notice"], "数据截至 2026-12-31")
         self.assertIn("该周期暂无数据，最新数据到 2026年12月31日", result["answer_text"])
+
+    def test_catalog_revision_matches_latest_editor_revision(self):
+        with TemporaryDirectory() as directory:
+            catalog_dir = Path(directory) / "catalog"
+            shutil.copytree(self.catalog.catalog_dir, catalog_dir, ignore=shutil.ignore_patterns("revisions"))
+            path = catalog_dir / "entities.json"
+            entities = json.loads(path.read_text(encoding="utf-8"))
+            entities["revision"] = 6
+            path.write_text(json.dumps(entities), encoding="utf-8")
+            catalog = CatalogStore(catalog_dir)
+            self.assertEqual(present_result({}, catalog)["catalog_revision"], 6)
+            changelog = catalog_dir / "revisions" / "changelog.jsonl"
+            changelog.parent.mkdir()
+            changelog.write_text('{"revision": 9}\n\n{"revision": 7}\n', encoding="utf-8")
+            revision = CatalogEditor(catalog_dir).list_revisions(limit=1)[0]["revision"]
+            self.assertEqual(present_result({}, catalog)["catalog_revision"], revision)
 
     def test_future_plan_and_forecast_take_distinct_routes(self):
         rejected, _ = self.run_question(

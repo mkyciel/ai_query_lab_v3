@@ -147,7 +147,7 @@ class EvalScoringTests(unittest.TestCase):
                     self.assertEqual(evaluate_sql_value(question, execution["rows"],
                                                         empty_result=not execution["rows"]), (True, None))
 
-    def test_readonly_replay_and_cte_diagnostics(self):
+    def test_delivered_rows_readonly_replay_and_cte_diagnostics(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "sample.db"
             with sqlite3.connect(path) as db:
@@ -157,15 +157,28 @@ class EvalScoringTests(unittest.TestCase):
             question = _question(ground_truth_sql="SELECT SUM(s.measure) FROM sample AS s WHERE segment = '甲'")
             sql = "WITH chosen AS (SELECT measure FROM sample) SELECT SUM(measure) FROM chosen"
             scored = score_v3_item(question, _result(sql=sql, rows=[(99,)]), connector=connector)
-            self.assertTrue(scored["numeric_passed"])
-            self.assertTrue(scored["process_compliant"])
+            self.assertFalse(scored["numeric_passed"])
+            self.assertTrue(scored["is_verified_wrong_number"])
             self.assertEqual(scored["stage_diagnostics"]["table_recall"], 1)
             self.assertEqual(scored["stage_diagnostics"]["field_recall"], 0.5)
-            wrong = score_v3_item(question, _result(sql="SELECT 99"), connector=connector)
-            self.assertTrue(wrong["is_verified_wrong_number"])
-            self.assertFalse(wrong["process_compliant"])
+            with patch.object(connector, "execute_readonly", wraps=connector.execute_readonly) as execute:
+                delivered = score_v3_item(question, _result(sql="SELECT 99"), connector=connector)
+                self.assertTrue(delivered["process_compliant"])
+                execute.assert_not_called()
+                for payload in ({"rows": None}, {"rows": [(99,)], "truncated": True}):
+                    replay = score_v3_item(question, _result(sql=sql, **payload), connector=connector)
+                    self.assertTrue(replay["process_compliant"])
             denied = score_v3_item(question, _result(sql="DELETE FROM sample"), connector=connector)
             self.assertEqual(denied["failure_code"], "security_violation")
+
+    def test_zero_and_future_no_data(self):
+        zero = _question(expected_value=0)
+        self.assertTrue(score_v3_item(zero, _result(rows=[[0]]))["process_compliant"])
+        self.assertTrue(score_v3_item(zero, _result(status="no_data", rows=[[0]]))["numeric_passed"])
+        self.assertFalse(score_v3_item(zero, _result(status="no_data", rows=[]))["numeric_passed"])
+        future = dict(zero, expected_status="no_data")
+        self.assertTrue(score_v3_item(future, _result(status="no_data", rows=[[0]]))["process_compliant"])
+        self.assertFalse(score_v3_item(future, _result(status="no_data", rows=[[1]]))["numeric_passed"])
 
     def test_catalog_deprecated_field_is_not_process_compliant(self):
         with TemporaryDirectory() as directory:
@@ -191,14 +204,14 @@ class EvalScoringTests(unittest.TestCase):
                 result = _result(status=status, answer_text="请确认适用范围。", rows=None)
                 if behavior == "doc_rag":
                     self.assertEqual(score_v3_item(question, result)["failure_code"], "missing_evidence")
-                    result["policy_citations"] = ["DOC-1"]
+                    result["policy_citations"] = ["DOC-1.1"]
                 self.assertTrue(score_v3_item(question, result)["numeric_passed"])
                 self.assertFalse(score_v3_item(question, dict(result, sql="SELECT 1"))["numeric_passed"])
-        question = _question(expected_behavior="hybrid_sql_doc", required_doc_ids=["DOC-1"],
+        question = _question(expected_behavior="hybrid_sql_doc", required_doc_ids=["DOC-1.1", "DOC-3.2"],
                              expected_keywords=["说明|依据"])
-        result = _result(answer_text="请参考以下说明。", citations=[{"doc_id": "DOC-1"}])
+        result = _result(answer_text="请参考以下说明。", citations=[{"doc_id": "DOC-1.1"}])
         self.assertTrue(score_v3_item(question, result)["numeric_passed"])
-        self.assertFalse(score_v3_item(question, dict(result, citations=["DOC-2"]))["numeric_passed"])
+        self.assertFalse(score_v3_item(question, dict(result, citations=["DOC-1.2"]))["numeric_passed"])
 
     def test_policy_keyword_thresholds_and_document_sources(self):
         keywords = ["说明|依据", "范围", "条件", "例外"]
@@ -206,17 +219,18 @@ class EvalScoringTests(unittest.TestCase):
             ("doc_rag", None, False), ("hybrid_sql_doc", [(10,)], True),
         ):
             with self.subTest(behavior=behavior):
-                question = _question(expected_behavior=behavior, expected_keywords=keywords)
-                result = _result(rows=rows, answer_text="请参考依据。", citations=["DOC-1"])
+                question = _question(expected_behavior=behavior, expected_keywords=keywords,
+                                     required_doc_ids=["DOC-3.2", "DOC-5.1"])
+                result = _result(rows=rows, answer_text="请参考依据。", citations=["DOC-1.1"])
                 self.assertEqual(score_v3_item(question, result)["numeric_passed"], one_keyword_passes)
                 result["answer_text"] = "请参考适用范围和依据。"
                 self.assertTrue(score_v3_item(question, result)["numeric_passed"])
-                for citations in ([], ["sample_table"], [{"doc_id": None}]):
+                for citations in ([], ["sample_table"], ["DOC-3.2"], [{"doc_id": None}]):
                     self.assertEqual(score_v3_item(question, dict(result, citations=citations))["failure_code"],
                                      "missing_evidence")
                 self.assertEqual(score_v3_item(question, dict(result, answer_text="请参考。"))["failure_code"],
                                  "missing_evidence")
-                self.assertEqual(score_v3_item(dict(question, required_doc_ids=["DOC-1", "DOC-2"]),
+                self.assertEqual(score_v3_item(dict(question, required_doc_ids=["DOC-1.1", "DOC-1.2"]),
                                                result)["failure_code"], "missing_evidence")
 
     def test_fallback_false_block_and_cost_metrics(self):

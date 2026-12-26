@@ -163,6 +163,7 @@ td details pre { min-width: min(24rem, 60vw); }
 .metadata-table td:first-child { min-width: 10rem; }
 .metadata-table td:last-child { min-width: 12rem; }
 .metadata-table button { margin: .15rem 0; }
+.metadata-table button, .metadata-table summary { white-space: nowrap; flex-shrink: 0; }
 .is-protected td { background: #eef2f6; }
 .object-list > .trace-block + .trace-block { margin-top: .55rem; }
 .markdown { font: inherit; background: #f7f9fd; }

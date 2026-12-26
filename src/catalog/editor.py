@@ -1,11 +1,13 @@
 """统一语义目录的编辑、只读验证与版本管理。"""
 from __future__ import annotations
 
+import fcntl
 import json
 import math
 import os
 import re
 from collections import defaultdict
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
@@ -169,6 +171,13 @@ def _decode(files):
     return data
 
 
+@contextmanager
+def catalog_file_lock(catalog_dir):
+    with (catalog_dir / ".catalog_write.lock").open("a+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 class CatalogEditor:
     def __init__(self, catalog_dir: Path = CATALOG_DIR, connector: SQLiteConnector | None = None):
         self.catalog_dir = Path(catalog_dir).resolve()
@@ -176,6 +185,11 @@ class CatalogEditor:
         self.revisions_dir = self.catalog_dir / "revisions"
         with _LOCKS_GUARD:
             self._lock = _LOCKS.setdefault(self.catalog_dir, RLock())
+
+    @contextmanager
+    def _transaction(self):
+        with self._lock, catalog_file_lock(self.catalog_dir):
+            yield
 
     @staticmethod
     def _read_files(directory):
@@ -315,7 +329,7 @@ class CatalogEditor:
         return files, data
 
     def get_governance_snapshot(self, scope: str | None = None) -> dict:
-        with self._lock:
+        with self._transaction():
             _, data = self._load()
             _, history = self._history()
             revision = max(history, key=lambda row: row["revision"])
@@ -370,7 +384,7 @@ class CatalogEditor:
     def _update_fields(self, updates, *, single):
         if not isinstance(updates, list) or not updates:
             raise ValueError("字段批量保存至少需要一条修改")
-        with self._lock:
+        with self._transaction():
             files, data = self._load()
             before, after, name_changes = {}, {}, set()
             for index, update in enumerate(updates, 1):
@@ -460,7 +474,7 @@ class CatalogEditor:
         return bool(name_keys)
 
     def upsert_enum_values(self, table: str, column: str, enum_map: dict) -> dict:
-        with self._lock:
+        with self._transaction():
             files, data = self._load()
             _field(data, table, column)
             key = f"{table}.{column}"
@@ -495,7 +509,7 @@ class CatalogEditor:
     def upsert_cleaning_rule(self, rule: dict) -> dict:
         rule = _object(rule, "清洗规则")
         rule_id = _nonempty(rule.get("rule_id"), "清洗规则编号")
-        with self._lock:
+        with self._transaction():
             files, data = self._load()
             rows = data["values"]["cleaning_rules"]
             before = _find(rows, "rule_id", rule_id)
@@ -537,7 +551,7 @@ class CatalogEditor:
 
     def _delete(self, section, list_key, id_key, identifier, target_type, label):
         _nonempty(identifier, f"{label}编号")
-        with self._lock:
+        with self._transaction():
             files, data = self._load()
             rows = data[section][list_key]
             target = _find(rows, id_key, identifier)
@@ -556,7 +570,7 @@ class CatalogEditor:
     def upsert_relation(self, relation_payload: dict) -> dict:
         payload = _object(relation_payload, "关联关系")
         relation_id = _nonempty(payload.get("relation_id"), "关联关系编号")
-        with self._lock:
+        with self._transaction():
             files, data = self._load()
             rows = data["relations"]["relations"]
             before = _find(rows, "relation_id", relation_id)
@@ -610,7 +624,7 @@ class CatalogEditor:
 
     def update_table_meta(self, table: str, patch: dict) -> dict:
         _patch_keys(patch, _TABLE_EDITABLE, f"表 {table}")
-        with self._lock:
+        with self._transaction():
             files, data = self._load()
             entry = _table(data, table)
             before = {key: entry.get(key) for key in patch}
@@ -633,13 +647,13 @@ class CatalogEditor:
             return self._save(files, data, "entities", "table", table, f"更新表 {table} 的基础说明", before, after)
 
     def preview_metric_sql(self, metric_payload: dict) -> dict:
-        with self._lock:
+        with self._transaction():
             _, data = self._load()
             _, candidate = self._metric_payload(data, metric_payload)
             return self._preview_metric(data, candidate)
 
     def upsert_metric(self, metric_payload: dict) -> dict:
-        with self._lock:
+        with self._transaction():
             files, data = self._load()
             before, candidate = self._metric_payload(data, metric_payload)
             metric_id = candidate["metric_id"]
@@ -752,24 +766,27 @@ class CatalogEditor:
     def list_revisions(self, limit: int = 50) -> list[dict]:
         if type(limit) is not int or limit < 0:
             raise ValueError("版本列表上限必须是非负整数")
-        with self._lock:
+        with self._transaction():
             _, records = self._history()
             return sorted(records, key=lambda row: row["revision"], reverse=True)[:limit]
 
     def rollback_revision(self, revision_id: str) -> dict:
         _nonempty(revision_id, "恢复版本编号")
-        with self._lock:
+        with self._transaction():
             _, records = self._history()
             if not _REVISION_ID.fullmatch(revision_id) or not any(
                 row["revision_id"] == revision_id for row in records
             ):
                 raise ValueError(f"找不到可恢复的目录版本 {revision_id}")
             original, old_data = self._load()
-            updated = self._read_files(self.revisions_dir / revision_id)
-            new_data = _decode(updated)
             try:
-                self._validate_for_save(new_data)
-            except ValueError as error:
+                with TemporaryDirectory(dir=self.revisions_dir) as directory:
+                    staged = Path(directory) / revision_id
+                    self._stage_snapshot(staged, self._read_files(self.revisions_dir / revision_id))
+                    updated = self._read_files(staged)
+                    new_data = _decode(updated)
+                    self._validate_for_save(new_data)
+            except (OSError, ValueError) as error:
                 raise ValueError(f"无法恢复版本 {revision_id}（{error}）") from error
             sections = [key for key, name in {**_JSON_FILES, "handbook": "handbook.md"}.items()
                         if original[name] != updated[name]]
@@ -778,7 +795,7 @@ class CatalogEditor:
 
     def preview_impact(self, target_type: str, target_id: str) -> dict:
         _nonempty(target_id, "影响分析对象编号")
-        with self._lock:
+        with self._transaction():
             _, data = self._load()
         metrics = {item["metric_id"]: item for item in data["metrics"]["metrics"]}
         relations = data["relations"]["relations"]

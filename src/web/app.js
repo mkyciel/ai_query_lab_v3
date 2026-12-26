@@ -268,11 +268,29 @@
     }));
   }
 
+  function markdownInline(source) {
+    const nodes = [];
+    const plainText = text => text.replace(/\*\*/g, "").replace(/`/g, "");
+    const links = /\[([^\]\n]+)\]\((https?:\/\/(?:[^\s()]|\([^\s()]*\))+)\)/gi;
+    let cursor = 0;
+    for (const match of source.matchAll(links)) {
+      let url;
+      try { url = new URL(match[2]); } catch (_) { continue; }
+      if (url.protocol !== "http:" && url.protocol !== "https:") continue;
+      nodes.push(plainText(source.slice(cursor, match.index)),
+        el("a", {href: url.href, target: "_blank", rel: "noopener noreferrer"}, plainText(match[1])));
+      cursor = match.index + match[0].length;
+    }
+    nodes.push(plainText(source.slice(cursor)));
+    return nodes;
+  }
+
   function markdownView(source) {
     const output = el("div", {class: "stack"});
     let grid = [];
     const flushTable = () => {
-      if (grid.length) output.append(table(grid[0], grid.slice(1)));
+      if (grid.length) output.append(table(grid[0].map(markdownInline),
+        grid.slice(1).map(row => row.map(cell => el("span", {}, markdownInline(cell))))));
       grid = [];
     };
     for (const line of source.split("\n")) {
@@ -283,8 +301,8 @@
       }
       flushTable();
       if (!line.trim()) continue;
-      if (line.startsWith("#")) output.append(el("h4", {}, line.replace(/^#+\s*/, "")));
-      else output.append(el("p", {}, line.replace(/^[-*]+\s*/, "").replace(/\*\*/g, "").replace(/`/g, "")));
+      if (line.startsWith("#")) output.append(el("h4", {}, markdownInline(line.replace(/^#+\s*/, ""))));
+      else output.append(el("p", {}, markdownInline(line.replace(/^[-*]+\s*/, ""))));
     }
     flushTable();
     return output;
