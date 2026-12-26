@@ -1,0 +1,14 @@
+.DS_Store
+__pycache__/
+*.pyc
+*.pyo
+.env
+data/platform/model_provider.json
+data/platform/catalog/.embeddings_cache.json
+logs/llm_calls/*.jsonl
+eval/runs/blind_*.json
+eval/runs/blind_*.xlsx
+eval/runs/test_*.json
+eval/runs/test_*.xlsx
+.pytest_cache/
+*.tmp

@@ -1,0 +1,58 @@
+{
+  "selection_notes": [
+    "营销活动本身的实际支出是 dim_mkt_campaign.actual_spend，属于活动属性，返回 none 交给下游本体层。",
+    "渠道日投放总花费是 dws_mkt_channel_cost_daily.total_cost，不可代替营销活动的实际支出。"
+  ],
+  "snapshot_metrics": {
+    "risk_fpd7_order_rate": {
+      "table_alias": "l",
+      "expected_custom_sql": "SELECT AVG(1.0 * (p.overdue_days > 7))\nFROM dwd_loan_application l JOIN dwd_repay_schedule p ON l.loan_apply_id = p.loan_apply_id\nWHERE l.loan_status = 'disbursed' AND p.installment_no = 1 AND p.due_date < date(:as_of, '-7 days')",
+      "from_sql": "dwd_loan_application l JOIN dwd_repay_schedule p ON l.loan_apply_id = p.loan_apply_id",
+      "base_where": [
+        "l.loan_status = 'disbursed'",
+        "p.installment_no = 1"
+      ],
+      "maturity_expr": "p.due_date < date(:as_of, '-7 days')",
+      "measure_expr": "AVG(1.0 * (p.overdue_days > 7))",
+      "historical_due_expr": "(CASE WHEN p.extension_date > :as_of THEN p.original_due_date ELSE p.due_date END)",
+      "historical_replacements": {
+        "p.overdue_days": "(julianday(CASE WHEN p.paid_date <= :as_of THEN p.paid_date ELSE :as_of END) - julianday({due}))",
+        "p.due_date": "{due}"
+      }
+    },
+    "risk_fpd30_amt_rate": {
+      "table_alias": "l",
+      "expected_custom_sql": "SELECT SUM(CASE WHEN p.overdue_days > 30 THEN l.disbursed_amount ELSE 0 END) / NULLIF(SUM(l.disbursed_amount), 0)\nFROM dwd_loan_application l JOIN dwd_repay_schedule p ON l.loan_apply_id = p.loan_apply_id\nWHERE l.loan_status = 'disbursed' AND p.installment_no = 1 AND p.due_date < date(:as_of, '-30 days')",
+      "from_sql": "dwd_loan_application l JOIN dwd_repay_schedule p ON l.loan_apply_id = p.loan_apply_id",
+      "base_where": [
+        "l.loan_status = 'disbursed'",
+        "p.installment_no = 1"
+      ],
+      "maturity_expr": "p.due_date < date(:as_of, '-30 days')",
+      "measure_expr": "SUM(CASE WHEN p.overdue_days > 30 THEN l.disbursed_amount ELSE 0 END) / NULLIF(SUM(l.disbursed_amount), 0)",
+      "historical_due_expr": "(CASE WHEN p.extension_date > :as_of THEN p.original_due_date ELSE p.due_date END)",
+      "historical_replacements": {
+        "p.overdue_days": "(julianday(CASE WHEN p.paid_date <= :as_of THEN p.paid_date ELSE :as_of END) - julianday({due}))",
+        "p.due_date": "{due}"
+      }
+    }
+  },
+  "linked_dimension_metrics": {
+    "risk_open_principal_amt": {
+      "join_table": "dwd_loan_application",
+      "join_alias": "l",
+      "join_on": "\"dwd_repay_schedule\".\"loan_apply_id\" = l.\"loan_apply_id\"",
+      "dimensions": [
+        "product_type"
+      ],
+      "historical_snapshot": {
+        "expected_measure_expr": "principal_due - paid_principal",
+        "require_empty_base_where": true,
+        "extra_where": [
+          "l.disbursement_time < date(:as_of, '+1 day')"
+        ],
+        "measure_expr": "SUM(principal_due - CASE WHEN paid_date <= :as_of THEN paid_principal WHEN partial_paid_date <= :as_of THEN partial_paid_principal ELSE 0 END)"
+      }
+    }
+  }
+}

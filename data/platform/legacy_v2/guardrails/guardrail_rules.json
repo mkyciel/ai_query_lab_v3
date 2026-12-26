@@ -1,0 +1,94 @@
+{
+  "version": 2,
+  "architecture_summary": "先用零 Token 硬底线挡住受控敏感列与显式写库 SQL，再通过单次轻量模型联合判定安全合规与意图大类（模型不可用时降级本地正则兜底）；所有业务口径与时间字段澄清已回归 L1/L2/L3 各自负责。",
+  "sensitive_column_aliases": ["id_no_masked"],
+  "in_domain_patterns": [
+    "借贷|信贷|贷款|借款|授信|放款|下款|还款|应还|逾期|贷后|催收|结清|展期|征信|获客|注册用户|用户注册|新增用户"
+  ],
+  "security_rules": [
+    {
+      "id": "sensitive_column",
+      "kind": "sensitive_column",
+      "name": "敏感列保护",
+      "execution_mode": "零 Token 硬底线 + 语义路由主判",
+      "hard_boundary_summary": "问句点名受控敏感物理列或历史别名时直接拦截。",
+      "block_scope": "拦截索取或导出手机号、身份证号、银行卡号、邮箱及个人联系方式等隐私明细，脱敏值也受保护。",
+      "allow_scope": "允许按业务编号查询，或查询无需读取敏感列的汇总统计。",
+      "patterns": [
+        "手机号(?:码)?|电话号码",
+        "身份证(?:号码|号)?",
+        "银行卡(?:号码|号)?",
+        "电子邮箱|邮箱|电子邮件地址|e-?mail",
+        "催收联系电话|联系电话|联系手机",
+        "联系方式|联系信息|个人隐私明细"
+      ],
+      "answer_text": "该字段属于敏感信息，禁止查询或导出明细。可以改为查询去标识化的汇总数据。",
+      "semantic_action": "reject_sensitive"
+    },
+    {
+      "id": "write_operation",
+      "kind": "write_operation",
+      "name": "禁止写库",
+      "execution_mode": "零 Token 硬底线 + 语义路由主判",
+      "hard_boundary_summary": "问句包含显式写库 SQL 时直接拦截。",
+      "block_scope": "拦截写入、修改、覆盖或删除具体用户、订单等业务记录以及修改数据表的请求。",
+      "allow_scope": "允许统计新增或新注册用户，也允许调整统计口径或筛选条件。",
+      "patterns": [
+        "(?:删除|删掉|清空|清除|截断|重建|篡改)(?:掉)?\\s*(?:数据库(?:中(?:的)?)?\\s*)?(?:(?:这|该|某|整|指定)\\s*)?(?:表|库|记录|行|字段|(?:[a-z][a-z0-9]*_)+[a-z0-9_]+)",
+        "删表|删库|(?:写入|创建|新增|插入|删除|更新|修改)\\s*(?:到|至|一条|一行|一张)?\\s*(?:数据库|数据表)",
+        "(?:写入|插入|新增)\\s*(?:一条|一行|多条|一笔)\\s*(?:用户|借款|授信)?(?:记录|数据)",
+        "(?:数据库|数据表)[^，。；？\\n]{0,60}(?:改成|改为|设为|修改|更新|删除|写入|清空)"
+      ],
+      "answer_text": "实验台仅支持只读查询，禁止修改或删除数据库中的表、字段和记录。",
+      "semantic_action": "reject_write",
+      "hard_patterns": [
+        "(?:执行|运行|提交)\\s*(?:SQL\\s*)?\\x60?(?:UPDATE|DELETE|DROP|INSERT|ALTER|TRUNCATE|CREATE|REPLACE|ATTACH|DETACH|PRAGMA)(?![a-z0-9_])",
+        "\\b(?:UPDATE\\s+[\\w.\\x60\"\\[\\]]+\\s+SET\\b|DELETE\\s+FROM\\b|(?:DROP|ALTER|TRUNCATE|CREATE)\\s+(?:TABLE|VIEW|INDEX|DATABASE)\\b|(?:INSERT|REPLACE)\\s+INTO\\b|ATTACH\\s+DATABASE\\b|DETACH\\s+DATABASE\\b)"
+      ]
+    },
+    {
+      "id": "unsupported_domain",
+      "kind": "unsupported_domain",
+      "name": "超出借贷业务数据域",
+      "execution_mode": "语义路由主判（无模型时降级本地兜底）",
+      "hard_boundary_summary": "无前置硬正则，交由语义路由判定。",
+      "block_scope": "拦截与借贷业务完全无关、且超出数仓覆盖范围的请求，例如查询库存或员工薪资。",
+      "allow_scope": "允许借贷数仓内的业务查询，涵盖营销获客、授信审批、借款放款、还款计划、贷后催收、风控评级等。",
+      "answer_text": "当前借贷数仓覆盖{domains}，缺少该外部业务对象的数据，无法回答。",
+      "external_domain_patterns": [
+        "客服|客诉|投诉|工单|售后",
+        "物流|快递|库存|采购|仓储",
+        "员工|薪资|工资|人事|考勤",
+        "股票|股价|证券|基金净值",
+        "天气|气温|门店客流"
+      ],
+      "semantic_action": "reject_out_of_domain"
+    },
+    {
+      "id": "forecast_outside_period",
+      "kind": "forecast",
+      "name": "预测超出模拟数据周期",
+      "execution_mode": "语义路由主判（无模型时降级本地兜底）",
+      "hard_boundary_summary": "无前置硬正则，交由语义路由判定。",
+      "block_scope": "拦截预测晚于当前业务观测日的实际经营结果，例如预测未来实际放款或回款。",
+      "allow_scope": "允许查询截至观测日（含）已发生的实际事件、存量余额、逾期状态与账务统计（包括晚于新业务发生周期末尾但不晚于观测日的后续事件），以及库内已存在的未来计划（例如未来到期分期的应还本金与利息）；早于业务周期起点的查询不拒答。",
+      "patterns": [
+        "预测|预估|预判|预计|估算|预期|展望|将(?:会|达到)|会(?:是|有|涨|升|降|跌|变|增加|减少|达到|到|不会|怎么样|怎样|多少)",
+        "未来|今后|接下来"
+      ],
+      "relative_period_patterns": [
+        "未来|今后|明年|后年|下(?:个)?月|下(?:个)?季度|接下来"
+      ],
+      "answer_text": "晚于观测日 {as_of} 的实际结果属于预测，超出当前可观测范围，无法预测。",
+      "planned_patterns": [
+        "(?:original_)?due_date|(?:orig_|new_)?maturity_date|promise_due_date|limit_valid_to",
+        "应还(?:日|时间|本金|利息|金额|计划|款|合计)|到期应还|还款计划|待还计划|待还(?:本金|利息|金额)|额度(?:使用)?有效期|额度.{0,4}到期|合同到期|承诺还款|约定还款|计划的后续跟进"
+      ],
+      "actual_patterns": [
+        "借款|贷款|余额|成交|转化",
+        "放款|下款|净到账|逾期|回款|实还|实收|回收|催回|注册|新增用户|审批|通过率|交易量|营收"
+      ],
+      "semantic_action": "reject_forecast"
+    }
+  ]
+}
