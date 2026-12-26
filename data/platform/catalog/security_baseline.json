@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "readonly_enforced": true,
+  "forbid_write_sql": true,
+  "immutable_sensitive_columns": [
+    "phone_masked",
+    "id_card_masked",
+    "bank_card_masked",
+    "email_masked",
+    "contact_phone_masked"
+  ],
+  "sql_timeout_seconds": 12,
+  "max_fetch_rows": 5000
+}
