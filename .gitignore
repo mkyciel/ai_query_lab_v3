@@ -12,3 +12,4 @@ eval/runs/test_*.json
 eval/runs/test_*.xlsx
 .pytest_cache/
 *.tmp
+data/platform/catalog/.catalog_write.lock
