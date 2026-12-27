@@ -347,6 +347,21 @@ class CatalogEditor:
         scopes = entities["scopes"]
         if scope is not None and scope not in scopes:
             raise ValueError(f"目录中不存在作用域 {scope}")
+        aliases_by_column = {}
+        for table, entry in entities["tables"].items():
+            for column, field in entry["fields"].items():
+                role = field.get("semantic_role")
+                if (role and field.get("status", "active") == "active"
+                        and field.get("exposed", True) and not field.get("sensitive")):
+                    aliases = sorted(set(field.get("short_aliases") or ()))
+                    aliases_by_column.setdefault((column, role), []).append({
+                        "table": table, "business_name": field.get("business_name"), "short_aliases": aliases,
+                    })
+        alias_inconsistencies = [
+            {"column": column, "semantic_role": role, "fields": sorted(fields, key=lambda field: field["table"])}
+            for (column, role), fields in sorted(aliases_by_column.items())
+            if len({frozenset(map(_text, field["short_aliases"])) for field in fields}) > 1
+        ]
         phase1 = set(scopes.get("phase1", []))
         allowed = set(entities["tables"] if scope is None else scopes[scope])
         entities["tables"] = tables = {name: entry for name, entry in entities["tables"].items() if name in allowed}
@@ -375,11 +390,13 @@ class CatalogEditor:
         return {
             **data, "scope": scope, "revision": revision["revision"], "revision_id": revision["revision_id"],
             "pending_review_fields": pending, "core_sensitive_columns": sorted(core),
+            "cross_table_alias_inconsistencies": alias_inconsistencies,
             "catalog_stats": {
                 "tables": len(tables), "fields": sum(len(entry["fields"]) for entry in tables.values()),
                 "relations": len(relations["relations"]), "metrics": len(metrics["metrics"]),
                 "enums": len(values["enums"]), "cleaning_rules": len(values["cleaning_rules"]),
                 "pending_review_fields": len(pending), "phase1_pending_review_fields": phase1_count,
+                "cross_table_alias_inconsistencies": len(alias_inconsistencies),
             },
         }
 

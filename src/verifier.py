@@ -7,6 +7,7 @@ import re
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from itertools import combinations
 
 import sqlglot
 from sqlglot import exp
@@ -821,13 +822,26 @@ def _time_filter_nodes(analysis, scope, root):
 
 
 def _date_signature(analysis, scope, term):
+    term = _sqlite_time_literals(analysis, scope, term)
+
+    def canonical(node):
+        if isinstance(node, exp.Anonymous) and node.name.casefold() == "date" and len(node.expressions) == 2:
+            day, shift = map(_literal_value, node.expressions)
+            count = re.fullmatch(r"([+-]\d+)\s+days?", shift, re.I) if isinstance(shift, str) else None
+            if count and (boundary := _day(day)):
+                try:
+                    node = exp.Literal.string((boundary + timedelta(days=int(count[1]))).isoformat())
+                except (ValueError, OverflowError):
+                    pass
+        return _canonical_expression(analysis, scope, node)
+
     op = _OPERATORS.get(type(term))
     if op:
         left, right = term.left, term.right
         if not analysis.refs(scope, left) and analysis.refs(scope, right):
             left, right, op = right, left, _REVERSE[op]
-        return f"{_canonical_expression(analysis, scope, left)} {op} {_canonical_expression(analysis, scope, right)}"
-    return _canonical_expression(analysis, scope, term)
+        return f"{canonical(left)} {op} {canonical(right)}"
+    return canonical(term)
 
 
 def _registered_interval_comparison(analysis, scope, term):
@@ -883,11 +897,6 @@ def _snapshot_requirements(checklist, analysis, result, as_of):
             except DirectCompilationError:
                 if historical:
                     result.add("V3", "目录中没有与所选指标和观测日匹配的历史快照配置。")
-                else:
-                    allowed.update(_base_time_signatures(card, analysis))
-                    for identifier in card.get("depends_on") or ():
-                        component = analysis.catalog.get_metric(identifier) or {}
-                        allowed.update(_base_time_signatures(component, analysis))
                 continue
             predicates = _date_signatures(expected)
             allowed.update(predicates)
@@ -904,19 +913,71 @@ def _snapshot_requirements(checklist, analysis, result, as_of):
     return allowed
 
 
-def _base_time_signatures(card, analysis):
-    table = card.get("source_table") or (card.get("default_time_field") or "").rpartition(".")[0]
-    predicates = card.get("base_where") or ()
-    if isinstance(predicates, str):
-        predicates = [predicates]
-    if not table or not predicates:
-        return set()
-    try:
-        predicate = " AND ".join(f"({item})" for item in predicates)
-        tree = sqlglot.parse_one(f"SELECT 1 FROM {sql_identifier(table)} WHERE {predicate}", read="sqlite")
-    except SqlglotError:
-        return set()
-    return _date_signatures(_SQLAnalysis(tree, analysis.catalog))
+def _metric_time_cards(catalog, metric_id):
+    pending, seen = [(metric_id, False)], set()
+    while pending:
+        identifier, component = pending.pop()
+        if identifier in seen or not (card := catalog.get_metric(identifier)):
+            continue
+        seen.add(identifier)
+        yield card, component
+        pending.extend((child, True) for child in (
+            *(card.get("depends_on") or ()), card.get("numerator_id"), card.get("denominator_id"),
+        ) if child)
+
+
+def _registered_time_signatures(card, catalog, bindings):
+    def terms(value):
+        return [value] if isinstance(value, str) else list(value or ())
+
+    def query(source, predicates):
+        if source and predicates:
+            return f"SELECT 1 FROM {source} WHERE " + " AND ".join(f"({item})" for item in predicates)
+        return None
+
+    table = (card.get("source_table") or (card.get("default_time_field") or "").rpartition(".")[0]
+             or next(iter(card.get("primary_tables") or ()), None))
+    snapshot = card.get("snapshot_config") or {}
+    statements = (
+        query(sql_identifier(table) if table else None, terms(card.get("base_where"))),
+        query(snapshot.get("from_sql"), [
+            *terms(snapshot.get("base_where")), *terms(snapshot.get("maturity_expr")),
+        ]),
+        card.get("custom_sql"),
+    )
+    allowed = set()
+    for statement in filter(None, statements):
+        try:
+            tree = sqlglot.parse_one(statement, read="sqlite")
+        except SqlglotError:
+            continue
+        tree = tree.transform(lambda node: exp.Literal.string(bindings[node.name])
+                              if isinstance(node, exp.Placeholder) and bindings.get(node.name) else node)
+        allowed.update(_date_signatures(_SQLAnalysis(tree, catalog)))
+    return allowed
+
+
+def _component_time_terms(analysis, groups, periods):
+    allowed = set()
+    for (scope, _), (root, conditions) in groups.items():
+        conjuncts = {id(term) for term in _conjuncts(root)}
+        for ref, bounds in periods.items():
+            terms = [term for term, refs in conditions if refs == {ref} and id(term) in conjuncts]
+            for start, end in bounds:
+                singles, remaining = [], []
+                for term in terms:
+                    accepted, wrong_end = _ranges_in_terms(
+                        analysis, scope, [term], ref, False, "range", start, end, {start},
+                    )
+                    (singles if accepted and not wrong_end else remaining).append(term)
+                allowed.update((scope, id(term)) for term in singles)
+                for window in combinations(remaining, 2):
+                    accepted, wrong_end = _ranges_in_terms(
+                        analysis, scope, window, ref, False, "range", start, end, {start},
+                    )
+                    if accepted and not wrong_end:
+                        allowed.update((scope, id(term)) for term in window)
+    return allowed
 
 
 def _observation_cutoff(analysis, scope, term, ref, as_of, periods):
@@ -956,6 +1017,20 @@ def _check_times(checklist, analysis, result, as_of):
             for scope, _ in extra:
                 joined_children.setdefault(scope, set()).add(target)
     allowed = _snapshot_requirements(checklist, analysis, result, as_of)
+    component_periods = {}
+    for metric in checklist.get("metrics") or ():
+        periods = [period for period in checklist.get("time_conditions") or ()
+                   if metric in _checklist_metrics(checklist, period)]
+        for card, component in _metric_time_cards(analysis.catalog, metric.get("metric_id")):
+            for period in periods or ({},):
+                start, end = period.get("start"), period.get("end_exclusive")
+                if period.get("time_mode") == "as_of_snapshot":
+                    start = end = None
+                allowed.update(_registered_time_signatures(card, analysis.catalog, {
+                    "as_of": period.get("as_of") or as_of, "period_start": start, "period_end": end,
+                }))
+                if component and _day(start) and _day(end) and (ref := _field_ref(analysis, card.get("default_time_field"))):
+                    component_periods.setdefault(ref, set()).add((_day(start), _day(end)))
     explicit_filters = set()
     for condition in [*(checklist.get("filters") or ()), *(
         item for exists in checklist.get("exists_conditions") or () for item in exists.get("filters") or ()
@@ -977,7 +1052,7 @@ def _check_times(checklist, analysis, result, as_of):
     for scope in analysis.active_scopes:
         for expression in (*scope.expression.selects, *analysis.group_expressions(scope)):
             known_events.update(analysis.refs(scope, expression))
-    dated_terms = []
+    date_groups = {}
     for scope, root in analysis.conditions(filters=True):
         for term in _conjuncts(root):
             if type(term) in _OPERATORS and analysis.refs(scope, term.left) and analysis.refs(scope, term.right):
@@ -994,7 +1069,10 @@ def _check_times(checklist, analysis, result, as_of):
                 scope, _canonical_expression(analysis, scope, spec[0]), spec[1], spec[2]
             ) in explicit_filters:
                 continue
-            dated_terms.append((scope, term, unexpected))
+            date_groups.setdefault((scope, id(root)), (root, []))[1].append((term, unexpected))
+    component_terms = _component_time_terms(analysis, date_groups, component_periods)
+    dated_terms = [(scope, term, refs) for (scope, _), (_, terms) in date_groups.items()
+                   for term, refs in terms if (scope, id(term)) not in component_terms]
     for scope, term, unexpected in dated_terms:
         if len(unexpected) == 1:
             ref = next(iter(unexpected))

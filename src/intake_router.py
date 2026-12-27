@@ -52,6 +52,12 @@ _ANALYSIS_TERMS = re.compile(
     r"|至少|不少于|及以上|超过|占比|比重|份额|环比|同比|平均|均值|"
     r"不为空|剔除|不含|未"
 )
+_CALCULATION_WORDS = {
+    "mean": ("平均", "均值", "案均", "户均", "件均"),
+    "ratio": ("占比", "比重", "份额", "比例", "比率", "率", "比值"),
+    "total": ("合计", "总计", "加总", "总额", "总数"),
+    "difference": ("差值",),
+}
 _DURATION_MODIFIER = re.compile(r"[0-9一二两三四五六七八九十]+个?[年月周天](?:里|内|之内)")
 _EXCLUDE = r"不(?:用|要|必|需|再|看|列|含|包含|统计)|无需|无须|勿|排除|剔除|去掉|省略|除去|屏蔽"
 _OUTPUT_VERB = r"列出|导出|显示|给出|返回|查出|提供|看看|展示|查看|查询|筛选|统计|打印|发给"
@@ -360,6 +366,8 @@ def _canonical_match(entry, raw, field=False, *, time_aliases=False):
     names = [_meaning(name) for name in _names(entry, field, time_aliases=time_aliases) if name]
     if normalized in names[:3 if field else 2]:
         return "exact"
+    if not field and normalized.replace("的", "") in {name.replace("的", "") for name in names}:
+        return "alias"
     return "alias" if normalized in names or _match_strength(entry, raw, field, time_aliases=time_aliases) else "inferred"
 
 
@@ -371,7 +379,10 @@ def _synonym_strength(entry, raw, catalog, field=False, *, time_aliases=False):
 
 def _metric_match(item, question, metrics, catalog):
     raw = item.get("raw_text") or ""
-    matches = _matching(metrics, raw)
+    variant = _meaning(raw).replace("的", "")
+    matches = [metric for metric in metrics if variant and any(
+        _meaning(name).replace("的", "") == variant for name in _names(metric)
+    )] or _matching(metrics, raw)
     # 对紧邻的口径修饰保留问句中的更具体名称，避免短别名压过完整指标。
     if not matches:
         synonyms = [(metric, _synonym_strength(metric, raw, catalog)) for metric in metrics]
@@ -381,6 +392,11 @@ def _metric_match(item, question, metrics, catalog):
     selected = matches[0] if len(matches) == 1 else hinted if hinted in matches or not matches else None
     if selected is None:
         return None, "unmapped"
+    if selected.get("answer_type") == "scalar_rate":
+        clause = _local_text(raw, question)
+        remainder = _mask_spans(clause, _metric_name_spans(clause, [selected]))
+        if re.search(r"(?:多少|几)\s*[个笔人户条张件次期]", remainder):
+            return None, "unmapped"
     status = _canonical_match(selected, raw)
     if status == "inferred" and (_match_strength(selected, question) or selected in matches):
         status = "alias"
@@ -520,9 +536,69 @@ def _shared_bigrams(raw, names):
     return {gram for name in names if name for gram in grams & _grams(_meaning(name)) if len(gram) == 2}
 
 
-def _field_match(raw, hint, fields, catalog, preferred=(), *, time_aliases=False):
+def _field_priorities(raw, scored, fields, catalog, preferred, main_table):
+    if not main_table:
+        preferred_tables = {reference.rpartition(".")[0] for reference in preferred}
+        if len(preferred_tables) == 1:
+            main_table = next(iter(preferred_tables))
+    if not main_table:
+        return {}
+    main_fields = [field for field in fields if field["table"] == main_table and _qualified(field) in preferred]
+    priorities = {}
+    for score, field in scored:
+        if not score or field["table"] == main_table:
+            continue
+        name = _meaning(field.get("business_name"))
+        same_role = [item for item in main_fields if item.get("semantic_role") == field.get("semantic_role")]
+        counterparts = [item for item in same_role if item["column"] == field["column"]]
+        if not counterparts:
+            counterparts = [
+                item for item in same_role
+                if any(_meaning(alias).endswith(name[-2:]) for alias in _names(item, field=True))
+                and len(name) >= 2 and _term(name[-2:], raw)
+            ]
+        if not counterparts:
+            continue
+        table = catalog._data["tables"].get(field["table"], {})
+        distinguishing = (field["table"], table.get("name"), *table.get("source_aliases", ()), name)
+        counterpart_names = [_meaning(alias) for item in counterparts for alias in _names(item, field=True)]
+        specific_alias = any(len(_meaning(alias)) >= 3 and _term(alias, raw) and _meaning(alias) not in name and not any(
+            _term(alias, label) for label in counterpart_names
+        ) for alias in field.get("short_aliases", ()))
+        modifier, _, head = name.rpartition("的")
+        if not modifier:
+            # 取两个名称共用的词尾，保留前面的来源或动作修饰。
+            other_names = [_meaning(item.get("business_name")) for item in counterparts]
+            width = max((size for other in other_names for size in range(2, len(name) + 1)
+                         if other.endswith(name[-size:])), default=0)
+            modifier, head = (name[:-width], name[-width:]) if width else ("", "")
+        if specific_alias or (len(modifier) >= 2 and _term(modifier, raw) and (_term(head, raw) or score >= 2)) or any(
+            len(_meaning(label)) >= 2 and _term(label, raw) for label in distinguishing if label
+        ):
+            priorities[_qualified(field)] = (2, score)
+        else:
+            for item in counterparts:
+                ref = _qualified(item)
+                priorities[ref] = max(priorities.get(ref, (0, 0)), (1, score))
+    return priorities
+
+
+def _field_match(raw, hint, fields, catalog, preferred=(), *, time_aliases=False, main_table=None):
     hinted = next((field for field in fields if _meaning(_qualified(field)) == _meaning(hint)), None)
     enums = catalog._data["values"]["enums"]
+    if preferred and not time_aliases:
+        scores = [(max(_match_strength(field, raw, field=True), _synonym_strength(field, raw, catalog, field=True)),
+                   field) for field in fields if field.get("semantic_role") != "time"]
+        priorities = _field_priorities(raw, scores, fields, catalog, preferred, main_table)
+        if priorities:
+            def rank(score, field):
+                priority, inherited = priorities.get(_qualified(field), (0, 0))
+                return priority, max(score, inherited), field == hinted
+
+            best = max(rank(score, field) for score, field in scores)
+            matches = [field for score, field in scores if rank(score, field) == best]
+            if len(matches) == 1:
+                return matches[0], "alias"
     if (hinted and not time_aliases and not hinted.get("time_role") and hinted.get("semantic_role") != "time"
             and (hinted.get("semantic_role") == "dimension" or enums.get(_qualified(hinted)))):
         def strength(field):
@@ -572,7 +648,7 @@ def _field_match(raw, hint, fields, catalog, preferred=(), *, time_aliases=False
     return (hinted, "inferred") if hinted else (None, "unmapped")
 
 
-def _group_field_match(raw, hint, fields, catalog, preferred):
+def _group_field_match(raw, hint, fields, catalog, preferred, *, main_table=None):
     enums = catalog._data["values"]["enums"]
     words = catalog._synonyms(_meaning(raw))
     hinted = next((field for field in fields if _qualified(field) == hint), {})
@@ -597,16 +673,23 @@ def _group_field_match(raw, hint, fields, catalog, preferred):
             _term(word, alias or "") or _term(alias, word) for alias in aliases if alias
         )), default=0)
         score = max(direct, head_score, expanded, qualified_score)
-        if score:
-            ranked.append(((score, enum, ref in preferred, field["table"] == hinted.get("table"), hint == ref), field))
+        ranked.append((score, field))
+    priorities = _field_priorities(raw, ranked, fields, catalog, preferred, main_table)
+    ranked = [
+        ((priority, max(score, inherited), bool(enums.get(ref)), ref in preferred,
+          field["table"] == hinted.get("table"), hint == ref), field)
+        for score, field in ranked for ref in [_qualified(field)]
+        for priority, inherited in [priorities.get(ref, (0, 0))]
+        if score or inherited
+    ]
     if ranked:
         best = max(score for score, _ in ranked)
         candidates = [field for score, field in ranked if score == best]
-        if len(candidates) == 1 and best[0] > 1:
+        if len(candidates) == 1 and best[1] > 1:
             chosen = candidates[0]
             match = _canonical_match(chosen, raw, field=True)
             return chosen, "alias" if match == "inferred" else match
-    return _field_match(raw, hint, fields, catalog, preferred)
+    return _field_match(raw, hint, fields, catalog, preferred, main_table=main_table)
 
 
 def _main_table(metric):
@@ -711,9 +794,13 @@ def _reachable_metric_tables(metrics, catalog):
 
 
 def _map_dimensions(checklist, catalog, fields, primary_metric, question):
-    preferred = _direct_fields(primary_metric or {}, fields)
     source = checklist.get("requested_source")
-    main_table = (source or {}).get("table") or _main_table(primary_metric or {})
+    expression_tables = {column.table for column in _expression_columns(checklist) if column.table}
+    main_table = ((source or {}).get("table") or _main_table(primary_metric or {})
+                  or (next(iter(expression_tables)) if len(expression_tables) == 1 else None))
+    preferred = (_direct_fields(primary_metric, fields) if primary_metric and not source else {
+        _qualified(field) for field in fields if field["table"] == main_table
+    })
     reachable = _reachable_metric_tables(checklist["metrics"], catalog) if not source else set()
     reachable_fields = [field for field in fields if field["table"] in reachable] if reachable else fields
     allow_unreachable_fallback = not catalog._data["relations"]["relations"]
@@ -753,14 +840,18 @@ def _map_dimensions(checklist, catalog, fields, primary_metric, question):
                                   if edge["to_table"] == field["table"]}
                         item["point_in_time"] = next(iter(events)) if len(events) == 1 else "当时"
                 if not field:
-                    field, match = _group_field_match(raw, item.get("field"), field_pool, catalog, preferred)
+                    field, match = _group_field_match(raw, item.get("field"), field_pool, catalog, preferred,
+                                                      main_table=main_table)
                     if allow_unreachable_fallback and match == "unmapped" and field_pool is not fields:
-                        field, match = _group_field_match(raw, item.get("field"), fields, catalog, preferred)
+                        field, match = _group_field_match(raw, item.get("field"), fields, catalog, preferred,
+                                                          main_table=main_table)
             else:
-                field, match = _field_match(raw, item.get("field"), field_pool, catalog, preferred, time_aliases=time_group)
+                field, match = _field_match(raw, item.get("field"), field_pool, catalog, preferred,
+                                            time_aliases=time_group, main_table=main_table)
                 if allow_unreachable_fallback and match == "unmapped" and field_pool is not fields:
                     field_pool = fields
-                    field, match = _field_match(raw, item.get("field"), field_pool, catalog, preferred)
+                    field, match = _field_match(raw, item.get("field"), field_pool, catalog, preferred,
+                                                main_table=main_table)
             if time_group and not field:
                 default = (primary_metric or {}).get("default_time_field")
                 events = {condition.get("time_event") for condition in checklist["time_conditions"]} - {None}
@@ -869,10 +960,10 @@ def _residual_fragments(question, spans):
     end = 0
     for left, right in sorted(spans):
         if end < left:
-            yield question[end:left]
+            yield end, question[end:left]
         end = max(end, right)
     if end < len(question):
-        yield question[end:]
+        yield end, question[end:]
 
 
 def _policy_spans(question, checklist):
@@ -938,7 +1029,55 @@ def _expression_columns(checklist):
                 yield from expression.find_all(exp.Column)
 
 
+def _metric_calculations(item, card, derived_calcs, catalog):
+    calculations = set()
+    aggregation = (card.get("aggregation") or "").upper()
+    if aggregation == "AVG":
+        calculations.add("mean")
+    if aggregation.startswith(("SUM", "COUNT")):
+        calculations.add("total")
+    if card.get("metric_type") == "composite" and card.get("compose_mode") == "ratio":
+        calculations.add("ratio")
+        numerator = catalog.get_metric(card.get("numerator_id")) or {}
+        denominator = catalog.get_metric(card.get("denominator_id")) or {}
+        weight = denominator.get("measure_expr") or ""
+        weighted_sum = ("*" in (numerator.get("measure_expr") or "") and weight
+                        and _term(weight, numerator["measure_expr"]))
+        if denominator.get("aggregation", "").startswith("COUNT") or weighted_sum:
+            calculations.add("mean")
+    for text in (item.get("expression_hint"), card.get("formula"), card.get("custom_sql")):
+        if not text:
+            continue
+        try:
+            tree = sqlglot.parse_one(re.sub(r"\{\w+\}", "measure", text), read="sqlite")
+        except SqlglotError:
+            continue
+        if tree is None:
+            continue
+        if tree.find(exp.Avg):
+            calculations.update(("mean", "ratio"))
+        if tree.find(exp.Sum, exp.Count):
+            calculations.add("total")
+        for division in tree.find_all(exp.Div):
+            calculations.add("ratio")
+            if text == card.get("formula") or division.expression.find(exp.Count):
+                calculations.add("mean")
+        if tree.find(exp.Sub):
+            calculations.add("difference")
+    for derived in derived_calcs:
+        if (target := derived.get("base_metric")) and target not in {item.get("id"), item.get("metric_id")}:
+            continue
+        kind = derived.get("calc_type")
+        if kind in {"mom", "yoy"}:
+            calculations.update(("ratio", "difference"))
+        elif kind in {"share", "ratio", "difference", "mean", "total"}:
+            calculations.add("ratio" if kind == "share" else kind)
+    return calculations
+
+
 def _check_omissions(question, checklist, catalog, scope, time_coverage):
+    if checklist.get("intent") in {"reject", "clarify_needed", "policy_qa"}:
+        return {"omitted_terms": []}
     items = list(_coverage_items(checklist))
     spans = [tuple(span) for span in time_coverage["covered_spans"]]
     spans.extend(_policy_spans(question, checklist))
@@ -951,8 +1090,27 @@ def _check_omissions(question, checklist, catalog, scope, time_coverage):
             spans.extend(match.span() for match in re.finditer(re.escape(raw.strip()), question, re.I))
     vocabulary = catalog.collect_coverage_vocabulary(scope)
     tables = {table["table"]: table for table in catalog.list_tables(scope)}
+    table_names = {table["name"] for table in tables.values() if table.get("name")}
     metric_ids = {item["metric_id"] for item in checklist.get("metrics") or () if isinstance(item.get("metric_id"), str)}
     cards = [card for identifier in metric_ids if (card := catalog.get_metric(identifier))]
+    operation_spans, subjects, metric_spans = {}, {}, []
+    for item in checklist.get("metrics") or ():
+        raw = item.get("raw_text") or ""
+        if not raw:
+            continue
+        card = catalog.get_metric(item.get("metric_id")) or {}
+        operations = _metric_calculations(item, card, checklist.get("derived_calcs") or (), catalog)
+        positions = _original_spans(question, raw)
+        metric_spans.extend(positions)
+        for name in table_names:
+            if raw.startswith(name) and len(raw) > len(name):
+                subjects.setdefault(_meaning(name), []).extend((left, left + len(name)) for left, _ in positions)
+        for operation in operations:
+            for term in _CALCULATION_WORDS[operation]:
+                for left, _ in positions:
+                    operation_spans.setdefault(term, []).extend(
+                        (left + begin, left + end) for begin, end in _original_spans(raw, term)
+                    )
     used = {name for card in cards for name in card.get("primary_tables", ())}
     used.update(name for card in cards for name in (*card.get("sql_tables", ()), card.get("source_table")) if name)
     for item in items:
@@ -964,6 +1122,7 @@ def _check_omissions(question, checklist, catalog, scope, time_coverage):
             if isinstance(ref, str):
                 used.update(re.findall(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s*\.\s*[a-zA-Z_]", re.sub(r'[\x22`\[\]]', "", ref)))
     covered = _coverage_aliases(items, catalog)
+    grouped = _coverage_aliases(checklist.get("group_by") or (), catalog)
     columns = list(_expression_columns(checklist))
     used.update(column.table.casefold() for column in columns if column.table)
     for column in columns:
@@ -995,6 +1154,7 @@ def _check_omissions(question, checklist, catalog, scope, time_coverage):
     synonyms = [[_meaning(term) for term in group if term] for group in vocabulary["synonym_groups"]]
     sort = checklist.get("sort_limit") or {}
     directional_words = _SORT_WORDS.get(_meaning(sort.get("order")))
+    calculation_terms = {word for words in _CALCULATION_WORDS.values() for word in words}
     enum_terms = {_meaning(item["term"]) for item in vocabulary["enum_terms"]}
     dimension_terms = {_meaning(item["term"]) for item in vocabulary["dimension_terms"]}
     terms = {_meaning(item["term"]) for item in [*vocabulary["enum_terms"], *vocabulary["dimension_terms"]]}
@@ -1013,13 +1173,15 @@ def _check_omissions(question, checklist, catalog, scope, time_coverage):
                 terms.add(f"{label}性")
                 short_values[f"{label}性"] = label
 
-    def covered_term(term):
+    def covered_term(term, explicit_group):
         if directional_words and re.fullmatch(directional_words, term):
             return True
         related = {term, short_values.get(term, term)}
         for group in synonyms:
             if term in group:
                 related.update(group)
+        if explicit_group and related & dimension_terms:
+            return bool(related & grouped)
         if related & covered:
             return True
         if not _ANALYSIS_TERMS.fullmatch(term):
@@ -1036,7 +1198,7 @@ def _check_omissions(question, checklist, catalog, scope, time_coverage):
         )
 
     omitted = []
-    for original in _residual_fragments(question, spans):
+    for offset, original in _residual_fragments(question, spans):
         characters = [normalize("NFKC", char).casefold() for char in original]
         fragment = "".join(characters)
         offsets = [index for index, chars in enumerate(characters) for _ in chars]
@@ -1053,7 +1215,18 @@ def _check_omissions(question, checklist, catalog, scope, time_coverage):
             if left < until:
                 continue
             until = right
-            if not covered_term(term):
+            start, end = offset + offsets[left], offset + offsets[right - 1] + 1
+            explicit_group = bool(re.search(r"(?:按|分|分别|各|每个?)\s*$", question[:start])
+                                  and not re.match(r"\s*(?:去重|口径|计算)", question[end:]))
+            if not explicit_group and term not in enum_terms:
+                filter_cue = re.search(r"(?:筛选|只看|只查|限定|剔除|排除|仅看)\s*$", question[:start])
+                if not filter_cue and _within_spans(start, end, subjects.get(term, ())):
+                    continue
+                if term in calculation_terms and term not in dimension_terms and _within_spans(start, end, metric_spans):
+                    if not _within_spans(start, end, operation_spans.get(term, ())):
+                        omitted.append(original[offsets[left]:offsets[right - 1] + 1])
+                    continue
+            if not covered_term(term, explicit_group):
                 omitted.append(original[offsets[left]:offsets[right - 1] + 1])
     return {"omitted_terms": list(dict.fromkeys(omitted))}
 
@@ -1105,8 +1278,9 @@ def _aggregate_duration(raw, aggregates, question):
     return True
 
 
-def _dates(checklist, coverage, as_of, question=""):
+def _dates(checklist, coverage, as_of, question="", metric_cards=()):
     resolved, residues = coverage["resolved"], coverage["unrecognized"]
+    names = _metric_name_spans(question, metric_cards)
     nested_times = [time.get("raw_text") or "" for item in checklist.get("exists_conditions") or ()
                     for time in item.get("time_conditions") or ()]
     used = {("resolved", index) for index, bound in enumerate(resolved)
@@ -1151,6 +1325,9 @@ def _dates(checklist, coverage, as_of, question=""):
                       if _term(bound["raw_text"], raw) or _term(raw, bound["raw_text"])]
         residual = [index for index, residue in enumerate(residues)
                     if _term(raw, residue["raw_text"]) or _term(residue["raw_text"], raw)]
+        raw_spans = _original_spans(question, raw)
+        if not candidates and raw_spans and all(_within_spans(left, right, names) for left, right in raw_spans):
+            continue
         main_match = any(index not in comparison_indices for index, _ in candidates)
         if not main_match and (_YEAR_BASE.search(raw) and bases or any(
             _term(match["year"] or match["relative"], raw) for match in bases
@@ -1190,14 +1367,21 @@ def _dates(checklist, coverage, as_of, question=""):
                 normalized.update(time_mode="as_of_snapshot", start=None, end_exclusive=None, as_of=item["as_of"])
                 disagreement = False
             else:
-                disagreement = supplied and (
+                partial_remainder = raw != bound["raw_text"] and bound.get("is_remainder")
+                disagreement = supplied and not partial_remainder and (
                     (item.get("start"), item.get("end_exclusive")) != (bound["start"], bound["end_exclusive"])
                 )
                 if disagreement:
                     normalized.update(model_start=item.get("start"), model_end_exclusive=item.get("end_exclusive"))
             if disagreement:
                 conflicts.append(f"「{bound['raw_text']}」的时间范围存在分歧。")
-            conditions.append(normalized)
+            same = next((other for other in conditions if bound.get("is_remainder")
+                         and other.get("span") == normalized["span"]
+                         and other.get("applies_to_metrics") == normalized.get("applies_to_metrics")), None)
+            if same is None:
+                conditions.append(normalized)
+            elif not same.get("time_event") and normalized.get("time_event"):
+                same.update(normalized)
     for index, bound in enumerate(resolved):
         if ("resolved", index) not in used and index not in comparison_indices:
             conditions.append(_date_condition({}, bound))
@@ -1280,11 +1464,61 @@ def _explicit_temporal_relation(text):
     return matches[0] if len(matches) == 1 else None
 
 
-def _without_metric_names(text, metrics):
-    for metric in metrics:
-        for name in sorted(filter(None, _names(metric)), key=len, reverse=True):
-            text = re.sub(re.escape(name), "", text, flags=re.I)
-    return text
+def _metric_name_spans(text, metrics):
+    spans = []
+    # 逐字符归一化，保留全角标点等一对一替换后的原文位置。
+    normalized = "".join(char if len(form := normalize("NFKC", char)) != 1 else form for char in text)
+    for name in dict.fromkeys(name for metric in metrics for name in _names(metric) if name):
+        tokens = re.findall(r"[a-zA-Z0-9_]+|[^\s的]", normalize("NFKC", name))
+        if not tokens:
+            continue
+        pattern = r"\s*(?:的\s*)?".join(map(re.escape, tokens))
+        if tokens[0].isascii() and tokens[0][0].isalnum():
+            pattern = r"(?<![a-zA-Z0-9_])" + pattern
+        if tokens[-1].isascii() and tokens[-1][-1].isalnum():
+            pattern += r"(?![a-zA-Z0-9_])"
+        spans.extend(match.span() for match in re.finditer(pattern, normalized, re.I))
+    return spans
+
+
+def _completion_spans(text, action):
+    return [
+        (*hit.span("action"), hit.span())
+        for hit in re.finditer(rf"(已(?:经)?\s*)?(?P<action>{re.escape(action)})(\s*[了过])?", text)
+        if hit[1] or hit[3]
+    ]
+
+
+def _time_words(field):
+    names = {_meaning(name) for name in _names(field, True, time_aliases=True)
+             if name and re.fullmatch(r"[\u3400-\u9fff]{2,}", _meaning(name))}
+    heads = {re.sub(r"(?:日期|时间|日)$", "", name)[-2:] for name in names if name.endswith(("日期", "时间", "日"))}
+    return names, heads - names - {""}
+
+
+def _time_evidence_text(question, items, cards, fields):
+    name_spans = _metric_name_spans(question, cards)
+    spans = list(name_spans)
+    spans.extend(span for item in items for span in _original_spans(question, item.get("raw_text")))
+    if not spans:
+        return question
+    remaining = list(_mask_spans(question, spans))
+    # 完成态修饰有独立的时间含义。仅恢复目录可定位且紧邻完成标记的动作。
+    names = {name for field in fields for words in _time_words(field) for name in words}
+    for name in names:
+        for left, right, (start, end) in _completion_spans(question, name):
+            # 登记名称中的固定修饰词仍属于指标。恢复的是口语里额外表达的完成动作。
+            if _within_spans(left, right, spans) and not _within_spans(start, end, name_spans):
+                remaining[start:end] = question[start:end]
+    return "".join(remaining)
+
+
+def _time_matches(fields, text):
+    ranked = [(max(_match_strength(field, text, True, time_aliases=True),
+                   max((len(word) for word in _time_words(field)[1] if _completion_spans(text, word)), default=0)),
+               field) for field in fields]
+    best = max((score for score, _ in ranked), default=0)
+    return [field for score, field in ranked if score and score == best]
 
 
 def _time_events(checklist, question, metric_by_id, tables, catalog):
@@ -1292,9 +1526,11 @@ def _time_events(checklist, question, metric_by_id, tables, catalog):
     source = (checklist.get("requested_source") or {}).get("table")
     metrics = checklist["metrics"]
     known_tables = catalog._data["tables"]
-    named_tables = [table["table"] for table in known_tables.values() if any(
-        _term(alias, question) for alias in (table.get("name"), *table.get("search_aliases", ()))
-    )]
+    named_tables = [
+        table["table"] for table in known_tables.values() if any(
+            _term(alias, question) for alias in (table.get("name"), *table.get("search_aliases", ()))
+        )
+    ]
     involved = {name for metric in metrics if (card := metric_by_id.get(metric["metric_id"]))
                 for name in (*card.get("primary_tables", ()), _main_table(card))}
     involved.update((item.get("field") or "").rpartition(".")[0]
@@ -1302,6 +1538,8 @@ def _time_events(checklist, question, metric_by_id, tables, catalog):
     involved.update(item.get("target_table") for item in checklist["exists_conditions"])
     involved.update((item.get("time_event") or "").rpartition(".")[0] for item in checklist["time_conditions"])
     involved.update([source, *named_tables])
+    expression_tables = {column.table for column in _expression_columns(checklist) if column.table in known_tables}
+    involved.update(expression_tables)
     candidates_by_table = {name: available.get(name) or known_tables.get(name) for name in involved if name}
     fields = _temporal_fields([table for table in candidates_by_table.values() if table] or tables)
     by_field = {_qualified(field): field for field in fields}
@@ -1309,6 +1547,8 @@ def _time_events(checklist, question, metric_by_id, tables, catalog):
     conditions = []
     time_selections = [dict(condition) for condition in checklist["time_conditions"]]
     ranged = sum(item.get("time_mode") != "as_of_snapshot" for item in checklist["time_conditions"])
+    all_cards = [metric_by_id[item["metric_id"]] for item in metrics if item["metric_id"] in metric_by_id]
+    event_text = _time_evidence_text(question, metrics, all_cards, fields)
     for condition in checklist["time_conditions"]:
         chosen = [(item, metric_by_id[item["metric_id"]]) for item in metrics
                   if item["metric_id"] in metric_by_id and _applies(item, condition)]
@@ -1318,63 +1558,68 @@ def _time_events(checklist, question, metric_by_id, tables, catalog):
         hint_ref = condition.get("time_event")
         hint = by_field.get(hint_ref)
         table_name = (source or (metric_default or "").rpartition(".")[0]
+                      or (next(iter(expression_tables)) if len(expression_tables) == 1 else None)
                       or (hint or {}).get("table") or (named_tables[0] if len(named_tables) == 1 else None))
         if not hint and isinstance(hint_ref, str) and "." not in hint_ref:
             hint = by_field.get(f"{table_name}.{hint_ref}")
         table = candidates_by_table.get(table_name)
         evidence = condition.get("evidence_text")
-        search_question = _mask_spans(question, _negated_evidence_spans(question, evidence))
         raw = condition.get("raw_text") or ""
-        local = _local_text(raw, search_question, condition.get("span"))
-        local_event = _without_metric_names(local, cards)
-        event_text = _without_metric_names(search_question, cards)
-        matches = _matching(fields, local_event, field=True, time_aliases=True)
+        search_question = _mask_spans(event_text, _negated_evidence_spans(question, evidence))
+        pool = [field for field in fields if field["table"] == source] if source in known_tables else fields
+        local_event = _local_text(raw, search_question, condition.get("span"))
+        matches = _time_matches(pool, local_event)
         if not matches and ranged == 1:
-            matches = _matching(fields, event_text, field=True, time_aliases=True)
-        candidates = [field for field in fields if field["table"] == table_name and field.get("clarify_candidate")]
-        if len(matches) > 1:
-            matching_candidates = [field for field in candidates if field in matches]
-            if len(matching_candidates) == 1:
-                matches = matching_candidates
-            elif matching_candidates:
-                candidates = matching_candidates
-        if condition.get("time_mode") == "as_of_snapshot":
+            matches = _time_matches(pool, search_question)
+        table_fields = [field for field in pool if field["table"] == table_name]
+        candidates = [field for field in table_fields if field.get("clarify_candidate")]
+        default = (table or {}).get("default_time_field")
+        table_default = default if default and "." in default else f"{table_name}.{default}" if default else None
+        # 清单仅写了对象名称时，异于默认值的提示不能代替已识别的标准指标。
+        unresolved_hint = bool(metric_default and hint in candidates and _qualified(hint) != metric_default
+                               and not any(_match_strength(card, item.get("raw_text") or "")
+                                           or _match_strength(hint, item.get("raw_text") or "", True, time_aliases=True)
+                                           for item, card in chosen))
+        if source in known_tables:
+            if not matches:
+                source_text = _mask_spans(question, _negated_evidence_spans(question, evidence))
+                source_local = _local_text(raw, source_text, condition.get("span"))
+                matches = _time_matches(pool, source_local)
+                if not matches and ranged == 1:
+                    matches = _time_matches(pool, source_text)
+            condition["time_event"] = _qualified(matches[0]) if len(matches) == 1 else table_default
+        elif condition.get("time_mode") == "as_of_snapshot":
             condition["time_event"] = metric_default or (_qualified(hint) if hint else None)
         elif len(matches) == 1:
             condition["time_event"] = _qualified(matches[0])
-        elif (hint in candidates and len(candidates) > 1 and _caliber_evidence(
-            question, evidence, hint, candidates, [table], catalog, field=True, metric_cards=metric_by_id.values(),
+        elif (hint and _original_spans(search_question, evidence) and len(table_fields) > 1 and _caliber_evidence(
+            question, evidence, hint, table_fields, [table], catalog, field=True, metric_cards=metric_by_id.values(),
         ) and _unique_evidence_binding(
             time_selections, evidence, "time_event",
-            {name: _qualified(field) for field in candidates for name in (_qualified(field), field["column"])},
+            {name: _qualified(field) for field in table_fields for name in (_qualified(field), field["column"])},
         )):
             condition["time_event"] = _qualified(hint)
             _note_caliber(checklist, evidence, "时间口径", hint.get("business_name") or hint["column"])
-        elif hint and len(candidates) < 2 and _match_strength(
-            hint, search_question if ranged == 1 else local, True, time_aliases=True,
-        ):
-            condition["time_event"] = _qualified(hint)
         elif ranged == 1 and len(defaults) > 1 and not matches and not condition.get("applies_to_metrics"):
             conditions.extend({**condition, "time_event": card.get("default_time_field"),
                                "applies_to_metrics": [item["id"]]} for item, card in chosen)
             continue
+        elif metric_default and not unresolved_hint:
+            condition["time_event"] = metric_default
+        elif not metric_default and table_default and (not matches or not hint or _qualified(hint) == table_default):
+            condition["time_event"] = table_default
+            label = by_field.get(table_default, {}).get("business_name") or table_default
+            checklist.setdefault("chosen_caliber_notes", []).append(f"时间按目录默认的「{label}」统计")
         else:
-            if (metric_default and not source and not any(field.get("clarify_note") for field in candidates)
-                    and not (hint in candidates and (_qualified(hint) != metric_default or evidence is not None))
-                    and not (len(matches) > 1 and len(candidates) > 1)):
-                condition["time_event"] = metric_default
-            elif (not has_metric_conflict and condition.get("start") and condition.get("end_exclusive")
-                  and len(candidates) > 1):
-                checklist["ambiguities"].append({
-                    "raw_text": raw, "ambiguity_type": "time_field_conflict", "conflict_group": table_name,
-                    "candidates": [{"field": _qualified(field), "label": field.get("business_name") or field["column"],
-                                    "description": field.get("clarify_note") or field.get("description")}
-                                   for field in candidates],
-                })
-                condition["time_event"] = None
-            else:
-                default = (table or {}).get("default_time_field")
-                condition["time_event"] = f"{table_name}.{default}" if default else None
+            condition["time_event"] = None
+        if (not condition.get("time_event") and not has_metric_conflict and condition.get("time_mode") != "as_of_snapshot"
+                and condition.get("start") and condition.get("end_exclusive")):
+            checklist["ambiguities"].append({
+                "raw_text": raw, "ambiguity_type": "time_field_conflict", "conflict_group": table_name,
+                "candidates": [{"field": _qualified(field), "label": field.get("business_name") or field["column"],
+                                "description": field.get("clarify_note") or field.get("description")}
+                               for field in (candidates or matches or table_fields)],
+            })
         conditions.append(condition)
     checklist["time_conditions"] = conditions
 
@@ -1546,12 +1791,12 @@ def _merge_supplement(original, additions):
 
 
 def _map_checklist(checklist, question, coverage, as_of, catalog, scope, fields, tables, metric_list, metric_by_id):
-    _dates(checklist, coverage, as_of, question)
     checklist["requested_source"] = _source(question, catalog, scope)
     model_ambiguities = [item for item in checklist["ambiguities"]
                          if item.get("ambiguity_type") == "dimension_ambiguous"]
     checklist["ambiguities"] = []
     if checklist["intent"] == "policy_qa":
+        _dates(checklist, coverage, as_of, question)
         return None, model_ambiguities
     metric_selections = [dict(item) for item in checklist["metrics"]]
     for index, item in enumerate(checklist["metrics"], 1):
@@ -1585,6 +1830,9 @@ def _map_checklist(checklist, question, coverage, as_of, catalog, scope, fields,
                     or len(_shared_bigrams(raw, _names(chosen)[1:])) >= 2):
                 match = "alias"
         item.update(metric_id=chosen["metric_id"] if chosen else None, match=match)
+    _dates(checklist, coverage, as_of, question, (
+        metric_by_id[item["metric_id"]] for item in checklist["metrics"] if item["metric_id"] in metric_by_id
+    ))
     _expand_metrics(checklist, metric_by_id)
     primary_metric = metric_by_id.get(checklist["metrics"][0]["metric_id"]) if len(checklist["metrics"]) == 1 else None
     _map_dimensions(checklist, catalog, fields, primary_metric, question)
