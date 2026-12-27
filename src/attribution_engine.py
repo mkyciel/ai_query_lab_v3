@@ -1,0 +1,1094 @@
+"""由目录与只读查询提供波动归因计算及证据核对。"""
+from __future__ import annotations
+
+import json
+import math
+import re
+from collections.abc import Mapping
+from copy import deepcopy
+from datetime import date, timedelta
+from decimal import Decimal, localcontext
+from fractions import Fraction
+from unicodedata import normalize
+from uuid import uuid4
+
+import sqlglot
+from sqlglot import exp
+from sqlglot.errors import SqlglotError
+
+if __package__ == "src":
+    from .catalog.editor import _sql_references
+    from .catalog.store import _metric_tables, _reverse_relation
+    from .db_connector import QueryContext
+    from .engine.direct_compiler import _cleaned_column, _filter_sql
+    from .security_policy import SQLExecutionError, _validate_readonly_sql, sql_identifier
+    from .time_resolver import normalize_period_bounds
+else:
+    from catalog.editor import _sql_references
+    from catalog.store import _metric_tables, _reverse_relation
+    from db_connector import QueryContext
+    from engine.direct_compiler import _cleaned_column, _filter_sql
+    from security_policy import SQLExecutionError, _validate_readonly_sql, sql_identifier
+    from time_resolver import normalize_period_bounds
+
+
+_FORMULA_REF = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_NON_ADDITIVE_NOTICE = "去重计数指标中同一实体可能跨多个分组出现，各分组变化量相加不等于总体变化量，故不展示贡献占比。"
+_GROUP_LIMIT = 20
+_KEEP_GROUPS = 10
+_REF = re.compile(r"\{\{ref:([A-Za-z0-9_-]+)\}\}")
+_HAN_NUMBER = re.compile(
+    r"[零〇一二两三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟]+"
+    r"(?:点[零〇一二两三四五六七八九]+)?"
+)
+_NUMBER_UNIT = re.compile(r"(?:个百分点|百分比|倍|成|件|次|户|人|笔|元|项|条|份|个|组|例|分|%|％|岁|天|日|月|年)")
+_QUANTITY_CONTEXT = re.compile(
+    r"(?:百分之|千分之|万分之|约|超过|不及|达到|为|增至|升至|降至|减少|增加|下降|增长|"
+    r"上升|上涨|降低|下跌|增幅|降幅|占|共|合计|相差|变化)(?:了)?\s*$"
+)
+_EXTERNAL = re.compile(r"外部|政策变化|政策变动|竞品|系统宕机|系统故障|监管变化|天气|舆情|宏观|节假日|第三方|"
+                       r"policy change|competitor|outage|external", re.I)
+_CAUSE = re.compile(r"由于|因为|系因|源于|原因|导致|造成|引起|归因|驱动|所致|带来|证实|主因|根因|影响|排除|推断|"
+                    r"due\s+to|caused\s+by|because", re.I)
+_QUALIFIER = re.compile(
+    r"^(?:(?:现有|当前|这些|本次|所用|仅凭现有|仅凭当前)(?:的)?数据|本报告|本分析|目前|据此|因此|仍|尚|暂|仅|"
+    r"本次分析|数据范围|相关性|以及|也|只能|分析范围|该结果|现阶段|基于当前数据|在当前数据范围内|现有证据|现阶段证据|\s)*"
+    r"(?:无法|不能|不足以|未能|未证实|未发现|未验证|不代表|不等于|不证明|不支持|尚无|并无|没有证据|"
+    r"不涉及|不含|未覆盖|仅限|可能|有待|需核实|尚待|需要另行核实)"
+)
+_LIMITATION = re.compile(r"仅限|仅反映|仅能|只能|无法|不能|未覆盖|尚未|不足以|不代表|"
+                         r"数据范围|观测范围|数据边界|需要另行核实")
+_OPS = frozenset({"value", "delta", "pct_change", "contribution_share", "rate_effect", "mix_effect"})
+
+
+def _metric_index(catalog, scope=None):
+    allowed = set(catalog.get_scope_tables(scope))
+    return {metric["metric_id"]: metric for metric in catalog.list_metrics(scope)
+            if _metric_tables(metric, include_source=True) <= allowed}
+
+
+def _require_metric(metrics, metric_id):
+    if metric_id not in metrics:
+        raise ValueError(f"当前目录范围内未登记指标「{metric_id}」")
+    return metrics[metric_id]
+
+
+def _dependencies(metric):
+    ordered = [(metric.get("numerator_id"), "numerator"), (metric.get("denominator_id"), "denominator")]
+    seen = {identifier for identifier, _ in ordered if identifier}
+    for identifier in [*(metric.get("depends_on") or ()), *_FORMULA_REF.findall(metric.get("formula") or "")]:
+        if identifier not in seen:
+            ordered.append((identifier, "component"))
+            seen.add(identifier)
+    return [(identifier, role) for identifier, role in ordered if identifier]
+
+
+def _metric_sources(metric, metrics, path=()):
+    if metric.get("source_table"):
+        return [metric["source_table"]]
+    declared = metric.get("primary_tables") or metric.get("sql_tables") or ()
+    if declared:
+        return list(dict.fromkeys(declared))
+    identifier = metric["metric_id"]
+    if identifier in path:
+        return []
+    return list(dict.fromkeys(table for dependency, _ in _dependencies(metric) if dependency in metrics
+                              for table in _metric_sources(metrics[dependency], metrics, (*path, identifier))))
+
+
+def _usable(field):
+    return bool(field and field.get("status") == "active" and field.get("exposed") is True
+                and field.get("sensitive") is False)
+
+
+def _eligible_joins(catalog, tables):
+    for entry in catalog._data["relations"]["relations"]:
+        if entry["from_table"] == entry["to_table"]:
+            continue
+        for edge in (entry, _reverse_relation(entry)):
+            source, target = edge["from_table"], edge["to_table"]
+            if source not in tables or target not in tables or not edge["join_columns"]:
+                continue
+            if edge.get("cardinality") not in {"N:1", "1:1"} or edge.get("fanout_risk") is not False:
+                continue
+            if edge.get("valid_interval") or edge.get("time_field"):
+                continue
+            if all(_usable(tables[source]["fields"].get(pair["from_column"]))
+                   and _usable(tables[target]["fields"].get(pair["to_column"])) for pair in edge["join_columns"]):
+                yield edge
+
+
+def _dimension_joins(catalog, tables, sources, max_hops):
+    if max_hops == 0:
+        return {}
+    by_target = {}
+    for edge in _eligible_joins(catalog, tables):
+        source, target = edge["from_table"], edge["to_table"]
+        if source not in sources or target in sources:
+            continue
+        options = by_target.setdefault(target, {})
+        key = (source, tuple(sorted((pair["from_column"], pair["to_column"]) for pair in edge["join_columns"])))
+        options.setdefault(key, edge)
+    # 多条含义不同的关联需要显式选路，不能任取一条当作默认口径。
+    return {target: next(iter(options.values())) for target, options in by_target.items() if len(options) == 1}
+
+
+def build_decomposition_tree(catalog, metric_id, *, scope=None) -> dict:
+    """展开分子、分母和公式分项，并标出可能的上游指标。"""
+    metrics = _metric_index(catalog, scope)
+    root = _require_metric(metrics, metric_id)
+
+    def visit(identifier, relation, role, path):
+        metric = _require_metric(metrics, identifier)
+        if identifier in path:
+            raise ValueError(f"指标拆解存在循环依赖（{' → '.join((*path, identifier))}）")
+        return {
+            "metric_id": identifier, "label": metric.get("name") or identifier,
+            "relation": relation, "component_role": role, "formula": metric.get("formula"),
+            "children": [visit(ref, "ratio" if kind in {"numerator", "denominator"} else "component",
+                               kind, (*path, identifier)) for ref, kind in _dependencies(metric)],
+        }
+
+    tree = visit(metric_id, "ratio" if root.get("numerator_id") and root.get("denominator_id") else "component", None, ())
+    sources = set(_metric_sources(root, metrics))
+    neighbors = {table for name in sources for table in catalog.get_scope_tables(scope) if table != name
+                 and catalog.find_join_paths([name, table], max_hops=1, scope=scope)}
+    dependencies = {metric_id}
+
+    def collect(node):
+        dependencies.add(node["metric_id"])
+        for child in node["children"]:
+            collect(child)
+
+    collect(tree)
+    candidates = []
+    for identifier, metric in metrics.items():
+        other_sources = set(_metric_sources(metric, metrics))
+        if identifier in dependencies or metric.get("status") in {"deprecated", "inactive"}:
+            continue
+        same_domain = bool(root.get("domain") and metric.get("domain") == root["domain"])
+        shared = sources & other_sources
+        related = neighbors & other_sources
+        if same_domain or shared or related:
+            candidates.append({
+                "metric_id": identifier, "label": metric.get("name") or identifier, "relation": "funnel",
+                "children": [], "candidate_basis": (
+                    "共享主表" if shared else "一跳关联" if related else "同指标域"
+                ),
+            })
+    tree["funnel_candidates"] = candidates
+    return tree
+
+
+def infer_drilldown_dimensions(catalog, metric_id, *, max_hops=1, scope=None) -> list[dict]:
+    """从目录入口表及唯一的一跳无扇出关系提取可下钻维度。"""
+    if type(max_hops) is not int or max_hops < 0:
+        raise ValueError("下钻跳数必须为非负整数")
+    tables = {entry["table"]: entry for entry in catalog.list_tables(scope)}
+    metrics = _metric_index(catalog, scope)
+    sources = _metric_sources(_require_metric(metrics, metric_id), metrics)
+    joins = _dimension_joins(catalog, tables, sources, max_hops)
+    result = []
+    for table in [*sources, *joins]:
+        if table not in tables:
+            continue
+        for column, field in tables[table]["fields"].items():
+            if not _usable(field) or field.get("semantic_role") != "dimension":
+                continue
+            # get_enum_and_cleaning 遵循目录实例默认作用域，显式 scope 可包含其它已登记表。
+            values = catalog._data["values"]["enums"].get(f"{table}.{column}", {})
+            result.append({
+                "field": f"{table}.{column}", "label": field.get("business_name") or column,
+                "hop": 0 if table in sources else 1, "relation_id": joins[table]["relation_id"] if table in joins else None,
+                "enum_summary": [{"value": code, "label": info.get("label", code)} for code, info in list(values.items())[:10]],
+                "cardinality_hint": field.get("cardinality_hint") or field.get("cardinality") or (len(values) if values else None),
+            })
+    return result
+
+
+def _month_shift(day, offset):
+    year, month = divmod(day.year * 12 + day.month - 1 + offset, 12)
+    return date(year, month + 1, 1)
+
+
+def _period(value, as_of):
+    if not isinstance(value, Mapping):
+        value = {"label": value}
+    start = value.get("start") or value.get("start_date")
+    end = value.get("end_exclusive")
+    try:
+        if end is None and value.get("end_date"):
+            end = (date.fromisoformat(value["end_date"]) + timedelta(days=1)).isoformat()
+        if not start and not end:
+            label = value.get("label") or value.get("period")
+            if not label and isinstance(value.get("month"), str):
+                label = value["month"]
+            if not label and value.get("year") and value.get("quarter"):
+                label = f"{value['year']}-Q{value['quarter']}"
+            if not label and type(value.get("year")) is int and type(value.get("month")) is int:
+                label = f"{value['year']:04}-{value['month']:02}"
+            if not label and value.get("year"):
+                label = str(value["year"])
+            if not isinstance(label, str):
+                raise ValueError
+            if re.fullmatch(r"\d{4}-\d{2}", label):
+                month = date.fromisoformat(label + "-01")
+                start, end = month.isoformat(), _month_shift(month, 1).isoformat()
+            elif re.fullmatch(r"\d{4}-[Qq][1-4]", label):
+                quarter = date(int(label[:4]), (int(label[-1]) - 1) * 3 + 1, 1)
+                start, end = quarter.isoformat(), _month_shift(quarter, 3).isoformat()
+            elif re.fullmatch(r"\d{4}", label):
+                start, end = f"{label}-01-01", f"{int(label) + 1:04}-01-01"
+            else:
+                resolved = normalize_period_bounds(label, as_of) or {}
+                start, end = resolved.get("start"), resolved.get("end_exclusive")
+        lower, upper = date.fromisoformat(start), date.fromisoformat(end)
+        if lower >= upper:
+            raise ValueError
+        return lower, upper
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("归因期间须提供有效的起止日期，且开始日期早于结束日期") from None
+
+
+def resolve_attribution_periods(target_period: dict, reference_period: dict | None = None, *, as_of: str) -> dict:
+    """完整日历周期按月向前平移，其余期间按实际天数向前平移。"""
+    try:
+        observation = date.fromisoformat(as_of)
+        cutoff = observation + timedelta(days=1)
+    except (ValueError, TypeError, OverflowError):
+        raise ValueError("观测日必须是有效日期") from None
+    target_start, target_end = _period(target_period, observation.isoformat())
+    if reference_period is None:
+        months = (target_end.year - target_start.year) * 12 + target_end.month - target_start.month
+        try:
+            baseline_start = (_month_shift(target_start, -months) if target_start.day == target_end.day == 1
+                              else target_start - (target_end - target_start))
+        except (ValueError, OverflowError):
+            raise ValueError("无法从目标期推导有效的上一周期") from None
+        baseline_end = target_start
+        note = "未指定对比期，默认采用紧邻目标期的上一同长度周期"
+    else:
+        baseline_start, baseline_end = _period(reference_period, observation.isoformat())
+        note = "采用指定对比期"
+    if max(target_end, baseline_end) > cutoff:
+        raise ValueError("归因期间不能包含观测日之后的日期，请缩短查询期间")
+
+    def bounds(start, end):
+        return {"start": start.isoformat(), "end_exclusive": end.isoformat()}
+
+    return {
+        "target_period": bounds(target_start, target_end), "baseline_period": bounds(baseline_start, baseline_end),
+        "baseline_notice": f"{note}（{baseline_start.isoformat()} 至 {(baseline_end - timedelta(days=1)).isoformat()}，含首尾）。",
+    }
+
+
+def _parse_expression(text):
+    try:
+        statements = sqlglot.parse(text, read="sqlite")
+        if (len(statements) != 1 or statements[0] is None
+                or any(isinstance(node, (exp.Query, exp.Command, exp.Placeholder, exp.Parameter))
+                       for node in statements[0].walk())):
+            raise ValueError("指标口径必须使用单个可核对的 SQL 表达式")
+        return statements[0]
+    except SqlglotError:
+        raise ValueError("目录中的指标表达式无法解析") from None
+
+
+def _metric_expressions(metric):
+    for key in ("expression", "measure_expr", "formula", "aggregation"):
+        text = metric.get(key)
+        if isinstance(text, str) and text.strip() and (key != "aggregation" or "(" in text):
+            yield _parse_expression(_FORMULA_REF.sub(lambda match: match[1], text))
+    if metric.get("custom_sql"):
+        try:
+            tree = sqlglot.parse_one(metric["custom_sql"], read="sqlite")
+        except SqlglotError:
+            raise ValueError("目录中的自定义指标 SQL 无法解析") from None
+        if isinstance(tree, exp.Select):
+            yield from (projection.unalias() for projection in tree.expressions)
+
+
+def _kind(metric):
+    aggregation = str(metric.get("aggregation") or "").upper().replace(" ", "_")
+    if metric.get("metric_type") == "composite" or aggregation == "AVG":
+        return "ratio_or_composite"
+    expressions = list(_metric_expressions(metric))
+    if any(node.find(exp.Div, exp.Avg) for node in expressions):
+        return "ratio_or_composite"
+    if aggregation in {"COUNT_DISTINCT", "DISTINCT_COUNT"} or any(
+        isinstance(count.this, exp.Distinct) for node in expressions for count in node.find_all(exp.Count)
+    ):
+        return "distinct_count"
+    if aggregation in {"SUM", "COUNT"} or any(isinstance(node, (exp.Sum, exp.Count)) for node in expressions):
+        return "additive"
+    raise ValueError("目录中的指标缺少支持的可归因聚合口径")
+
+
+def classify_metric_decomposition_kind(catalog, metric_id) -> str:
+    return _kind(_require_metric(_metric_index(catalog), metric_id))
+
+
+def _catalog_sql(catalog, sql, *, scope=None, denied_columns=()):
+    """沿 SQL 作用域解析原始列（包括星号展开），按目录和权限阻止越界。"""
+    _validate_readonly_sql(sql)
+    catalog.reload_if_changed()
+    legal = set(catalog.get_scope_tables(scope))
+    tables = {name: table for name, table in catalog._data["entities"]["tables"].items() if name in legal}
+    try:
+        tree = sqlglot.parse_one(sql, read="sqlite")
+        if any(isinstance(node, exp.Table) and any(
+            part.casefold().startswith(("sqlite_", "pragma_")) for part in (node.name, node.db)
+        ) for node in tree.walk()):
+            raise ValueError("禁止查询数据库内部目录")
+        sources, fields = _sql_references(sql, {"entities": {"tables": tables}}, "归因 SQL")
+    except (ValueError, SqlglotError) as error:
+        raise ValueError(f"归因 SQL 访问了未登记、范围外或无法核对的数据来源（{error}）") from None
+    visible = {table["table"]: table["fields"] for table in catalog.list_tables(scope)}
+    denied = {str(column).casefold() for column in denied_columns}
+    for table, column in fields:
+        if (column not in visible.get(table, {}) or column.casefold() in denied
+                or f"{table}.{column}".casefold() in denied or f"*.{column}".casefold() in denied):
+            raise ValueError("归因 SQL 使用了敏感或受限字段，请显式选择可访问字段")
+        if visible[table][column].get("status") != "active":
+            raise ValueError(f"归因 SQL 使用了已废弃或非现行字段「{table}.{column}」，请改用现行字段")
+    return sources
+
+
+def _query_field(catalog, tables, reference, source):
+    table, column = (reference.rsplit(".", 1) if "." in reference else (source, reference))
+    field = tables.get(table, {}).get("fields", {}).get(column)
+    if not _usable(field):
+        raise ValueError("归因字段未登记、已废弃或不可访问，请选择可访问的现行字段")
+    column_sql = f"{sql_identifier(table)}.{sql_identifier(column)}"
+    values = catalog._data["values"]
+    info = {"enums": values["enums"].get(f"{table}.{column}", {}),
+            "cleaning_rules": [rule for rule in values["cleaning_rules"]
+                               if rule["table"] == table and rule["field"] == column]}
+    return table, column, field, _cleaned_column(column_sql, info), info
+
+
+def _terms(value):
+    return [value] if isinstance(value, str) else list(value or ())
+
+
+def _qualify_expression(node, source):
+    if not source:
+        return node.copy()
+    return node.transform(
+        lambda item: exp.column(item.name, table=source, quoted=True)
+        if isinstance(item, exp.Column) and not item.table and not item.is_star else item
+    )
+
+
+def _atomic_aggregate(metric, source):
+    aggregation = str(metric.get("aggregation") or "").upper().replace(" ", "_")
+    expression = metric.get("expression") or metric.get("measure_expr")
+    if not expression and "(" in aggregation:
+        expression, aggregation = metric["aggregation"], ""
+    if not expression and aggregation == "COUNT":
+        expression = "*"
+    if not expression:
+        raise ValueError("目录未配置指标度量表达式")
+    node = _parse_expression(expression)
+    if not node.find(exp.AggFunc):
+        if aggregation in {"COUNT_DISTINCT", "DISTINCT_COUNT"}:
+            node = exp.Count(this=exp.Distinct(expressions=[node]))
+        elif aggregation in {"COUNT", "SUM", "AVG"}:
+            node = {"COUNT": exp.Count, "SUM": exp.Sum, "AVG": exp.Avg}[aggregation](this=node)
+    if not node.find(exp.AggFunc):
+        raise ValueError("目录未配置可安全分组的聚合表达式")
+    return _qualify_expression(node, source)
+
+
+def _and(terms):
+    return " AND ".join(f"({term})" for term in terms)
+
+
+def _sql(node):
+    return node.sql(dialect="sqlite")
+
+
+def _fixed_terms(metric, source):
+    return [_sql(_qualify_expression(_parse_expression(term), source)) for term in _terms(metric.get("base_where"))]
+
+
+def _unwrap(node):
+    while isinstance(node, (exp.Paren, exp.Round, exp.Cast)):
+        node = node.this
+    return node
+
+
+def _ratio_parts(node):
+    node = _unwrap(node)
+    if isinstance(node, exp.Avg):
+        return exp.Sum(this=node.this.copy()), exp.Count(this=node.this.copy())
+    if isinstance(node, exp.Div):
+        denominator = _unwrap(node.expression)
+        if isinstance(denominator, exp.Nullif) and _sql(denominator.expression) == "0":
+            denominator = denominator.this
+        return node.this, denominator
+    raise ValueError("该复合指标未提供可用于双效应分解的分子与分母")
+
+
+def _metric_query_parts(metric, metrics, kind, period_as_of):
+    sources = _metric_sources(metric, metrics)
+    if metric.get("snapshot_config") or metric.get("as_of_mode") == "current_only":
+        raise ValueError("当前快照口径不足以还原两个历史期间，请在目录登记可比较的期间口径")
+    if len(sources) != 1:
+        raise ValueError("指标缺少可安全分组的唯一数据来源，请在目录登记共同的归因粒度")
+    source, = sources
+    fixed = _fixed_terms(metric, source)
+    if kind != "ratio_or_composite":
+        return source, fixed, [_sql(_atomic_aggregate(metric, source))]
+
+    numerator, denominator = metric.get("numerator_id"), metric.get("denominator_id")
+    if numerator and denominator:
+        formula = f"{{{numerator}}} / {{{denominator}}}"
+    else:
+        formula = metric.get("formula")
+    if not formula and metric.get("custom_sql") and metric.get("compose_mode") == "custom_sql":
+        original = metric["custom_sql"]
+        _validate_readonly_sql(original)
+        query = sqlglot.parse_one(original, read="sqlite")
+        from_clause = query.args.get("from_") or query.args.get("from")
+        if (not isinstance(query, exp.Select) or len(query.expressions) != 1 or not from_clause
+                or not isinstance(from_clause.this, exp.Table) or from_clause.this.name != source or from_clause.this.alias
+                or from_clause.this.db or from_clause.this.catalog
+                or any(query.args.get(key) for key in ("with", "with_", "joins", "group", "having", "limit",
+                                                      "offset", "window", "windows", "order", "distinct"))):
+            raise ValueError("该自定义口径须先在目录登记可按组计算的分子和分母")
+        node = _qualify_expression(_parse_expression(_sql(query.expressions[0].unalias())), source)
+        if query.args.get("where"):
+            where = _parse_expression(_sql(query.args["where"].this))
+            fixed.append(_sql(_qualify_expression(where, source)))
+    elif formula:
+        def insert(ref):
+            component = _require_metric(metrics, ref[1])
+            if _metric_sources(component, metrics) != [source] or component.get("metric_type") == "composite":
+                raise ValueError("复合分项须为相同数据来源上的可直接聚合指标")
+            time_field = component.get("default_time_field")
+            if time_field:
+                time_field = time_field if "." in time_field else f"{source}.{time_field}"
+                if period_as_of != time_field:
+                    raise ValueError("复合分项使用不同的统计时间字段，无法安全合并期间")
+            if component.get("snapshot_config") or component.get("as_of_mode") == "current_only":
+                raise ValueError("复合分项缺少可比较的历史期间口径")
+            aggregate = _sql(_atomic_aggregate(component, source))
+            predicates = _and(_fixed_terms(component, source))
+            if predicates:
+                aggregate = f"{aggregate} FILTER (WHERE {predicates})"
+            return f"COALESCE(({aggregate}), 0)"
+
+        node = _qualify_expression(_parse_expression(_FORMULA_REF.sub(insert, formula)), source)
+    else:
+        node = _atomic_aggregate(metric, source)
+    numerator, denominator = _ratio_parts(node)
+    if any(not part.find(exp.AggFunc) for part in (numerator, denominator)):
+        raise ValueError("比率分解的分子和分母须为可按维度聚合的量")
+    return source, fixed, [_sql(numerator), _sql(denominator)]
+
+
+def _fraction(value):
+    if value is None:
+        return Fraction(0)
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal, Fraction)):
+        raise ValueError("归因查询返回了非数值聚合结果")
+    if isinstance(value, float) and not math.isfinite(value) or isinstance(value, Decimal) and not value.is_finite():
+        raise ValueError("归因查询返回了非有限数值")
+    return Fraction(str(value))
+
+
+def _number(value):
+    if value is None:
+        return None
+    return value.numerator if value.denominator == 1 else float(value)
+
+
+def _same_total(group_total, overall):
+    # SQLite 对 REAL 分组与总体的累加顺序不同。这里只处理二进制求和舍入，
+    # 引用核对从不使用误差匹配，去重重复或不可加口径也不会被校正。
+    if group_total == overall:
+        return True
+    return (group_total.denominator != 1 or overall.denominator != 1) and abs(group_total - overall) <= Fraction(
+        4 * math.ulp(float(max(abs(group_total), abs(overall))))
+    )
+
+
+def _row_amount(base, target):
+    return {"baseline_value": base, "target_value": target, "delta": target - base
+            if base is not None and target is not None else None}
+
+
+def _assert_partition(groups, totals, keys):
+    for index in keys:
+        for period in ("baseline", "target"):
+            subtotal = sum(parts[period][index] for parts in groups.values())
+            if not _same_total(subtotal, totals[period][index]):
+                raise ValueError("分组分子、分母或指标值无法加总到总体，请检查去重、人口范围与关联口径")
+            if subtotal != totals[period][index]:
+                totals[period][index] = subtotal
+
+
+def _raw_aggregates(result, ratio):
+    groups = {}
+    totals = {"baseline": [Fraction(0)] * (2 if ratio else 1), "target": [Fraction(0)] * (2 if ratio else 1)}
+    tail_totals, tail_keys, seen_totals = {}, set(), set()
+    for period, is_total, dimension, *values in result["rows"]:
+        converted = [_fraction(value) for value in values]
+        if period not in totals or len(converted) != len(totals[period]):
+            raise ValueError("归因查询返回了无法识别的期间或聚合结构")
+        if is_total == 2:
+            tail_totals[period] = converted[0]
+        elif is_total == 1:
+            if period in seen_totals:
+                raise ValueError("归因查询返回了重复的期间总体")
+            totals[period] = converted
+            seen_totals.add(period)
+        else:
+            group = groups.setdefault(dimension, {})
+            if period in group:
+                raise ValueError("归因查询返回了重复的期间分组")
+            group[period] = converted
+            if is_total == 3:
+                tail_keys.add(_group_key(dimension))
+    if set(totals) != seen_totals:
+        raise ValueError("归因查询没有返回两个期间的总体")
+    for entry in groups.values():
+        for period in totals:
+            entry.setdefault(period, [Fraction(0)] * len(totals[period]))
+    return groups, totals, tail_totals, tail_keys
+
+
+def _group_key(value):
+    if value is None:
+        return "group:null"
+    if isinstance(value, str) and value not in {"其他", "总体"} and not value.startswith("group:"):
+        return value
+    if isinstance(value, bytes):
+        return f"group:blob:{value.hex()}"
+    return "group:" + json.dumps(value, ensure_ascii=False, allow_nan=False)
+
+
+def _dimension_rows(kind, groups, totals):
+    ratio = kind == "ratio_or_composite"
+    if kind != "distinct_count":
+        _assert_partition(groups, totals, range(2 if ratio else 1))
+    if ratio:
+        denominators = [totals[period][1] for period in ("baseline", "target")]
+        has_effects = all(value > 0 for value in denominators)
+        if any(den < 0 or den == 0 and num != 0 for entry in [totals, *groups.values()]
+               for num, den in entry.values()):
+            raise ValueError("Kitagawa 分解要求分母非负，分母为零的分组不能有非零分子")
+
+    def make_row(parts):
+        base, target = (parts[period] for period in ("baseline", "target"))
+        if not ratio:
+            return {**_row_amount(base[0], target[0]), "contribution_share": None}
+        b_num, b_den = base
+        t_num, t_den = target
+        b_rate, t_rate = b_num / b_den if b_den else None, t_num / t_den if t_den else None
+        return {**_row_amount(b_rate, t_rate), "baseline_num": b_num, "baseline_den": b_den,
+                "target_num": t_num, "target_den": t_den, "rate_effect": None, "mix_effect": None,
+                "total_effect": None}
+
+    total = make_row(totals)
+    rows = []
+    for group, parts in groups.items():
+        row = make_row(parts)
+        row.update(row_key=_group_key(group), dimension_value=group.hex() if isinstance(group, bytes) else group,
+                   row_type="group")
+        if kind == "additive" and total["delta"]:
+            row["contribution_share"] = row["delta"] / total["delta"]
+        if ratio and has_effects:
+            base_weight = row["baseline_den"] / denominators[0]
+            target_weight = row["target_den"] / denominators[1]
+            # 分母为零的单个分组按零组率参与分解，实际组率仍保持空值。
+            base_rate, target_rate = row["baseline_value"] or Fraction(0), row["target_value"] or Fraction(0)
+            rate_effect = (base_weight + target_weight) * (target_rate - base_rate) / 2
+            mix_effect = (base_rate + target_rate) * (target_weight - base_weight) / 2
+            row.update(rate_effect=rate_effect, mix_effect=mix_effect, total_effect=rate_effect + mix_effect)
+        rows.append(row)
+    if ratio and has_effects and sum(row["total_effect"] for row in rows) != total["delta"]:
+        raise ValueError("双效应合计无法还原总体比率变化，请检查分组聚合口径")
+
+    effect = "total_effect" if ratio else "delta"
+    rows.sort(key=lambda row: (-abs(row[effect] or Fraction(0)), row["row_key"]))
+    return rows, total
+
+
+def _other_row(portion, kind, tail_totals, total):
+    if kind == "ratio_or_composite":
+        values = {key: sum(row[key] for row in portion)
+                  for key in ("baseline_num", "baseline_den", "target_num", "target_den")}
+        rates = [values[f"{period}_num"] / values[f"{period}_den"] if values[f"{period}_den"] else None
+                 for period in ("baseline", "target")]
+        for effect in ("rate_effect", "mix_effect", "total_effect"):
+            values[effect] = sum(row[effect] for row in portion) if portion[0][effect] is not None else None
+        return {**_row_amount(*rates), **values}
+    if kind == "additive":
+        return {**{key: sum(row[key] for row in portion) for key in ("baseline_value", "target_value", "delta")},
+                "contribution_share": sum(row["contribution_share"] for row in portion) if total["delta"] else None}
+    if set(tail_totals) != {"baseline", "target"}:
+        raise ValueError("去重查询没有返回完整的尾部分组并集")
+    return {**_row_amount(tail_totals["baseline"], tail_totals["target"]), "contribution_share": None}
+
+
+def _json_row(row):
+    return {key: _number(value) if isinstance(value, Fraction) else value for key, value in row.items()}
+
+
+def _json_variance(rows, total, kind):
+    records = [_json_row(row) for row in rows]
+    overall = _json_row(total)
+    keys = ("rate_effect", "mix_effect") if kind == "ratio_or_composite" else ("contribution_share",)
+    values = [row[key] for row in rows for key in keys if row.get(key) is not None]
+    if not values:
+        return records, overall
+    magnitude = float(sum(map(abs, values)))
+    if not math.isfinite(magnitude):
+        raise ValueError("归因贡献值超出可展示的数值范围")
+    # 统一到二进制刻度并保留约 15 位有效数。累计舍入平摊末位误差，
+    # 逐行相加时仍可精确还原序列化后的总变化。
+    exponent = max(-1074, math.frexp(magnitude)[1] - 52) if magnitude else -52
+    if keys == ("contribution_share",) and exponent > 0:
+        raise ValueError("分组变化相互抵消过大，贡献占比超出可精确展示的数值范围")
+    quantum = Fraction(2) ** exponent
+    cumulative = Fraction(0)
+    units = 0
+    for raw, record in zip(rows, records):
+        for key in keys:
+            cumulative += raw[key]
+            rounded = round(cumulative / quantum)
+            record[key] = _number((rounded - units) * quantum)
+            units = rounded
+        if kind == "ratio_or_composite":
+            record["total_effect"] = record["rate_effect"] + record["mix_effect"]
+    if kind == "ratio_or_composite":
+        for key in keys:
+            overall[key] = sum(record[key] for record in records)
+        overall["delta"] = overall["total_effect"] = _number(units * quantum)
+    return records, overall
+
+
+def _distinct_sql(statement, dimension, projection, from_sql, period_filters):
+    # SQL 先计算各组变化并确定尾部，再在同一读事务中对尾部并集去重。
+    tail_queries = []
+    for period, where in period_filters.items():
+        condition = f"EXISTS (SELECT 1 FROM tail WHERE tail.group_value IS ({dimension}))"
+        tail_queries.append(
+            f"SELECT '{period}', 2, NULL, {projection} FROM {from_sql} WHERE {where} AND {condition} "
+            "HAVING EXISTS (SELECT 1 FROM tail)"
+        )
+    return (
+        f"WITH variance AS ({statement}), effects AS ("
+        "SELECT group_value, ABS(SUM(CASE WHEN period = 'target' THEN num ELSE -num END)) AS magnitude "
+        "FROM variance WHERE is_total = 0 GROUP BY group_value), "
+        f"tail AS (SELECT group_value FROM effects WHERE (SELECT COUNT(*) FROM effects) > {_GROUP_LIMIT} "
+        f"ORDER BY magnitude DESC, group_value COLLATE BINARY LIMIT -1 OFFSET {_KEEP_GROUPS}) "
+        "SELECT period, CASE WHEN is_total = 0 AND EXISTS "
+        "(SELECT 1 FROM tail WHERE tail.group_value IS variance.group_value) THEN 3 ELSE is_total END, "
+        "group_value, num FROM variance UNION ALL " + " UNION ALL ".join(tail_queries)
+    )
+
+
+def compute_dimension_variance_table(catalog, connector, metric_id, dimension_field, target_period,
+                                     baseline_period, *, as_of, context=None, extra_filters=None) -> dict:
+    """执行同一条只读查询，按两期总体和分组证据计算变化贡献。"""
+    resolved = resolve_attribution_periods(target_period, baseline_period, as_of=as_of)
+    metrics = _metric_index(catalog)
+    metric = _require_metric(metrics, metric_id)
+    kind = _kind(metric)
+    ratio = kind == "ratio_or_composite"
+    tables = {entry["table"]: entry for entry in catalog.list_tables()}
+    sources = _metric_sources(metric, metrics)
+    available = {item["field"] for item in infer_drilldown_dimensions(catalog, metric_id)}
+    if not isinstance(dimension_field, str):
+        raise ValueError("归因维度须使用字段名")
+    if "." not in dimension_field and len(sources) == 1:
+        dimension_field = f"{sources[0]}.{dimension_field}"
+    if dimension_field not in available:
+        raise ValueError("该字段不是当前指标可安全下钻的现行维度")
+    source = sources[0]
+    time_ref = metric.get("default_time_field") or tables[source].get("default_time_field")
+    if not time_ref:
+        raise ValueError("指标缺少已登记的统计时间字段")
+    if "." not in time_ref:
+        time_ref = f"{source}.{time_ref}"
+    source, fixed, measures = _metric_query_parts(metric, metrics, kind, time_ref)
+    joins = _dimension_joins(catalog, tables, [source], 1)
+    dim_table, _, _, dimension, _ = _query_field(catalog, tables, dimension_field, source)
+    time_table, _, time_field, time_sql, _ = _query_field(catalog, tables, time_ref, source)
+
+    related = {table for table in (dim_table, time_table) if table != source}
+    filters = [extra_filters] if isinstance(extra_filters, Mapping) else extra_filters or ()
+    for condition in filters:
+        if not isinstance(condition, Mapping):
+            raise ValueError("归因筛选须为结构化字段条件")
+        field_ref = condition.get("field")
+        if not isinstance(field_ref, str):
+            raise ValueError("归因筛选须明确指定目录字段")
+        table, _, _, expression, info = _query_field(catalog, tables, field_ref, source)
+        if table != source:
+            related.add(table)
+        fixed.append(_filter_sql(expression, condition, info))
+
+    from_sql = sql_identifier(source)
+    for target in sorted(related):
+        if target not in joins:
+            raise ValueError("归因查询缺少唯一的一跳无扇出关联")
+        predicates = []
+        for pair in joins[target]["join_columns"]:
+            # 依照关联登记的原始键连接。清洗后键可能碰撞，造成原本不存在的扇出。
+            left = f"{sql_identifier(source)}.{sql_identifier(pair['from_column'])}"
+            right = f"{sql_identifier(target)}.{sql_identifier(pair['to_column'])}"
+            predicates.append(f"{left} = {right}")
+        from_sql += f" LEFT JOIN {sql_identifier(target)} ON {_and(predicates)}"
+
+    grain = time_field.get("time_grain")
+    if grain == "month":
+        time_sql = f"({time_sql} || '-01')"
+    elif grain == "year":
+        time_sql = f"({time_sql} || '-01-01')"
+    else:
+        time_sql = f"substr({time_sql}, 1, 10)"
+    params = {}
+    projection = ", ".join(f"{measure} AS {name}" for measure, name in zip(measures, ("num", "den")))
+    branches = []
+    period_filters = {}
+    for period in ("baseline", "target"):
+        bounds = resolved[f"{period}_period"]
+        params[f"{period}_start"], params[f"{period}_end"] = bounds["start"], bounds["end_exclusive"]
+        where = _and([*fixed, f"{time_sql} >= :{period}_start", f"{time_sql} < :{period}_end"])
+        period_filters[period] = where
+        branches.extend([
+            f"SELECT '{period}' AS period, 0 AS is_total, {dimension} AS group_value, {projection} "
+            f"FROM {from_sql} WHERE {where} GROUP BY 3",
+            f"SELECT '{period}' AS period, 1 AS is_total, NULL AS group_value, {projection} FROM {from_sql} WHERE {where}",
+        ])
+    sql = " UNION ALL ".join(branches)
+    if kind == "distinct_count":
+        sql = _distinct_sql(sql, dimension, projection, from_sql, period_filters)
+    context = context if context is not None else QueryContext(as_of=as_of)
+
+    _catalog_sql(catalog, sql, denied_columns=context.denied_columns or ())
+    result = connector.execute_readonly(sql, params, context=context)
+    if result.get("ok") is not True or result.get("truncated"):
+        raise ValueError("归因查询未取得完整结果，请缩小范围或选择基数更低的维度")
+    groups, totals, tail_totals, tail_keys = _raw_aggregates(result, ratio)
+    rows, total = _dimension_rows(kind, groups, totals)
+    distinct_other_notice = None
+    if len(rows) > _GROUP_LIMIT:
+        if kind == "distinct_count":
+            distinct_other_notice = "“其他”为尾部分组所覆盖实体的并集，按指标口径重新去重。"
+            portion = [row for row in rows if row["row_key"] in tail_keys]
+            kept_rows = [row for row in rows if row["row_key"] not in tail_keys]
+            if len(kept_rows) != _KEEP_GROUPS:
+                raise ValueError("去重查询没有返回完整的尾部分组标记")
+        else:
+            portion, kept_rows = rows[_KEEP_GROUPS:], rows[:_KEEP_GROUPS]
+        other = _other_row(portion, kind, tail_totals, total)
+        rows = [*kept_rows, {**other, "row_key": "其他", "dimension_value": "其他", "row_type": "other"}]
+    if kind == "additive" and total["delta"]:
+        total["contribution_share"] = Fraction(1)
+    table_id = "variance_" + uuid4().hex
+    serialized, overall = _json_variance(rows, {**total, "row_key": "总体", "row_type": "total"}, kind)
+    return {
+        "variance_table_id": table_id, "table_id": table_id, "ok": True, "metric_id": metric_id,
+        "unit": metric.get("unit"),
+        "dimension_field": dimension_field, "kind": kind, **resolved, "rows": serialized,
+        "total": overall,
+        "group_count": len(groups), "sql": sql, "params": params,
+        **({"non_additive_notice": _NON_ADDITIVE_NOTICE} if kind == "distinct_count" else {}),
+        **({"aggregation_notice": distinct_other_notice} if distinct_other_notice else {}),
+        **({"decomposition_notice": "某期总体分母为零，无法计算双效应。"} if ratio and total["delta"] is None else {}),
+        **({"zero_weight_notice": "单个分组分母为零时，该组率不可用，双效应计算中采用零组率约定。"}
+           if ratio and total["delta"] is not None and any(not (row["baseline_den"] and row["target_den"]) for row in rows) else {}),
+    }
+
+
+def _indexed_calls(calls):
+    if isinstance(calls, Mapping):
+        return calls.items()
+    return ((call.get("tool_call_id") or call.get("call_id") or call.get("id"), call) for call in calls)
+
+
+def _call_result(call):
+    result = call.get("result") or call.get("response") or call.get("execution") or call
+    if isinstance(result, str):
+        try:
+            result = json.loads(result)
+        except ValueError:
+            result = {}
+    return result if isinstance(result, Mapping) else {}
+
+
+def _call_sql(call, result):
+    function = call.get("function") or {}
+    args = call.get("arguments") or function.get("arguments") or call.get("params") or {}
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            args = {}
+    tool = call.get("tool_name") or call.get("name") or call.get("tool") or function.get("name")
+    sql = call.get("sql") or result.get("sql") or (args.get("sql") if isinstance(args, Mapping) else None)
+    return tool, sql
+
+
+def _source_row(source, key, *, dry_run):
+    if not isinstance(key, (str, int)) or isinstance(key, bool):
+        raise ValueError("行定位须使用执行结果提供的 row_key")
+    rows = source.get("rows")
+    if not isinstance(rows, (list, tuple, Mapping)):
+        raise ValueError("来源未提供可读取的结果行")
+    if isinstance(rows, Mapping):
+        row = rows.get(key, rows.get(str(key)))
+        if isinstance(row, Mapping):
+            return row
+        raise ValueError("引用的结果行不存在")
+    possible = [row for row in rows if isinstance(row, Mapping) and row.get("row_key") == key]
+    totals = source.get("total")
+    if isinstance(totals, Mapping) and key in {"总体", "total", totals.get("row_key")}:
+        possible.append(totals)
+    if len(possible) == 1:
+        return possible[0]
+    if len(possible) > 1:
+        raise ValueError("引用的结果行定位不唯一")
+    if not dry_run:
+        raise ValueError("引用的结果行不存在")
+    # dry_run_sql 返回 rows/columns 数组，行号使用从零开始的索引。
+    if not re.fullmatch(r"0|[1-9][0-9]*", str(key)):
+        raise ValueError("引用的试跑行不存在，请使用试跑结果的行号")
+    index = int(key)
+    if index >= len(rows):
+        raise ValueError("引用的试跑行超出返回范围")
+    row = rows[index]
+    if isinstance(row, Mapping):
+        return row
+    columns = source.get("columns")
+    if (not isinstance(row, (list, tuple)) or not isinstance(columns, (list, tuple)) or len(row) != len(columns)
+            or len(set(columns)) != len(columns)):
+        raise ValueError("试跑返回的列没有唯一名称，请为各列指定不同的别名")
+    return dict(zip(columns, row))
+
+
+def _citation_value(row, column, op, *, dry_run):
+    if not isinstance(column, str) or column not in row:
+        raise ValueError("引用的结果列不存在")
+    if op == "value":
+        if row[column] is None:
+            raise ValueError("引用的统计数值为空")
+        return _fraction(row[column])
+    if op not in {"delta", "pct_change"}:
+        if dry_run or column != op or row[column] is None:
+            raise ValueError("该算法需要引用程序算表中的同名数值列")
+        return _fraction(row[column])
+    if op == "delta" and not dry_run and column == "delta":
+        if row[column] is None:
+            raise ValueError("引用的变化量为空")
+        return _fraction(row[column])
+    if column not in {"baseline_value", "target_value", "delta", "pct_change", "value"}:
+        raise ValueError("变化算法必须绑定到同一行的两期数值或变化列")
+    if row.get("baseline_value") is None or row.get("target_value") is None:
+        raise ValueError("变化算法必须引用含 baseline_value 和 target_value 的同一结果行")
+    baseline, target = _fraction(row["baseline_value"]), _fraction(row["target_value"])
+    if op == "delta":
+        return target - baseline
+    if not baseline:
+        raise ValueError("基准值为零，无法计算变化率")
+    return (target - baseline) / baseline
+
+
+def _render_number(value, operation, unit=None):
+    with localcontext() as context:
+        context.prec = 25
+        number = Decimal(value.numerator) / Decimal(value.denominator)
+        suffix = ""
+        if operation in {"pct_change", "contribution_share"}:
+            number *= 100
+            suffix = "%"
+        elif operation in {"rate_effect", "mix_effect"} and unit in {"%", "％", "百分比"}:
+            number *= 100
+            suffix = " 个百分点"
+        if number == number.to_integral():
+            return format(number, ",.0f") + suffix
+        magnitude = number.adjusted()
+        if -8 <= magnitude <= 15:
+            return format(number, f",.{max(4, 2 - magnitude)}f").rstrip("0").rstrip(".") + suffix
+        return f"{number:.8g}" + suffix
+
+
+def _has_unbound_number(text):
+    normalized = normalize("NFKC", _REF.sub("", text))
+    normalized = re.sub(r"百分比|百分数|十分(?=明显|有限|困难|重要)", "", normalized)
+    if any(character.isnumeric() for character in normalized if not _HAN_NUMBER.fullmatch(character)):
+        return True
+    for match in _HAN_NUMBER.finditer(normalized):
+        before, after = normalized[:match.start()], normalized[match.end():]
+        if (_QUANTITY_CONTEXT.search(before) or _NUMBER_UNIT.match(after)
+                or len(match[0]) > 1 and ("点" in match[0] or not after or after[0] in "，。；、,.!?！？）)")):
+            return True
+    return False
+
+
+def _has_unqualified_causality(text):
+    normalized = normalize("NFKC", _REF.sub("若干", text))
+    clauses = re.split(r"[\n。；;!?！？、，,]|(?:但是|然而|但|不过|因此|所以|由此可见)", normalized)
+    for clause in clauses:
+        clause = clause.strip(" \t，,。-*#")
+        if not _CAUSE.search(clause):
+            continue
+        if _QUALIFIER.match(clause) or re.search(r"\bnot\s+(?:established|proven)\b", clause, re.I):
+            continue
+        if _EXTERNAL.search(clause) or re.search(
+            r"由于|因为|系因|源于|导致|造成|引起|所致|主因|根因|是.+的原因|due\s+to|caused\s+by|because",
+            clause, re.I,
+        ):
+            return True
+    return False
+
+
+def render_and_verify_attribution_report(report_draft, executed_tables_by_id, executed_sql_calls, catalog) -> dict:
+    """核对实时执行证据。报告的统计数字仅从已验证的引用令牌产生。"""
+    issues = []
+
+    def issue(code, guidance):
+        pair = {"code": code, "message": guidance}
+        if pair not in issues:
+            issues.append(pair)
+
+    if not isinstance(report_draft, Mapping):
+        issue("V-ATTR-2", "请提交含有结论模板与结构化引用的归因报告。")
+        return {"ok": False, "issues": issues, "instructions": [item["message"] for item in issues], "report": None}
+    verified_sources = {}
+    executed_ids = set()
+    source_conflicts = set()
+
+    def check_sql(sql):
+        try:
+            _catalog_sql(catalog, sql)
+        except (ValueError, SQLExecutionError, SqlglotError) as error:
+            issue("V-ATTR-1", f"执行证据未通过安全检查。请使用目录登记的现行可访问字段重跑查询。{error}")
+            return False
+        return True
+
+    for identifier, table in (executed_tables_by_id or {}).items():
+        if not isinstance(table, Mapping):
+            continue
+        sql = table.get("sql")
+        safe = check_sql(sql) if sql is not None else False
+        for evidence in table.get("evidence_queries") or ():
+            sub_safe = check_sql(evidence.get("sql"))
+            safe = safe and sub_safe
+        if sql is None and table.get("ok", True) is True:
+            issue("V-ATTR-1", "归因算表缺少可核对的执行 SQL，请重新生成归因算表。")
+        if identifier and safe and table.get("ok", True) is True:
+            verified_sources[identifier] = (table, False)
+
+    for identifier, call in _indexed_calls(executed_sql_calls or ()):
+        result = _call_result(call)
+        tool, sql = _call_sql(call, result)
+        safe = check_sql(sql) if sql is not None else False
+        if not sql and result.get("ok") is True and tool == "dry_run_sql":
+            issue("V-ATTR-1", "试跑证据缺少实际执行 SQL，请使用带 SQL 的试跑记录。")
+        if identifier:
+            if identifier in verified_sources or identifier in executed_ids:
+                source_conflicts.add(identifier)
+            executed_ids.add(identifier)
+            if tool == "dry_run_sql" and result.get("ok") is True and safe:
+                verified_sources[identifier] = (result, True)
+
+    report = deepcopy(dict(report_draft))
+    limitations = report.get("limitations") or report.get("data_boundary")
+    if (not isinstance(limitations, str) or not limitations.strip() or not _LIMITATION.search(limitations)):
+        issue("V-ATTR-3", "请补充明确的数据边界说明，交代当前数据能够支持的结论及无法证实的外部原因。")
+    for identifier in report.get("evidence_call_ids") or ():
+        if (not isinstance(identifier, str) or identifier in source_conflicts or identifier not in verified_sources
+                or not verified_sources[identifier][1]):
+            issue("V-ATTR-2", "证据列表含不存在、执行失败或非试跑的记录，请使用本次成功执行的试跑编号。")
+
+    global_refs = report.get("citations") or []
+    findings = report.get("key_findings") or report.get("findings") or []
+    if report.get("key_findings") and report.get("findings"):
+        issue("V-ATTR-2", "请仅提交一份归因发现列表，避免两份结论分别引用不同证据。")
+    if not isinstance(findings, list):
+        issue("V-ATTR-2", "结论须以列表提交，每条使用包含引用令牌的文字模板。")
+        findings = []
+    rendered_citations = {}
+    seen_refs = set()
+
+    def read_refs(specifications, inherited):
+        refs = dict(inherited)
+        if not isinstance(specifications, list):
+            issue("V-ATTR-2", "请使用列表提交结构化引用。")
+            return refs
+        for citation in specifications:
+            if not isinstance(citation, Mapping):
+                issue("V-ATTR-2", "每条引用均须填写引用编号、来源、行、列及算法。")
+                continue
+            reference = citation.get("ref_id")
+            if (not isinstance(reference, str) or not _REF.fullmatch("{{ref:" + reference + "}}")
+                    or reference in seen_refs):
+                issue("V-ATTR-2", "引用编号缺失、格式错误或重复，请为每个引用分配唯一编号。")
+                continue
+            seen_refs.add(reference)
+            source_id, operation = citation.get("source_id"), citation.get("op")
+            try:
+                if not isinstance(source_id, str) or source_id in source_conflicts or source_id not in verified_sources:
+                    raise ValueError("来源不存在、重复、执行失败或未通过安全核查")
+                if not isinstance(operation, str) or operation not in _OPS:
+                    raise ValueError("算法未登记")
+                source, dry_run = verified_sources[source_id]
+                row = _source_row(source, citation.get("row_key"), dry_run=dry_run)
+                value = _citation_value(row, citation.get("column"), operation, dry_run=dry_run)
+                refs[reference] = _render_number(value, operation, source.get("unit"))
+                rendered_citations[reference] = {**citation, "formatted_value": refs[reference]}
+            except (ValueError, TypeError, OverflowError) as error:
+                issue("V-ATTR-2", f"引用「{reference}」无效（{error}），请按本次执行证据更正行、列和算法。")
+        return refs
+
+    global_values = read_refs(global_refs, {})
+    used_refs = set()
+
+    def replace_token(match, refs):
+        reference = match[1]
+        if reference not in refs:
+            issue("V-ATTR-2", f"令牌「{reference}」没有有效引用，请补齐 citations 中的来源、行、列和算法。")
+            return match[0]
+        used_refs.add(reference)
+        return refs[reference]
+
+    def render_text(text, refs):
+        if not isinstance(text, str):
+            issue("V-ATTR-2", "结论须使用文本模板，统计数字须以引用令牌表达。")
+            return text
+        if _has_unbound_number(text) or "{{ref:" in _REF.sub("", text):
+            issue("V-ATTR-2", "结论含未绑定的数字或无效令牌，请将统计数字改为 {{ref:引用编号}} 并提交证据。")
+        if _has_unqualified_causality(text):
+            issue("V-ATTR-3", "结论把未经数据证实的因果关系当作事实，请改为数据观察或明确标注待核实。")
+        return _REF.sub(lambda match: replace_token(match, refs), text)
+
+    for key in ("title", "label", "answer_text", "summary_markdown", "summary", "conclusion",
+                "contribution_summary", "limitations", "data_boundary"):
+        if key in report:
+            report[key] = render_text(report[key], global_values)
+    for index, finding in enumerate(findings):
+        if not isinstance(finding, dict) or "conclusion" not in finding:
+            issue("V-ATTR-2", "每条发现须提供 conclusion 文本模板。")
+            continue
+        if finding.get("metrics_cited"):
+            issue("V-ATTR-2", "请以 citations 和令牌提交数字引用，移除手填的指标数值。")
+        local_values = read_refs(finding.get("citations") or [], global_values)
+        for key in ("title", "label", "conclusion", "contribution_summary", "limitations"):
+            if key in finding:
+                finding[key] = render_text(finding[key], local_values)
+        if any(reference not in used_refs for reference in local_values.keys() - global_values.keys()):
+            issue("V-ATTR-2", f"第 {index + 1} 条发现含未用于结论的引用，请补齐令牌或移除该引用。")
+    if any(reference not in used_refs for reference in global_values):
+        issue("V-ATTR-2", "报告含未用于结论的引用，请补齐令牌或移除该引用。")
+    if not findings and not any(report.get(key) for key in ("answer_text", "conclusion", "summary_markdown", "summary")):
+        issue("V-ATTR-2", "归因报告缺少结论模板。")
+    return {
+        "ok": not issues, "issues": issues, "instructions": [item["message"] for item in issues],
+        "report": None if issues else report, "rendered_citations": {} if issues else rendered_citations,
+    }

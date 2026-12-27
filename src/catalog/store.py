@@ -4,7 +4,9 @@ from __future__ import annotations
 import json
 import re
 from collections import defaultdict, deque
+from contextlib import nullcontext
 from copy import deepcopy
+from heapq import nlargest
 from itertools import combinations
 from pathlib import Path
 from threading import RLock
@@ -72,48 +74,106 @@ def _grams(value):
             for index in range(len(span) - n + 1)}
 
 
-def _score(query, terms, names, body=""):
-    query_grams = _grams(query)
-    query_words = set(_LEXICAL.findall(query))
-    best = 0.0
-    for name in names:
-        target = _text(name)
-        if not target:
-            continue
-        if query == target:
-            return 16.0
-        if _has_term(query, target) or (len(target) > 1 and _has_term(target, query)):
-            best = max(best, 8.0 + min(len(query), len(target)) / max(len(query), len(target)))
-        grams = _grams(target)
-        if query_grams and grams:
-            best = max(best, 6 * len(grams & query_grams) / max(len(grams), len(query_grams)))
-        if query_words.intersection(_LEXICAL.findall(target)):
-            best = max(best, 4.0)
-        if target in terms:
-            best = max(best, 7.8)
-        elif any(_has_term(term, target) for term in terms):
-            best = max(best, 7.0)
-    target = _text(body)
-    if _has_term(query, target):
-        best = max(best, 5.0)
-    if any(_has_term(term, target) for term in terms):
-        best = max(best, 3.5)
-    if query_grams:
-        best += 2 * len(query_grams & _grams(target)) / len(query_grams)
-    return best
+def _search_text(value):
+    normalized = _text(value)
+    return normalized, frozenset(_LEXICAL.findall(normalized)), frozenset(_grams(normalized))
 
 
-def _rank(rows, query, terms, top_k, governed_tables=None):
-    ranked = []
-    for entry, names, body in rows:
-        score = _score(query, terms, names, body)
-        if score > 0:
-            ranked.append((score, entry))
-    if governed_tables is None:
-        ranked.sort(key=lambda item: item[0], reverse=True)
-    else:
-        ranked.sort(key=lambda item: (round(item[0], 4), item[1]["table"] in governed_tables), reverse=True)
-    return [dict(deepcopy(entry), score=round(score, 4)) for score, entry in ranked[:max(0, top_k)]]
+def _search_row(entry, names, body, tables):
+    return entry, tuple(_search_text(name) for name in names if name), _search_text(body), tables
+
+
+def _contains(term, words, text):
+    # 先排除没有子串交集的候选，英文单词仍按完整词匹配。
+    return term in text and (not term.isascii() or not _LEXICAL.fullmatch(term) or term in words)
+
+
+class _SearchScoring:
+    def __init__(self, query, terms):
+        self.text, self.words, self.grams = query
+        self.terms = terms
+        self.term_set = frozenset(terms)
+        self.names = {}
+        self.bodies = {}
+
+    def score(self, names, body):
+        best = 0.0
+        for name in names:
+            target = name[0]
+            if target == self.text:
+                return 16.0
+            score = self.names.get(target)
+            if score is None:
+                score = self.names[target] = self.name_score(*name)
+            best = max(best, score)
+        target = body[0]
+        scores = self.bodies.get(target)
+        if scores is None:
+            scores = self.bodies[target] = self.body_scores(*body)
+        base, overlap = scores
+        return max(best, base) + overlap
+
+    def name_score(self, target, words, grams):
+        if (_contains(self.text, words, target)
+                or len(target) > 1 and _contains(target, self.words, self.text)):
+            return 8.0 + min(len(self.text), len(target)) / max(len(self.text), len(target))
+        if target in self.term_set:
+            return 7.8
+        if any(_contains(term, words, target) for term in self.terms):
+            return 7.0
+        overlap = 6 * len(grams & self.grams) / max(len(grams), len(self.grams)) if grams and self.grams else 0.0
+        return max(overlap, 4.0) if not self.words.isdisjoint(words) else overlap
+
+    def body_scores(self, target, words, grams):
+        base = 0.0
+        if _contains(self.text, words, target):
+            base = 5.0
+        elif any(_contains(term, words, target) for term in self.terms):
+            base = 3.5
+        overlap = 2 * len(self.grams & grams) / len(self.grams) if self.grams else 0.0
+        return base, overlap
+
+
+def _index_features(text, words):
+    return {*(("word", word) for word in words), *zip(text, text[1:])}
+
+
+def _search_postings(rows):
+    postings = defaultdict(list)
+    for index, (_, names, body, _) in enumerate(rows):
+        features = set()
+        for text, words, _ in (*names, body):
+            features.update(_index_features(text, words))
+            features.update(text)
+        for key in features:
+            postings[key].append(index)
+    return dict(postings)
+
+
+def _catalog_search_rows(data):
+    rows = defaultdict(list)
+    for name, table in data["tables"].items():
+        tables = frozenset({name})
+        names = [name, table.get("name") or name, *(table.get("source_aliases") or ()),
+                 *(table.get("search_aliases") or ())]
+        rows["table"].append(_search_row({key: value for key, value in table.items() if key != "fields"},
+                                         names, table.get("description") or "", tables))
+        for column, field in table["fields"].items():
+            if field.get("status") == "deprecated" or not field.get("exposed", True):
+                continue
+            names = [column, f"{name}.{column}", field.get("business_name") or column,
+                     *(field.get("short_aliases") or ()), *(field.get("time_aliases") or ())]
+            rows["field"].append(_search_row(field, names, field.get("description") or "", tables))
+            for code, entry in data["values"]["enums"].get(f"{name}.{column}", {}).items():
+                rows["enum"].append(_search_row(dict(entry, table=name, column=column, code=code),
+                                                [code, entry.get("label") or code, *(entry.get("aliases") or ())],
+                                                " ".join(names), tables))
+    for metric in data["metrics"]["metrics"]:
+        identifier = metric["metric_id"]
+        names = [identifier, metric.get("name") or identifier, *(metric.get("aliases") or ())]
+        rows["metric"].append(_search_row(metric, names, metric.get("business_definition") or "",
+                                         _metric_tables(metric, include_source=True)))
+    return dict(rows)
 
 
 def _validate_catalog(data, physical):
@@ -182,6 +242,46 @@ def _metric_tables(metric, *, include_source=False):
     return tables
 
 
+def _join_graph(relations, visible, allowed):
+    graph = defaultdict(dict)
+    for item in relations:
+        source, target = item["from_table"], item["to_table"]
+        if source not in allowed or target not in allowed or not item["join_columns"]:
+            continue
+        pairs = item["join_columns"]
+        left, right = visible[source]["fields"], visible[target]["fields"]
+        interval = item.get("valid_interval")
+        if (any(pair["from_column"] not in left or pair["to_column"] not in right for pair in pairs)
+            or (item.get("time_field") and item["time_field"] not in left)
+            or (interval and any(interval[key] not in right for key in ("valid_from", "valid_to")))):
+            continue
+        edge = item
+        if interval:
+            edge = dict(item, time_table=source, valid_interval_table=target)
+        graph[source].setdefault(target, []).append(edge)
+    for source, neighbors in list(graph.items()):
+        for target, items in list(neighbors.items()):
+            if source not in graph[target]:
+                graph[target][source] = [_reverse_relation(item) for item in items]
+    return graph
+
+
+def _safe_paths(graph, current, target, remaining, visited):
+    if current == target:
+        yield []
+    elif remaining:
+        for neighbor, edges in graph.get(current, {}).items():
+            if neighbor in visited:
+                continue
+            for edge in edges:
+                if (edge.get("fanout_risk") or edge.get("valid_interval")
+                        or edge.get("relation_kind") == "temporal_scd2"
+                        or edge["cardinality"] not in {"N:1", "1:1"}):
+                    continue
+                for tail in _safe_paths(graph, neighbor, target, remaining - 1, visited | {neighbor}):
+                    yield [edge, *tail]
+
+
 def _reverse_relation(item):
     reverse = dict(item, from_table=item["to_table"], to_table=item["from_table"],
                    from_column=item["to_column"], to_column=item["from_column"],
@@ -192,6 +292,8 @@ def _reverse_relation(item):
         reverse["cardinality"] = ":".join(reversed(cardinality.split(":")))
         if reverse["cardinality"].endswith(":N"):
             reverse["fanout_risk"] = True
+        elif cardinality == "1:N" and not item.get("valid_interval"):
+            reverse["fanout_risk"] = False
     return reverse
 
 
@@ -242,46 +344,58 @@ def _metric_predicates(metric, sections=("base_where", "formula", "custom_sql"))
 class CatalogStore:
     """按作用域提供目录视图，目录更新后自动重载。"""
 
-    def __init__(self, catalog_dir=CATALOG_DIR, db_connector=None, scope="all", distractor_tables=None):
+    def __init__(self, catalog_dir=CATALOG_DIR, db_connector=None, scope="all", distractor_tables=None,
+                 distractor_relations=None, distractor_metrics=None):
         self.catalog_dir = Path(catalog_dir)
         self.db_connector = db_connector if db_connector is not None else SQLiteConnector()
         self.scope = scope
         self._check_physical = db_connector is not None or self.catalog_dir.resolve() == CATALOG_DIR.resolve()
         self._distractors = deepcopy(distractor_tables or {})
+        self._distractor_relations = deepcopy(distractor_relations if distractor_relations is not None else [])
+        self._distractor_metrics = deepcopy(distractor_metrics if distractor_metrics is not None else [])
         self._lock = RLock()
         self._signature = None
         self._dates = {}
         self.reload_if_changed()
         self.get_scope_tables()
 
+    def _file_signature(self):
+        files = (*_JSON_FILES.values(), "handbook.md")
+        try:
+            return tuple((stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+                         for stat in ((self.catalog_dir / name).stat() for name in files))
+        except OSError as error:
+            raise ValueError(f"无法读取统一语义目录（{error}）") from error
+
     def reload_if_changed(self):
         """文件变化时加载并校验整套目录，失败时报告出错位置。"""
+        from .editor import catalog_file_lock
+
         with self._lock:
-            files = [*_JSON_FILES.values(), "handbook.md"]
-            try:
-                signature = tuple((stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
-                                  for stat in ((self.catalog_dir / name).stat() for name in files))
-            except OSError as error:
-                raise ValueError(f"无法读取统一语义目录（{error}）") from error
-            if signature == self._signature:
+            if self._file_signature() == self._signature:
                 return False
-            data = {}
-            for key, name in _JSON_FILES.items():
-                try:
-                    data[key] = json.loads((self.catalog_dir / name).read_text(encoding="utf-8"))
-                except (ValueError, OSError) as error:
-                    raise ValueError(f"无法读取目录文件 {name}（{error}）") from error
-            try:
+            lock_path = self.catalog_dir / ".catalog_write.lock"
+            lock_exists = lock_path.exists()
+            lock = catalog_file_lock(self.catalog_dir, read_only=True) if lock_exists else nullcontext()
+            with lock:
+                signature = self._file_signature()
+                data = {}
+                for key, name in _JSON_FILES.items():
+                    try:
+                        data[key] = json.loads((self.catalog_dir / name).read_text(encoding="utf-8"))
+                    except (ValueError, OSError) as error:
+                        raise ValueError(f"无法读取目录文件 {name}（{error}）") from error
                 handbook = (self.catalog_dir / "handbook.md").read_text(encoding="utf-8")
+            if not lock_exists and lock_path.exists():
+                # 首次写入可能在读取期间创建锁。持共享锁重读，避免加载半套版本。
+                return self.reload_if_changed()
+            try:
                 physical = self.db_connector.get_physical_schema() if self._check_physical else None
                 _validate_catalog(data, physical)
                 sensitive = effective_sensitive_columns(data["entities"])
-                entries = data["entities"]["tables"] | {
-                    name: {"table": name, "fields": {}, **entry}
-                    for name, entry in self._distractors.items() if name not in data["entities"]["tables"]
-                }
-                for name, entry in entries.items():
-                    entries[name] = self._visible_table(name, entry, sensitive)
+                self._merge_distractors(data)
+                entries = {name: self._visible_table(name, entry, sensitive)
+                           for name, entry in data["entities"]["tables"].items()}
             except (KeyError, TypeError, AttributeError) as error:
                 raise ValueError(f"统一语义目录结构无效（{error}）") from error
             matches = list(_CHUNKS.finditer(handbook))
@@ -290,12 +404,86 @@ class CatalogStore:
                  "content": handbook[match.end():matches[index + 1].start() if index + 1 < len(matches) else None].strip()}
                 for index, match in enumerate(matches)
             ]
+            data["policy_search_rows"] = [
+                _search_row(item, [item["doc_id"], item["title"]], item["content"], frozenset()) for item in data["chunks"]
+            ]
             data["tables"] = entries
+            data["search_rows"] = _catalog_search_rows(data)
+            data["search_postings"] = {kind: _search_postings(rows) for kind, rows in data["search_rows"].items()}
+            groups = data["policies"].get("synonym_groups", [])
+            data["search_synonyms"] = groups, [tuple(filter(None, map(_text, group))) for group in groups]
+            data["governed_relations"] = {
+                edge[key] for edge in data["relations"]["relations"] for key in ("from_table", "to_table")
+            }
+            data["explicit_sources"] = {
+                name: tuple(filter(None, map(_text, entry["source_aliases"])))
+                for name, entry in entries.items() if entry.get("usage_scope") == "explicit_only"
+            }
             data["metric_index"] = {metric["metric_id"]: metric for metric in data["metrics"]["metrics"]}
             self._data = data
             self._signature = signature
             self._dates.clear()
             return True
+
+    def _merge_distractors(self, data):
+        if not (self._distractors or self._distractor_relations or self._distractor_metrics):
+            return
+        from .editor import _compile_metric, _metric_extra_queries, _sql_references
+
+        if len(self._distractors) > 300:
+            raise ValueError("干扰目录最多允许 300 张表")
+        if not isinstance(self._distractor_relations, list) or not isinstance(self._distractor_metrics, list):
+            raise ValueError("干扰目录的 relations 与 metrics 必须为列表")
+        official = data["entities"]["tables"]
+        if {name.casefold() for name in official}.intersection(name.casefold() for name in self._distractors):
+            raise ValueError("干扰表名与正式目录中的表名冲突")
+        for name, entry in self._distractors.items():
+            if len(entry["fields"]) > 200:
+                raise ValueError(f"单张干扰表最多允许 200 个字段（{name}）")
+        data["official_tables"] = official
+        distractors = {name: deepcopy(entry) for name, entry in self._distractors.items()}
+        for name, entry in distractors.items():
+            _fill_table_defaults(name, entry)
+        data["entities"]["tables"] = official | distractors
+        relations = data["relations"]["relations"]
+        ids = {edge["relation_id"] for edge in relations}
+        for edge in deepcopy(self._distractor_relations):
+            identifier = edge["relation_id"]
+            if identifier in ids:
+                raise ValueError(f"干扰关联编号重复（{identifier}）")
+            ids.add(identifier)
+            edge.setdefault("fanout_note", "")
+            edge.setdefault("fanout_risk", True)
+            edge.setdefault("from_column", None)
+            edge.setdefault("to_column", None)
+            for key, table in (("from_column", edge["from_table"]), ("to_column", edge["to_table"])):
+                if edge[key] and edge[key] not in data["entities"]["tables"][table]["fields"]:
+                    raise ValueError(f"干扰关联 {identifier} 引用了未登记的字段 {table}.{edge[key]}")
+            relations.append(edge)
+        metrics = data["metrics"]["metrics"]
+        candidates = deepcopy(self._distractor_metrics)
+        index = {metric["metric_id"]: metric for metric in [*metrics, *candidates]}
+        if len(index) != len(metrics) + len(candidates):
+            raise ValueError("干扰指标编号与目录中已有的编号重复")
+        for metric in candidates:
+            location = f'干扰指标 {metric["metric_id"]}'
+            if not isinstance(metric.get("name"), str) or not metric["name"].strip():
+                raise ValueError(f"{location}须提供指标名称")
+            declared = _metric_tables(metric, include_source=True)
+            if not declared <= data["entities"]["tables"].keys():
+                raise ValueError(f"{location}引用了未登记的表")
+            sql = _compile_metric(metric, data, index, ())
+            tables, _ = _sql_references(sql, data, location)
+            if metric.get("compiled_sql") and metric["compiled_sql"] != sql:
+                extra_tables, _ = _sql_references(metric["compiled_sql"], data, location)
+                tables.update(extra_tables)
+            for query in _metric_extra_queries(metric, data):
+                extra_tables, _ = _sql_references(query, data, location)
+                tables.update(extra_tables)
+            metric.update(compiled_sql=sql, sql_tables=sorted(tables))
+            metric.setdefault("primary_tables", sorted(tables))
+            metrics.append(metric)
+        _validate_catalog(data, None)
 
     @staticmethod
     def _visible_table(name, entry, sensitive):
@@ -331,8 +519,7 @@ class CatalogStore:
         tables = self._data["entities"]["scopes"].get(name)
         if tables is None:
             raise ValueError(f"目录中不存在作用域 {name}")
-        return list(dict.fromkeys([*tables, *(name for name in self._distractors
-                                             if name not in self._data["entities"]["tables"])]))
+        return list(dict.fromkeys([*tables, *self._distractors]))
 
     def get_table(self, table_name):
         return deepcopy(self._data["tables"].get(table_name)) if table_name in self.get_scope_tables() else None
@@ -341,9 +528,10 @@ class CatalogStore:
         return [deepcopy(self._data["tables"][name]) for name in self.get_scope_tables(scope)]
 
     def get_field(self, table_name, column_name):
-        table = self.get_table(table_name)
-        field = table["fields"].get(column_name) if table else None
-        official = self._data["entities"]["tables"].get(table_name)
+        if table_name not in self.get_scope_tables():
+            return None
+        field = deepcopy(self._data["tables"][table_name]["fields"].get(column_name))
+        official = self._data.get("official_tables", self._data["entities"]["tables"]).get(table_name)
         if field is not None and official is not None and "table" not in official["fields"].get(column_name, {}):
             # 正式字段的单项读取沿用原记录形态，表视图和干扰字段提供完整定位信息。
             field.pop("table", None)
@@ -365,7 +553,7 @@ class CatalogStore:
                 time_columns = {}
                 roles = self._data["policies"].get("latest_date_roles")
                 for name in tables:
-                    entry = self._data["entities"]["tables"].get(name)
+                    entry = self._data.get("official_tables", self._data["entities"]["tables"]).get(name)
                     if entry is None:
                         continue
                     if not entry.get("default_time_field") and any(
@@ -431,74 +619,73 @@ class CatalogStore:
                 "table_and_time_terms": table_and_time_terms, "synonym_groups": synonym_groups}
 
     def _synonyms(self, query):
-        return tuple(dict.fromkeys(
-            term for group in self._data["policies"].get("synonym_groups", [])
-            if any(_has_term(_text(alias), query) for alias in group)
-            for term in map(_text, group) if term
-        ))
+        source, normalized = self._data["search_synonyms"]
+        groups = self._data["policies"].get("synonym_groups", [])
+        if groups is not source:
+            normalized = [tuple(filter(None, map(_text, group))) for group in groups]
+        return tuple(dict.fromkeys(term for group in normalized
+                                   if any(_has_term(alias, query) for alias in group) for term in group))
+
+    def implicit_source_penalties(self, query):
+        normalized = _text(query)
+        return {name for name, aliases in self._data["explicit_sources"].items()
+                if not any(_has_term(alias, normalized) for alias in aliases)}
 
     def search(self, query, types=("table", "field", "metric", "enum"), top_k=8, scope=None):
         """融合名称、别名、同义词与中文二元组、三元组检索目录。"""
-        allowed = self.get_scope_tables(scope)
-        tables = self._data["tables"]
-        query = _text(query)
+        with self._lock:
+            allowed = set(self.get_scope_tables(scope))
+            data = self._data
+            penalized = self.implicit_source_penalties(query)
+            query = _search_text(query)
+            terms = self._synonyms(query[0])
         results = {kind: [] for kind in ("tables", "fields", "metrics", "enums")}
-        if not query:
+        if not query[0]:
             return results
-        terms = self._synonyms(query)
-        rows = defaultdict(list)
-        metrics = self.list_metrics(scope) if any(kind in types for kind in ("table", "field", "metric")) else []
-        governed_tables = {table for metric in metrics for table in _metric_tables(metric, include_source=True)}
-        governed_tables.update(edge[key] for edge in self._data["relations"]["relations"]
-                               for key in ("from_table", "to_table"))
-        for name in allowed:
-            table = tables[name]
-            table_names = [name, table.get("name", ""), *table.get("source_aliases", []), *table.get("search_aliases", [])]
-            rows["table"].append(({key: value for key, value in table.items() if key != "fields"},
-                                  table_names, table.get("description", "")))
-            for column, field in table["fields"].items():
-                if field.get("status") == "deprecated" or not field.get("exposed", True):
+        scoring = _SearchScoring(query, terms)
+        governed = data["governed_relations"] | {
+            table for _, _, _, tables in data["search_rows"].get("metric", ()) if tables <= allowed for table in tables
+        }
+        features = _index_features(*query[:2])
+        if len(query[0]) == 1:
+            features.add(query[0])
+        for term in terms:
+            if len(term) == 1:
+                features.add(term)
+            else:
+                features.update(_index_features(term, _LEXICAL.findall(term)))
+
+        def rankable(kind):
+            rows = data["search_rows"].get(kind, ())
+            postings = data["search_postings"].get(kind, {})
+            candidates = set().union(*(postings[key] for key in features if key in postings))
+            for index in candidates:
+                entry, names, body, tables = rows[index]
+                if not tables <= allowed:
                     continue
-                names = [column, f"{name}.{column}", field.get("business_name", ""),
-                         *field.get("short_aliases", []), *field.get("time_aliases", [])]
-                rows["field"].append((dict(field, table=name), names, field.get("description", "")))
-                for code, entry in self._data["values"]["enums"].get(f"{name}.{column}", {}).items():
-                    rows["enum"].append((dict(entry, table=name, column=column, code=code),
-                                         [code, entry["label"], *entry["aliases"]], " ".join(names)))
-        if "metric" in types:
-            rows["metric"] = [(metric, [metric["metric_id"], metric["name"], *metric.get("aliases", [])],
-                               metric.get("business_definition", "")) for metric in metrics]
+                score = scoring.score(names, body)
+                if score > 0:
+                    preferred = kind in {"table", "field"} and entry["table"] in governed
+                    yield tables.isdisjoint(penalized), round(score, 4), preferred, -index, entry
+
         for kind in types:
             if kind + "s" in results:
-                governance = governed_tables if kind in ("table", "field") else None
-                results[kind + "s"] = _rank(rows[kind], query, terms, top_k, governance)
+                ranked = nlargest(max(0, top_k), rankable(kind), key=lambda item: item[:4])
+                results[kind + "s"] = [dict(deepcopy(entry), score=score) for _, score, _, _, entry in ranked]
         return results
 
-    def find_join_paths(self, tables, max_hops=3, scope=None):
+    def find_join_paths(self, tables, max_hops=3, scope=None, *, safe_only=False):
         """对每对输入表返回最短的已登记连接路径。"""
         allowed = set(self.get_scope_tables(scope))
         relations = self._data["relations"]["relations"]
         visible = self._data["tables"]
-        graph = defaultdict(dict)
-        for item in relations:
-            source, target = item["from_table"], item["to_table"]
-            if source not in allowed or target not in allowed or not item["join_columns"]:
-                continue
-            pairs = item["join_columns"]
-            left, right = visible[source]["fields"], visible[target]["fields"]
-            interval = item.get("valid_interval")
-            if (any(pair["from_column"] not in left or pair["to_column"] not in right for pair in pairs)
-                or (item.get("time_field") and item["time_field"] not in left)
-                or (interval and any(interval[key] not in right for key in ("valid_from", "valid_to")))):
-                continue
-            edge = item
-            if interval:
-                edge = dict(item, time_table=source, valid_interval_table=target)
-            graph[source].setdefault(target, []).append(edge)
-        for source, neighbors in list(graph.items()):
-            for target, items in list(neighbors.items()):
-                if source not in graph[target]:
-                    graph[target][source] = [_reverse_relation(item) for item in items]
+        graph = _join_graph(relations, visible, allowed)
+        if safe_only:
+            return deepcopy([
+                {"from_table": source, "to_table": target, "steps": steps}
+                for source, target in combinations(dict.fromkeys(tables), 2)
+                for steps in _safe_paths(graph, source, target, max_hops, {source})
+            ])
         paths = []
         for source, target in combinations(dict.fromkeys(tables), 2):
             if source not in allowed or target not in allowed:
@@ -622,11 +809,15 @@ class CatalogStore:
 
     def search_policy_docs(self, query, top_k=4):
         self.reload_if_changed()
-        query = _text(query)
-        if not query:
+        query = _search_text(query)
+        if not query[0]:
             return []
-        return _rank(((item, [item["doc_id"], item["title"]], item["content"]) for item in self._data["chunks"]),
-                     query, self._synonyms(query), top_k)
+        scoring = _SearchScoring(query, self._synonyms(query[0]))
+        ranked = [(scoring.score(names, body), item)
+                  for item, names, body, _ in self._data["policy_search_rows"]]
+        ranked.sort(key=lambda hit: hit[0], reverse=True)
+        return [dict(item, score=round(score, 4)) for score, item in ranked[:max(0, top_k)] if score > 0]
+
 
 
 _METRIC_TEXT_LABELS = {"name": "名称", "aliases": "别名", "business_definition": "业务定义"}

@@ -80,6 +80,8 @@ class _DistractorCatalog(CatalogStore):
 def _validate_tables(tables):
     if not isinstance(tables, dict):
         raise ValueError("干扰目录的 tables 必须是按表名组织的对象")
+    if len(tables) > 300:
+        raise ValueError("干扰目录最多允许 300 张表")
     validated = {}
     names = set()
     for name, entry in tables.items():
@@ -93,6 +95,8 @@ def _validate_tables(tables):
         fields = entry.get("fields")
         if not isinstance(fields, dict):
             raise ValueError(f"干扰表的 fields 必须为对象（{name}）")
+        if len(fields) > 200:
+            raise ValueError(f"单张干扰表最多允许 200 个字段（{name}）")
         for column, field in fields.items():
             if not isinstance(column, str) or not column.strip() or not isinstance(field, dict):
                 raise ValueError(f"干扰字段须使用非空字段名和对象结构（{name}）")
@@ -128,7 +132,7 @@ def _validate_tables(tables):
                     raise ValueError(f"干扰目录的 {key} 必须为文本列表（{name}）")
         # 只接收检索使用的元数据，避免外部目录携带其他目录配置。
         validated[name] = {
-            **{key: entry[key] for key in ("name", "description", "search_aliases", "source_aliases") if key in entry},
+            **{key: entry[key] for key in ("name", "description", "search_aliases", "source_aliases", "usage_scope", "notes", "latest_data_date") if key in entry},
             "primary_key": [key for key in primary if key in fields],
             "default_time_field": default_time if default_time and default_time in fields else None,
             "fields": {
@@ -152,17 +156,26 @@ def _unique_members(pairs):
     return members
 
 
-def load_distractor_catalog(path: Path) -> dict:
-    """加载外部 JSON，返回可直接传入 CatalogStore 的表映射。"""
+def load_distractor_catalog(path: Path, *, include_metadata=False, catalog_dir=CATALOG_DIR) -> dict:
+    """读取表映射。有附加元数据或显式请求时，返回含表、关系和指标的载荷。"""
     try:
         payload = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=_unique_members)
     except (OSError, UnicodeError, json.JSONDecodeError, RecursionError):
         raise ValueError("无法读取干扰目录，请提供有效的 UTF-8 JSON 文件") from None
     tables = payload.get("tables") if isinstance(payload, dict) else None
     validated = _validate_tables(tables)
-    # 文件加载接口继续保留稀疏表头，目录视图会补齐表头默认值。
-    return {name: {key: value for key, value in table.items() if key in tables[name]}
-            for name, table in validated.items()}
+    relations = payload.get("relations", [])
+    metrics = payload.get("metrics", [])
+    if not isinstance(relations, list) or not isinstance(metrics, list):
+        raise ValueError("干扰目录的 relations 与 metrics 必须为列表")
+    if "relations" in payload or "metrics" in payload:
+        CatalogStore(catalog_dir, distractor_tables=validated, distractor_relations=relations, distractor_metrics=metrics)
+    # 维持表加载接口的稀疏表头。
+    result = {name: {key: value for key, value in table.items() if key in tables[name]}
+              for name, table in validated.items()}
+    if include_metadata or "relations" in payload or "metrics" in payload:
+        return {"tables": result, "relations": relations, "metrics": metrics}
+    return result
 
 
 def physical_tables(sql):
@@ -222,14 +235,15 @@ def _require_distinct_tables(catalog, distractors):
 
 def evaluate_table_retrieval_robustness(
     questions: list[dict], *, scope: str = "phase1", distractor_tables: dict,
-    top_k: int = 5, catalog_dir=CATALOG_DIR,
+    top_k: int = 5, catalog_dir=CATALOG_DIR, distractor_relations=None, distractor_metrics=None,
 ) -> dict:
     if type(top_k) is not int or top_k < 1:
         raise ValueError("检索条数必须为正整数")
     distractors = _validate_tables(distractor_tables)
     baseline = CatalogStore(catalog_dir, scope=scope)
     _require_distinct_tables(baseline, distractors)
-    merged = CatalogStore(catalog_dir, scope=scope, distractor_tables=distractors)
+    merged = CatalogStore(catalog_dir, scope=scope, distractor_tables=distractors,
+                          distractor_relations=distractor_relations, distractor_metrics=distractor_metrics)
     distractor_names = {name.casefold() for name in distractors}
     summaries = []
     for question in questions:
@@ -380,7 +394,7 @@ def _score_e2e_question(question, runner, catalog, as_of, cancel, distractor_nam
 def evaluate_distractor_end_to_end(
     questions, *, scope="phase1", distractor_tables, db_path=DB_PATH, catalog_dir=CATALOG_DIR,
     as_of=DEFAULT_AS_OF, concurrency=4, query_runner=None, baseline_accuracy=None,
-    cancel_event=None, progress_callback=None,
+    cancel_event=None, progress_callback=None, distractor_relations=None, distractor_metrics=None,
 ) -> dict:
     """仅在临时副本库建空表，返回公开题集的数值评分与用表诊断。"""
     _validate_e2e_options(scope, concurrency, baseline_accuracy, query_runner)
@@ -388,6 +402,9 @@ def evaluate_distractor_end_to_end(
     questions = _sql_questions(questions)
     baseline = CatalogStore(catalog_dir, db_connector=SQLiteConnector(db_path), scope=scope)
     _require_distinct_tables(baseline, distractors)
+    if distractor_relations is not None or distractor_metrics is not None:
+        CatalogStore(catalog_dir, db_connector=baseline.db_connector, scope=scope, distractor_tables=distractors,
+                     distractor_relations=distractor_relations, distractor_metrics=distractor_metrics)
     runner = query_runner if query_runner is not None else _load_query_runner()
     cancel = cancel_event if cancel_event is not None else Event()
     total = len(questions) * (2 if baseline_accuracy is None else 1)
@@ -428,7 +445,8 @@ def evaluate_distractor_end_to_end(
         _create_test_db(db_path, test_db, distractors)
         names = {name.casefold() for name in distractors}
         merged = _DistractorCatalog(catalog_dir, db_connector=_DistractorConnector(test_db, names),
-                                    scope=scope, distractor_tables=distractors)
+                                    scope=scope, distractor_tables=distractors,
+                                    distractor_relations=distractor_relations, distractor_metrics=distractor_metrics)
         rows = run_round(merged, names)
     if cancel.is_set():
         return {"cancelled": True}

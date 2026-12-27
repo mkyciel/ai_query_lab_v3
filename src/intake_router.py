@@ -301,8 +301,10 @@ def _candidate_digest(question, catalog, scope, guard):
     found = catalog.search(question, types=("metric", "table", "field", "enum"), top_k=10, scope=scope)
     metric_tables = {table for metric in found["metrics"][:3]
                      for table in (*(metric.get("primary_tables") or ()), metric.get("source_table")) if table}
+    penalized = catalog.implicit_source_penalties(question)
     for section in ("tables", "fields"):
-        found[section].sort(key=lambda item: (round(item["score"], 4), item["table"] in metric_tables), reverse=True)
+        found[section].sort(key=lambda item: (item["table"] not in penalized, round(item["score"], 4),
+                                               item["table"] in metric_tables), reverse=True)
     keys = {
         "metrics": ("metric_id", "name", "aliases", "primary_tables", "default_time_field"),
         "tables": ("table", "name", "source_aliases", "default_time_field"),
@@ -394,6 +396,8 @@ def _metric_match(item, question, metrics, catalog):
         return None, "unmapped"
     if selected.get("answer_type") == "scalar_rate":
         clause = _local_text(raw, question)
+        if not _term(raw, question) and len(_CLAUSE_BREAK.split(question.rstrip("。？！?!"))) == 1:
+            clause = question
         remainder = _mask_spans(clause, _metric_name_spans(clause, [selected]))
         if re.search(r"(?:多少|几)\s*[个笔人户条张件次期]", remainder):
             return None, "unmapped"
@@ -802,6 +806,8 @@ def _map_dimensions(checklist, catalog, fields, primary_metric, question):
         _qualified(field) for field in fields if field["table"] == main_table
     })
     reachable = _reachable_metric_tables(checklist["metrics"], catalog) if not source else set()
+    penalized = catalog.implicit_source_penalties(question) - {main_table}
+    fields = [field for field in fields if field["table"] not in penalized]
     reachable_fields = [field for field in fields if field["table"] in reachable] if reachable else fields
     allow_unreachable_fallback = not catalog._data["relations"]["relations"]
     checklist["filters"] = [
@@ -810,12 +816,14 @@ def _map_dimensions(checklist, catalog, fields, primary_metric, question):
                     for condition in checklist["exists_conditions"])
     ]
     temporal = catalog._data["policies"].get("temporal_point_policy", {})
-    historical_question = _patterns(temporal, "request_pattern", question)
     for section in ("group_by", "filters"):
         for item in checklist[section]:
             raw = item.get("raw_text") or ""
             time_group = section == "group_by" and item.get("grain") in {"month", "quarter", "year"}
-            historical_group = section == "group_by" and (item.get("point_in_time") or historical_question)
+            historical_group = section == "group_by" and (
+                item.get("point_in_time") or item.get("point_in_time") in (None, "")
+                and _patterns(temporal, "request_pattern", question)
+            )
             field_pool = fields if time_group or historical_group else reachable_fields
             if time_group and (month_field := _explicit_month_group(item, question, fields)):
                 item.update(field=_qualified(month_field), match="alias")
@@ -834,6 +842,7 @@ def _map_dimensions(checklist, catalog, fields, primary_metric, question):
                     if history:
                         field, match = _group_field_match(raw, item.get("field"), [
                             candidate for candidate in fields if candidate["table"] in history
+                            and candidate.get("semantic_role") == "history_attr"
                         ], catalog, preferred)
                     if field and not item.get("point_in_time"):
                         events = {f'{edge["from_table"]}.{edge["time_field"]}' for edge in relations
@@ -1727,7 +1736,7 @@ def _semantic_rejection(question, checklist, guard, rules, resolved):
     return None
 
 
-def _route(checklist, metric, fields, catalog, question):
+def _route(checklist, metric, fields, catalog, question, as_of=DEFAULT_AS_OF):
     if checklist_verification_notices(checklist) or checklist.get("time_from_model"):
         return "tool_loop", "查询清单或时间范围仍需核对，已转入工具循环。"
     if any(item.get("time_mode") != "as_of_snapshot"
@@ -1741,15 +1750,20 @@ def _route(checklist, metric, fields, catalog, question):
         return "tool_loop", "指定的数据来源与指标默认来源不同。"
     if any(checklist[section] for section in ("exists_conditions", "aggregate_conditions", "derived_calcs", "sort_limit")):
         return "tool_loop", "查询包含存在性条件、聚合筛选、派生计算或排序要求。"
-    direct = _direct_fields(metric, fields)
-    temporal = catalog._data["policies"].get("temporal_point_policy", {})
     for item in checklist["group_by"] + checklist["filters"]:
-        if item.get("point_in_time") or item["field"] not in direct or item["match"] not in _EXACT:
+        if item.get("point_in_time") or not item.get("field") or item["match"] not in _EXACT:
             return "tool_loop", "分组或筛选需要进一步确认字段、关联路径或历史时点。"
-    if checklist["group_by"] and _patterns(temporal, "request_pattern", question):
-        return "tool_loop", "分组涉及历史时点，需要核对关联有效期。"
     if checklist["unmapped_terms"]:
         return "tool_loop", "查询清单中仍有待映射的用词。"
+    if __package__:
+        from .engine.direct_compiler import DirectCompilationError, compile_direct_metric
+    else:
+        from engine.direct_compiler import DirectCompilationError, compile_direct_metric
+    try:
+        executable = execution_checklist(checklist, catalog, question, as_of, direct=True)
+        compile_direct_metric(executable, catalog, as_of=as_of)
+    except DirectCompilationError as error:
+        return "tool_loop", f"直算无法消费当前查询清单。{error}"
     return "direct_metric", "标准指标、数据来源、分组与筛选均符合直算条件。"
 
 
@@ -1999,5 +2013,5 @@ def analyze_and_route(
         })
     if checklist["policy_questions"]:
         checklist["intent"] = "hybrid_query"
-    route, reason = _route(checklist, primary_metric, fields, catalog, question)
+    route, reason = _route(checklist, primary_metric, fields, catalog, question, as_of)
     return result(route, reason)

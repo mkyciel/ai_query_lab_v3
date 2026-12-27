@@ -1,0 +1,574 @@
+"""查询链路定义、执行时记录与按需读取技术详情。"""
+from __future__ import annotations
+
+import inspect
+import json
+import math
+import re
+import sqlite3
+from collections import Counter, OrderedDict
+from contextlib import closing
+from copy import deepcopy
+from pathlib import Path
+from threading import RLock
+from time import monotonic
+from uuid import uuid4
+
+if __package__ == "src":
+    from .engine import tool_loop
+    from .llm_audit import _redact, _request_secrets
+    from .model_config import load_config
+    from .security_policy import effective_sensitive_columns
+else:
+    from engine import tool_loop
+    from llm_audit import _redact, _request_secrets
+    from model_config import load_config
+    from security_policy import effective_sensitive_columns
+
+
+FLOW_DEFINITION_VERSION = "2.0"
+QUESTION_TIMEOUT_SECONDS = 35
+INTAKE_RETRY_LIMIT = 1
+SUPPLEMENT_LIMIT = 1
+SEMANTIC_REVIEW_LIMIT = 1
+FALLBACK_REWRITE_LIMIT = 1
+FALLBACK_TIMEOUT_SECONDS = 8
+ATTRIBUTION_MAX_ROUNDS = 8
+ATTRIBUTION_MAX_TOKENS = 50_000
+ATTRIBUTION_SOFT_TIMEOUT_SECONDS = 45
+ATTRIBUTION_TIMEOUT_SECONDS = 55
+ATTRIBUTION_VERIFY_RETRIES = 1
+TRACE_FIELD_MAX_BYTES = 4_000
+TRACE_MAX_BYTES = 100_000
+TRACE_HISTORY_LIMIT = 200
+
+_ENDS = {
+    "verified": "已核实", "no_data": "暂无数据", "unverified": "答案未核实",
+    "clarify": "等你确认", "rejected": "已拒答", "error": "查询失败",
+}
+_LANES = {
+    "prepare": "接收与准备", "intake": "理解问题并选路", "direct": "标准指标直算",
+    "loop": "模型工具循环", "policy": "制度问答", "attribution": "波动归因",
+    "presentation": "整理结果",
+}
+# 编号、名称、执行者、分区、作用、输入、输出、判断规则。
+_NODES = (
+    ("ask", "接收提问", "程序", "prepare", "记录问句、观测日、范围并计时", "用户问句", "开始时间、单题时限",
+     "单题最长 {question_seconds} 秒。"),
+    ("time", "识别时间说法", "程序", "prepare", "将时间说法换算成起止日期", "用户问句", "已识别区间、未识别说法",
+     "未识别的时间交给模型处理，答案不能标为已核实。"),
+    ("guard", "安全硬规则", "程序", "prepare", "在调用模型前执行硬性安全检查", "用户问句", "安全规则命中情况",
+     "命中硬性规则则拒答，其余继续。"),
+    ("split", "拆成查询清单", "模型", "intake", "提取问句中的逐项要求", "提示词、目录候选", "查询清单",
+     "格式错误可重试 {intake_retries} 次，仍失败则清单为空。"),
+    ("map", "对应到目录", "程序", "intake", "匹配标准指标、字段、取值和统计时间", "查询清单", "映射清单及匹配程度",
+     "逐项标记明确、推测、未匹配或有歧义。"),
+    ("recheck", "安全复查", "程序", "intake", "按清单复查敏感信息和未来预测", "映射清单", "放行、歧义或拒答理由",
+     "触及安全规则时拒答，已有歧义时直接进入歧义判断。"),
+    ("omit", "漏列检查", "程序", "intake", "检查问句中尚未覆盖的要求", "问句、查询清单", "遗漏要求",
+     "允许补拆 {supplements} 次，补拆后仍有遗漏则不走直算。"),
+    ("supp", "补拆一次", "模型", "intake", "补充清单中的遗漏项", "遗漏要求", "补充项",
+     "最多补拆 {supplements} 次，返回目录映射。"),
+    ("ambig", "判断有没有歧义", "程序", "intake", "决定是否需要用户确认口径或时间", "候选项、问句依据", "歧义及澄清选项",
+     "有待用户决断的歧义时先反问。"),
+    ("route", "选择执行路径", "程序", "intake", "逐项检查直算条件并选择路径", "查询清单", "路径及选择理由",
+     "复合题并行执行数据路径和制度检索。"),
+    ("compile", "生成标准 SQL", "程序", "direct", "按指标目录编译标准查询", "清单、指标卡", "只读 SQL",
+     "无法编译则转工具循环。"),
+    ("exec", "只读执行", "程序", "direct", "执行标准查询", "SQL", "结果、耗时", "执行失败则转工具循环。"),
+    ("dcheck", "直算核对", "程序", "direct", "对照清单和指标口径核对执行结果", "SQL、清单、结果", "逐条核对结论",
+     "核对不通过则转工具循环。"),
+    ("decide", "决定下一步", "模型", "loop", "决定查资料、试跑或提交", "对话及工具历史", "下一步操作",
+     "主循环最多 {main_rounds} 轮，累计 {main_tokens} Token，软超时 {main_soft_seconds:g} 秒。"),
+    ("tool", "查资料和试跑", "程序", "loop", "执行本轮全部资料和试跑工具", "工具名、参数", "各工具结果及耗时",
+     "报错反馈给模型，敏感查询直接拒答。同一轮并行工具记一次。"),
+    ("submit", "提交并执行 SQL", "程序", "loop", "执行准备交付的模型查询", "SQL", "结果或执行错误",
+     "失败时退回模型修正。"),
+    ("verify", "交付前核对", "程序", "loop", "核对 SQL、清单与结果", "SQL、清单、结果", "V0～V7 核对结论",
+     "最多退回 {verify_retries} 次。程序无法判断时可发起语义复核。"),
+    ("review", "语义复核", "模型", "loop", "复核程序无法判定的条件", "未确认的条件", "语义复核结果",
+     "每题最多 {semantic_reviews} 次。"),
+    ("fallback", "兜底作答", "程序，必要时模型", "loop", "整理可用结果或限时重写", "试跑、核对记录", "采用的数据及原因",
+     "没有可用试跑时可在 {fallback_seconds} 秒内重写 {fallback_rewrites} 次，结果标明未核实。"),
+    ("psearch", "检索制度手册", "程序", "policy", "查找相关手册章节", "制度子问题", "章节及匹配度",
+     "无相关章节时如实说明。"),
+    ("pread", "解读制度", "模型", "policy", "依据手册作答并标出处", "检索章节、复合题查数结果", "制度回答和引文",
+     "复合题等待查数完成后解读，剔除无法定位的引文。"),
+    ("attr_ctx", "归因拆解与算表", "程序", "attribution", "展开指标依赖，选择安全维度并计算变化", "指标、期间、目录", "拆解树及变化表",
+     "按指标类型选择计算方法，屏蔽敏感和废弃字段。"),
+    ("attr_decide", "归因研判", "模型", "attribution", "选择追查方向并提交结构化证据位置", "归因算表及试跑历史", "报告草稿与引用",
+     "最多 {attribution_rounds} 轮，累计 {attribution_tokens} Token，软超时 {attribution_soft_seconds} 秒，单题上限 {attribution_seconds} 秒。"),
+    ("attr_verify", "归因证据核对", "程序", "attribution", "核查来源、填充数字和校验数据边界", "草稿、归因算表、试跑证据", "核对结果与归因报告",
+     "最多退回 {attribution_verify_retries} 次，依据真实执行结果填充数字。"),
+    ("present", "整理结果", "程序", "presentation", "统一格式并呈现查询条件和最终状态", "原始结果、核对记录", "回答和状态",
+     "依据执行结果与核对结论决定最终状态。"),
+)
+
+
+def _edge(source, target, condition, suffix="", *, style="normal", parallel=None):
+    return {
+        "id": f"{source}_to_{target}{suffix}", "from": source, "to": target,
+        "condition": condition, "style": style, "parallel": parallel,
+    }
+
+
+# 并行条件由执行方在记录时声明，路径上的普通边可用于任意分支。
+EDGES = (
+    _edge("ask", "time", "已接收提问"), _edge("time", "guard", "提取时间完成"),
+    _edge("guard", "split", "安全硬规则放行"), _edge("split", "split", "格式错误，重试", style="return"),
+    _edge("split", "map", "取得清单或用空清单继续"), _edge("map", "recheck", "目录映射完成"),
+    _edge("recheck", "omit", "安全复查放行"), _edge("recheck", "ambig", "已发现歧义"),
+    _edge("omit", "supp", "存在遗漏且可补拆", style="return"), _edge("supp", "map", "重新映射"),
+    _edge("omit", "ambig", "漏列检查结束"), _edge("ambig", "route", "可继续执行"),
+    _edge("ambig", "present", "需要用户确认"),
+    _edge("route", "compile", "标准指标直算", parallel="data"),
+    _edge("route", "decide", "需要使用模型工具", parallel="data"),
+    _edge("route", "psearch", "需要检索制度，复合题并行查数", parallel="policy"),
+    _edge("route", "attr_ctx", "需要波动归因", parallel="data"),
+    _edge("compile", "exec", "生成标准查询"), _edge("exec", "dcheck", "标准查询执行成功"),
+    *(_edge(node, "decide", "直算不支持、执行失败或核对未通过", style="fallback")
+      for node in ("compile", "exec", "dcheck")),
+    _edge("decide", "tool", "执行一批工具"), _edge("tool", "decide", "返回本轮工具结果"),
+    _edge("decide", "submit", "模型提交 SQL"), _edge("submit", "verify", "查询执行成功"),
+    _edge("submit", "decide", "查询执行失败", style="return"),
+    _edge("verify", "review", "程序无法判断"), _edge("review", "verify", "合并语义复核结果"),
+    _edge("verify", "decide", "退回修正", style="return"),
+    _edge("verify", "fallback", "退回预算用完", style="fallback"),
+    _edge("decide", "fallback", "工具循环预算用完", style="fallback"),
+    _edge("psearch", "pread", "检索已完成；复合题的数据路径也已完成"),
+    _edge("psearch", "present", "未找到相关章节"),
+    _edge("attr_ctx", "attr_decide", "算表完成"), _edge("attr_ctx", "present", "归因取数失败或无数据"),
+    _edge("attr_decide", "attr_decide", "继续试跑或交叉下钻"),
+    _edge("attr_decide", "tool", "继续试跑或查询归因资料"),
+    _edge("tool", "attr_decide", "返回归因所需的工具结果"),
+    _edge("attr_decide", "attr_verify", "提交归因报告"),
+    _edge("attr_decide", "fallback", "归因循环预算用完", style="fallback"),
+    _edge("attr_verify", "attr_decide", "证据核对退回", style="return"),
+    *(_edge(node, "present", condition)
+      for node, condition in (("dcheck", "直算已核对"), ("verify", "交付核对通过"),
+                              ("fallback", "兜底完成"), ("pread", "制度解读完成"),
+                              ("attr_verify", "归因核对完成"))),
+    *(_edge(node, "pread", "复合题的数据路径结束，制度检索完成后解读", parallel="join")
+      for node in ("dcheck", "verify", "fallback", "attr_verify")),
+    *(_edge(node, "present", "触及敏感数据，立即拒答", "_rejected", style="reject")
+      for node, *_ in _NODES if node != "present"),
+    *(_edge("present", end, label) for end, label in _ENDS.items()),
+)
+_EDGE_INDEX = {edge["id"]: edge for edge in EDGES}
+_TRANSITIONS = {(edge["from"], edge["to"]) for edge in EDGES}
+_NODE_IDS = frozenset(node[0] for node in _NODES)
+_INCOMPLETE = "链路记录不完整"
+_TRUNCATED = "…（已截断，完整内容见技术详情）"
+_MASK = "********"
+_TRACE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+_CREDENTIAL = re.compile(
+    r"""(?ix)\b(password|passwd|(?:client[_-]?)?secret|(?:x[_-]?)?api[_-]?key|
+             access[_-]?token|refresh[_-]?token|authorization)\b["']?\s*[:=] *"""
+    r"""(?:bearer\s+)?(?:"[^"]*"|'[^']*'|[^\s,;}`]+)"""
+)
+_KEY_TOKEN = re.compile(r"(?i)\b(?:sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9_]{12,}|AKIA[A-Z0-9]{16})\b")
+_EXTRA_SECRET_KEYS = frozenset({"password", "passwd", "secret", "client_secret", "refresh_token", "token"})
+_DATA_END_NODES = frozenset(edge["from"] for edge in EDGES if edge["parallel"] == "join")
+
+
+def get_flow_definition() -> dict:
+    """返回图、节点规则与当前预算的独立快照。"""
+    defaults = inspect.signature(tool_loop.run_tool_loop).parameters
+    budgets = {
+        "question_seconds": QUESTION_TIMEOUT_SECONDS, "intake_retries": INTAKE_RETRY_LIMIT,
+        "supplements": SUPPLEMENT_LIMIT, "main_rounds": defaults["max_main_steps"].default,
+        "main_tokens": tool_loop._MAX_TOTAL_TOKENS, "main_soft_seconds": defaults["soft_timeout_sec"].default,
+        "verify_retries": defaults["max_verify_retries"].default, "semantic_reviews": SEMANTIC_REVIEW_LIMIT,
+        "fallback_rewrites": FALLBACK_REWRITE_LIMIT, "fallback_seconds": FALLBACK_TIMEOUT_SECONDS,
+        "attribution_rounds": ATTRIBUTION_MAX_ROUNDS, "attribution_tokens": ATTRIBUTION_MAX_TOKENS,
+        "attribution_soft_seconds": ATTRIBUTION_SOFT_TIMEOUT_SECONDS, "attribution_seconds": ATTRIBUTION_TIMEOUT_SECONDS,
+        "attribution_verify_retries": ATTRIBUTION_VERIFY_RETRIES,
+    }
+    nodes, counts = [], Counter()
+    for identifier, name, actor, lane, purpose, inputs, outputs, rule in _NODES:
+        nodes.append({"id": identifier, "name": name, "actor": actor, "swimlane": lane,
+                      "purpose": purpose, "input": inputs, "output": outputs, "rule": rule.format(**budgets),
+                      "x": 40 + 240 * list(_LANES).index(lane), "y": 60 + counts[lane] * 88})
+        counts[lane] += 1
+    return {
+        "version": FLOW_DEFINITION_VERSION, "definition_version": FLOW_DEFINITION_VERSION, "nodes": nodes,
+        "swimlanes": [{"id": key, "name": name} for key, name in _LANES.items()],
+        "end_states": [{"id": key, "name": name, "x": 40 + 240 * len(_LANES), "y": 60 + index * 88}
+                       for index, (key, name) in enumerate(_ENDS.items())],
+        "edges": deepcopy(list(EDGES)), "budgets": budgets,
+    }
+
+
+def _json_bytes(value, *, ascii_only=False):
+    return json.dumps(value, ensure_ascii=ascii_only, allow_nan=False).encode("utf-8")
+
+
+def _clip(text, limit=TRACE_FIELD_MAX_BYTES):
+    suffix = _TRUNCATED.encode("utf-8")
+    return text.encode("utf-8")[:limit - len(suffix)].decode("utf-8", errors="ignore") + _TRUNCATED
+
+
+def _summary(value):
+    if isinstance(value, str):
+        if len(value.encode("utf-8")) > TRACE_FIELD_MAX_BYTES:
+            return _clip(value)
+    elif len(_json_bytes(value)) > TRACE_FIELD_MAX_BYTES:
+        if isinstance(value, list):
+            marker = {"rule": _TRUNCATED} if value and isinstance(value[0], dict) else _TRUNCATED
+            retained_items = []
+            used = len(_json_bytes([marker]))
+            for item in value:
+                size = len(_json_bytes(item)) + 2
+                if used + size > TRACE_FIELD_MAX_BYTES:
+                    if isinstance(item, str) and not retained_items and used + 10 < TRACE_FIELD_MAX_BYTES:
+                        text = _clip(item, TRACE_FIELD_MAX_BYTES - used - 10)
+                        if len(_json_bytes([text])) <= TRACE_FIELD_MAX_BYTES:
+                            return [text]
+                    break
+                retained_items.append(item)
+                used += size
+            return [*retained_items, marker]
+        return _TRUNCATED
+    return value
+
+
+def _value(value):
+    if isinstance(value, dict):
+        return {str(key): _value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_value(item) for item in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return "非有限数值"
+    if value is None or isinstance(value, (str, bool, int, float)):
+        return value
+    return str(value)
+
+
+class FlowRecorder:
+    """调用方实时提供节点、所走出口和并行前驱。时间以本题起点为零。"""
+
+    def __init__(self, *, trace_id=None, eval_mode=False, sensitive_terms=(), secrets=(), config=None, catalog=None):
+        self.trace_id = uuid4().hex if trace_id is None else trace_id
+        if not isinstance(self.trace_id, str) or not _TRACE_ID.fullmatch(self.trace_id):
+            raise ValueError("链路编号格式无效")
+        self.eval_mode = eval_mode
+        self._started = monotonic()
+        self._lock = RLock()
+        self._steps = []
+        self._previous = {}
+        self._visits = Counter()
+        self._last = {}
+        self._details = {}
+        self._end = None
+        self.incomplete = False
+        self._definition = get_flow_definition()
+        self._redaction_ready = True
+        patterns = set()
+        configured_secrets = ()
+        try:
+            if catalog is None:
+                patterns.update(column for _, column in effective_sensitive_columns())
+            else:
+                catalog.reload_if_changed()
+                patterns.update(column for _, column in effective_sensitive_columns(catalog._data["entities"]))
+                aliases = catalog._data["policies"].get("guardrail_rules", {}).get("sensitive_column_aliases", {})
+                patterns.update(str(alias) for alias in aliases)
+            configured_secrets = _request_secrets(load_config() if config is None else config)
+        except (OSError, ValueError, RuntimeError, TypeError, AttributeError):
+            self._mark_incomplete()
+            self._redaction_ready = False
+        patterns.update(str(term) for term in sensitive_terms if term)
+        self._sensitive = re.compile("|".join(re.escape(term) for term in sorted(patterns, key=len, reverse=True)),
+                                     re.IGNORECASE) if patterns else None
+        self._secrets = tuple(sorted(set(configured_secrets)
+                                     | {item for item in secrets if isinstance(item, str) and item},
+                                     key=len, reverse=True))
+
+    def _redact(self, value):
+        if not self._redaction_ready:
+            return "【已脱敏】"
+
+        def scrub(item):
+            if isinstance(item, str):
+                if self._sensitive and self._sensitive.search(item):
+                    return "【已脱敏】"
+                item = _CREDENTIAL.sub(lambda match: match[1] + "=" + _MASK, item)
+                return _KEY_TOKEN.sub(_MASK, item)
+            if isinstance(item, dict):
+                # 带受限列名的结果集可能以序列保存原始值，一并移除。
+                columns = item.get("columns")
+                if isinstance(columns, (tuple, list)) and self._sensitive and any(
+                    self._sensitive.search(str(column)) for column in columns
+                ):
+                    return "【已脱敏】"
+                sensitive_field = any(isinstance(item.get(key), str) and self._sensitive
+                                      and self._sensitive.search(item[key]) for key in ("column", "field"))
+                result = {}
+                for key, val in item.items():
+                    safe_key = scrub(key)
+                    restricted = (safe_key == "【已脱敏】" or key.casefold().replace("-", "_") in _EXTRA_SECRET_KEYS
+                                  or sensitive_field and key in {"value", "values", "actual", "expected"})
+                    result[safe_key] = _MASK if restricted else scrub(val)
+                return result
+            if isinstance(item, list):
+                return [scrub(part) for part in item]
+            return item
+
+        return scrub(_redact(_value(value), self._secrets))
+
+    def _now_ms(self):
+        return int((monotonic() - self._started) * 1000)
+
+    def _mark_incomplete(self):
+        self.incomplete = True
+
+    @property
+    def incomplete_reason(self):
+        return _INCOMPLETE if self.incomplete else None
+
+    @staticmethod
+    def _exit_ids(exit_edge):
+        return exit_edge if isinstance(exit_edge, (list, tuple)) else [exit_edge] if exit_edge is not None else []
+
+    def _check_transition(self, prior, node):
+        source = prior["node_id"]
+        edge_ids = self._exit_ids(prior["exit_edge"])
+        if (source, node) not in _TRANSITIONS or edge_ids and not any(
+            _EDGE_INDEX.get(edge_id, {}).get("to") == node for edge_id in edge_ids
+        ):
+            self._mark_incomplete()
+
+    def record_step(self, node_id, *, status="完成", started_ms=None, elapsed_ms=None,
+                    input_summary=None, output_summary=None, checks=None, exit_edge=None,
+                    raw_input=None, raw_output=None, prompt=None, model_reply=None,
+                    branch=None, previous_seq=None):
+        """写入一次节点访问，返回 seq。并行分支或合流可显式传入一个或多个前驱。"""
+        with self._lock:
+            try:
+                if branch is not None and not isinstance(branch, str):
+                    self._mark_incomplete()
+                    return None
+                seq = len(self._steps) + 1
+                if isinstance(previous_seq, int):
+                    predecessors = [previous_seq]
+                elif previous_seq is not None:
+                    predecessors = list(previous_seq)
+                else:
+                    prior = self._last.get(branch)
+                    predecessors = [prior] if prior is not None else []
+                if (node_id not in _NODE_IDS or (not predecessors and (seq != 1 or node_id != "ask"))
+                        or any(type(prior) is not int or not 1 <= prior < seq for prior in predecessors)):
+                    self._mark_incomplete()
+                if node_id not in _NODE_IDS:
+                    return None
+                now = self._now_ms()
+                started = now if started_ms is None else max(0, int(started_ms))
+                elapsed = max(0, now - started if elapsed_ms is None else int(elapsed_ms))
+                safe_branch = _summary(self._redact(branch)) if branch is not None else None
+                self._visits[node_id] += 1
+                step = {"seq": seq, "node_id": node_id, "visit": self._visits[node_id],
+                        "started_ms": started, "elapsed_ms": elapsed}
+                if safe_branch is not None:
+                    step["branch"] = safe_branch
+                self._set_step(step, status=status, input_summary=input_summary, output_summary=output_summary,
+                               checks=checks, exit_edge=exit_edge, raw_input=raw_input, raw_output=raw_output,
+                               prompt=prompt, model_reply=model_reply)
+                self._steps.append(step)
+                self._last[branch] = seq
+                valid = [prior for prior in predecessors if type(prior) is int and 1 <= prior < seq]
+                self._previous[seq] = valid
+                if previous_seq is not None:
+                    step["previous_seq"] = _summary(valid)
+                for prior in valid:
+                    self._check_transition(self._steps[prior - 1], node_id)
+                hybrid = node_id == "pread" and any(
+                    step["node_id"] == "route" and {edge.get("parallel") for edge in (
+                        _EDGE_INDEX[edge_id] for edge_id in self._exit_ids(step["exit_edge"])
+                    )} >= {"data", "policy"} for step in self._steps
+                )
+                if node_id == "pread" and (hybrid or len(valid) > 1):
+                    entered = {self._steps[prior - 1]["node_id"] for prior in valid}
+                    if "psearch" not in entered or not entered.intersection(_DATA_END_NODES):
+                        self._mark_incomplete()
+                return seq
+            except (ValueError, TypeError, AttributeError, OverflowError, RecursionError):
+                self._mark_incomplete()
+                return None
+
+    def _set_step(self, step, *, status, input_summary, output_summary, checks, exit_edge,
+                  raw_input, raw_output, prompt, model_reply):
+        for key, value in (("status", status), ("input_summary", input_summary),
+                           ("output_summary", output_summary), ("checks", checks)):
+            if value is not None or key not in step:
+                step[key] = _summary(self._redact(value if value is not None else []))
+        if exit_edge is not None or "exit_edge" not in step:
+            edges = self._exit_ids(exit_edge)
+            if (any(not isinstance(edge_id, str) or _EDGE_INDEX.get(edge_id, {}).get("from") != step["node_id"]
+                    for edge_id in edges) or len(set(edges)) != len(edges)):
+                self._mark_incomplete()
+                step["exit_edge"] = None
+            else:
+                step["exit_edge"] = deepcopy(exit_edge)
+        details = {key: self._redact(value) for key, value in (
+            ("raw_input", raw_input), ("raw_output", raw_output), ("prompt", prompt), ("model_reply", model_reply)
+        ) if value is not None}
+        if details:
+            reference = str(step["seq"])
+            self._details.setdefault(reference, {}).update(details)
+            step["detail_ref"] = reference
+
+    def start_step(self, node_id, **kwargs):
+        """在节点开始时分配序号，便于保留并发开始顺序。"""
+        return self.record_step(node_id, status="running", **kwargs)
+
+    def finish_step(self, seq, *, status="完成", elapsed_ms=None, input_summary=None,
+                    output_summary=None, checks=None, exit_edge=None, raw_input=None, raw_output=None,
+                    prompt=None, model_reply=None):
+        with self._lock:
+            try:
+                if type(seq) is not int or not 1 <= seq <= len(self._steps):
+                    self._mark_incomplete()
+                    return
+                step = self._steps[seq - 1]
+                step["elapsed_ms"] = max(0, self._now_ms() - step["started_ms"] if elapsed_ms is None else int(elapsed_ms))
+                self._set_step(step, status=status, input_summary=input_summary, output_summary=output_summary,
+                               checks=checks, exit_edge=exit_edge, raw_input=raw_input, raw_output=raw_output,
+                               prompt=prompt, model_reply=model_reply)
+                for following in self._steps[seq:]:
+                    if seq in self._previous[following["seq"]]:
+                        self._check_transition(step, following["node_id"])
+            except (ValueError, TypeError, AttributeError, OverflowError, RecursionError):
+                self._mark_incomplete()
+
+    def finish(self, end):
+        """记录实际终点并返回主响应使用的链路摘要。"""
+        with self._lock:
+            if not isinstance(end, str) or end not in _ENDS:
+                self._mark_incomplete()
+            else:
+                self._end = end
+                if self._steps:
+                    self._check_transition(self._steps[-1], end)
+                    if end != "rejected" and any(
+                        _EDGE_INDEX[edge_id]["style"] == "reject"
+                        for step in self._steps for edge_id in self._exit_ids(step["exit_edge"])
+                    ):
+                        self._mark_incomplete()
+                else:
+                    self._mark_incomplete()
+                if any(step["status"] == "running" for step in self._steps) and end != "rejected":
+                    self._mark_incomplete()
+            return self.flow_trace
+
+    @property
+    def flow_trace(self):
+        with self._lock:
+            result = {"trace_id": self.trace_id, "definition_version": self._definition["version"], "end": self._end,
+                      "incomplete": self.incomplete, "incomplete_reason": self.incomplete_reason, "steps": []}
+            # 为截断提示预留空间，并同时兼顾两种 JSON 字符串编码。
+            occupied = max(len(_json_bytes(result, ascii_only=ascii_only)) for ascii_only in (False, True)) + 150
+            for step in self._steps:
+                size = max(len(_json_bytes(step, ascii_only=ascii_only)) for ascii_only in (False, True)) + 2
+                if occupied + size >= TRACE_MAX_BYTES:
+                    result.update(truncated=True, truncation_notice="链路摘要已截断，可按步骤读取技术详情。")
+                    break
+                result["steps"].append(deepcopy(step))
+                occupied += size
+            return result
+
+    @property
+    def step_details(self):
+        with self._lock:
+            return deepcopy(self._details)
+
+    def _archive(self):
+        with self._lock:
+            return {"flow_trace": self.flow_trace, "step_details": self.step_details,
+                    "definition": deepcopy(self._definition)}
+
+
+class FlowTraceStore:
+    """最近 200 次日常记录按原定义留存，评测记录仅保存在当前实例内存。"""
+
+    def __init__(self, runtime_dir):
+        self.path = Path(runtime_dir) / "flow_traces.sqlite3"
+        self._memory = OrderedDict()
+        self._lock = RLock()
+
+    def save(self, recorder, *, eval_mode=False):
+        """保存实时记录。磁盘出错时返回内存记录并标记不完整。"""
+        trace_id = recorder.trace_id
+        entry = recorder._archive()
+        with self._lock:
+            if eval_mode or recorder.eval_mode:
+                self._remember(trace_id, entry)
+                return trace_id
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                with closing(sqlite3.connect(self.path)) as db, db:
+                    db.execute("PRAGMA foreign_keys = ON")
+                    db.execute("PRAGMA secure_delete = ON")
+                    db.execute("""
+                        CREATE TABLE IF NOT EXISTS traces (
+                            history_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                            trace_id TEXT NOT NULL UNIQUE, summary BLOB NOT NULL, definition BLOB NOT NULL
+                        )
+                    """)
+                    db.execute("""
+                        CREATE TABLE IF NOT EXISTS details (
+                            trace_id TEXT NOT NULL REFERENCES traces(trace_id) ON DELETE CASCADE,
+                            step_seq TEXT NOT NULL, payload BLOB NOT NULL, PRIMARY KEY (trace_id, step_seq)
+                        )
+                    """)
+                    db.execute("DELETE FROM traces WHERE trace_id = ?", (trace_id,))
+                    db.execute("INSERT INTO traces (trace_id, summary, definition) VALUES (?, ?, ?)",
+                               (trace_id, _json_bytes(entry["flow_trace"]), _json_bytes(entry["definition"])))
+                    db.executemany("INSERT INTO details (trace_id, step_seq, payload) VALUES (?, ?, ?)",
+                                   ((trace_id, seq, _json_bytes(value)) for seq, value in entry["step_details"].items()))
+                    db.execute("DELETE FROM traces WHERE history_seq IN (SELECT history_seq FROM traces "
+                               "ORDER BY history_seq DESC LIMIT -1 OFFSET ?)", (TRACE_HISTORY_LIMIT,))
+                self._memory.pop(trace_id, None)
+            except (OSError, sqlite3.Error, ValueError, TypeError):
+                recorder._mark_incomplete()
+                entry["flow_trace"].update(incomplete=True, incomplete_reason=_INCOMPLETE)
+                self._remember(trace_id, entry)
+        return trace_id
+
+    def _remember(self, trace_id, entry):
+        self._memory[trace_id] = entry
+        self._memory.move_to_end(trace_id)
+        while len(self._memory) > TRACE_HISTORY_LIMIT:
+            self._memory.popitem(last=False)
+
+    def _read(self, trace_id, key, sql, *, seq=None):
+        if not isinstance(trace_id, str) or not _TRACE_ID.fullmatch(trace_id):
+            return None
+        with self._lock:
+            if trace_id in self._memory:
+                value = self._memory[trace_id][key]
+                return deepcopy(value.get(seq) if seq is not None else value)
+            try:
+                with closing(sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                    row = db.execute(sql, (trace_id, seq) if seq is not None else (trace_id,)).fetchone()
+                return json.loads(row[0]) if row else None
+            except (OSError, sqlite3.Error, ValueError):
+                return None
+
+    def get_trace(self, trace_id):
+        trace = self._read(trace_id, "flow_trace", "SELECT summary FROM traces WHERE trace_id = ?")
+        if trace is None:
+            return None
+        if trace["definition_version"] != FLOW_DEFINITION_VERSION:
+            trace["definition_notice"] = "程序已更新"
+        return trace
+
+    def get_step_details(self, trace_id, seq):
+        return self._read(trace_id, "step_details",
+                          "SELECT payload FROM details WHERE trace_id = ? AND step_seq = ?", seq=str(seq))
+
+    def get_definition(self, trace_id):
+        return self._read(trace_id, "definition", "SELECT definition FROM traces WHERE trace_id = ?")
+
+    def clear_eval(self):
+        with self._lock:
+            self._memory.clear()

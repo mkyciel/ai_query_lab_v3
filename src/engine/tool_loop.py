@@ -242,7 +242,14 @@ class _LoopBudget:
         return response
 
 
-def _initial_messages(question, checklist, as_of):
+def _initial_messages(question, checklist, as_of, catalog=None):
+    references = []
+    if catalog:
+        for item in checklist.get("metrics") or ():
+            metric = catalog.get_metric(item.get("metric_id")) or {}
+            sql = metric.get("custom_sql") or metric.get("compiled_sql")
+            if sql:
+                references.append({"metric_id": metric["metric_id"], "sql": sql})
     return [
         {"role": "system", "content": (
             "你负责按查询清单完成取数。先查目录，再根据范围内的真实表和字段生成 SQLite SQL。"
@@ -258,11 +265,14 @@ def _initial_messages(question, checklist, as_of):
             "表详情没有给出所需枚举取值时，先调用 lookup_field_values 核实。"
             "拿齐表结构、关联与枚举后，直接编写满足查询要求的完整 SQL，"
             "不要先执行无分组的探测性 COUNT(*)。调用 dry_run_sql 验证，成功后立即调用 submit_answer 提交。"
+            "若载荷提供指标参考SQL，请在登记口径基础上补齐清单中的时间、分组与筛选。"
+            "多张候选表含义相近时，在 submit_answer 的 table_choice_reason 写明选择依据。"
             "所有面向用户的文字用简体中文。"
         )},
         {"role": "user", "content": dump_json({
             "问句": question, "观测日": as_of, "查询清单": checklist,
             "确定性时间区间": checklist.get("time_conditions") or resolve_time_expression(question, as_of),
+            **({"指标参考SQL": references} if references else {}),
         })},
     ]
 
@@ -282,7 +292,7 @@ def run_tool_loop(
     catalog = toolbox.catalog
     execution_db = ReadonlyExecution(connector, catalog, deadline=budget.deadline)
     toolbox.connector = execution_db
-    messages = _initial_messages(question, checklist, as_of)
+    messages = _initial_messages(question, checklist, as_of, catalog)
     schemas = toolbox.openai_tool_schemas([
         "search_catalog", "get_table_detail", "get_metric_detail", "lookup_field_values", "find_join_paths",
         "resolve_time_expr", "search_policy_docs", "dry_run_sql", "submit_answer",
@@ -413,6 +423,9 @@ def run_tool_loop(
                 toolbox.verifier_callback = None
             tool_result, valid = toolbox.execute_tool_call(name, function["arguments"])
             tool_calls_valid += int(valid)
+            if (name == "submit_answer" and submission is not None and last_verification is not previous_verification
+                    and tool_result.get("table_choice_reason")):
+                submission["table_choice_reason"] = tool_result["table_choice_reason"]
             toolbox.verifier_callback = submit
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": dump_json(tool_result)})
             if tool_result.get("error_code") == "SECURITY_BLOCKED":

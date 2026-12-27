@@ -7,6 +7,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import date
 from time import monotonic
+from unicodedata import normalize
 
 if __package__:
     from .project_paths import DB_PATH, DEFAULT_AS_OF
@@ -102,6 +103,11 @@ def _translate_sqlite_error(error, *, violation=None, expired=False):
     return SQLExecutionError(f"SQLite 查询执行失败（原始错误：{error}）")
 
 
+def _lookup_text(value):
+    text = normalize("NFKC", str(value)).casefold()
+    return "".join(character if character.isalnum() else " " for character in text)
+
+
 @contextmanager
 def _guarded_db(db_path, *, sensitive, context, timeout_seconds):
     if context and context.row_filters:
@@ -111,6 +117,7 @@ def _guarded_db(db_path, *, sensitive, context, timeout_seconds):
     deadline = started + timeout_seconds
     try:
         with closing(_open_readonly(db_path, factory=_GuardedConnection, timeout=timeout_seconds)) as db:
+            db.create_function("lookup_text", 1, _lookup_text, deterministic=True)
             db.readonly_authorizer = authorizer
             db.set_authorizer(authorizer)
             db.set_progress_handler(lambda: monotonic() >= deadline, 1000)

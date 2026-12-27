@@ -138,7 +138,7 @@
   let exampleRequest = 0;
   async function loadExamples() {
     const request = ++exampleRequest;
-    const scope = $("query-scope").value;
+    const scope = $("query-scope").value || "all";
     $("query-examples").replaceChildren(el("span", {class: "muted"}, "正在载入示例"));
     try {
       const data = await api(`/api/v3/examples?scope=${scope}`);
@@ -213,7 +213,7 @@
   $("query-scope").addEventListener("change", loadExamples);
   $("query-form").addEventListener("submit", event => {
     event.preventDefault();
-    const payload = {question: $("question").value, scope: $("query-scope").value, as_of: $("query-day").value,
+    const payload = {question: $("question").value, scope: $("query-scope").value || "all", as_of: $("query-day").value,
       thinking_mode: $("query-thinking").value || null};
     const result = $("query-result");
     busy(event.submitter || $("query-form").querySelector("[type=submit]"), async () => {
@@ -476,7 +476,8 @@
       target.replaceChildren(empty("正在比较干扰前后的选表召回率…"));
       try {
         const catalog = await upload("distractor-file");
-        const data = await api("/api/v3/distractor-eval", {tables: catalog?.tables, scope: $("distractor-scope").value});
+        const data = await api("/api/v3/distractor-eval", {tables: catalog?.tables, relations: catalog?.relations,
+          metrics: catalog?.metrics, scope: $("distractor-scope").value});
         const channels = [["table", "按表检索"], ["field", "按字段检索"], ["metric", "按指标检索"]];
         target.replaceChildren(
           el("div", {class: "actions"}, badge(data.passed ? "达到目标" : "未达到目标", data.passed ? "good" : "warn"),
@@ -583,9 +584,10 @@
     if (!$("distractor-form").reportValidity()) return;
     const scope = $("distractor-scope").value;
     const rerun_baseline = $("distractor-rerun-baseline").checked;
-    distractorAction("start", async () => ({
-      tables: (await upload("distractor-file"))?.tables, scope, rerun_baseline
-    }));
+    distractorAction("start", async () => {
+      const catalog = await upload("distractor-file");
+      return {tables: catalog?.tables, relations: catalog?.relations, metrics: catalog?.metrics, scope, rerun_baseline};
+    });
   });
   $("distractor-e2e-cancel").addEventListener("click",
     () => distractorAction("cancel", () => ({job_id: distractorState.job_id})));

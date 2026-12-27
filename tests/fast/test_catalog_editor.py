@@ -75,6 +75,13 @@ class CatalogEditorTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "作用域"):
             self.editor.get_governance_snapshot("不存在")
 
+    def test_current_snapshot_all_fields_reviewed_and_metrics_visible(self):
+        editor = CatalogEditor(CATALOG_DIR)
+        self.assertEqual(editor.get_governance_snapshot("phase1")["catalog_stats"]["metrics"], 69)
+        snapshot = editor.get_governance_snapshot("all")
+        self.assertEqual(snapshot["catalog_stats"]["metrics"], 98)
+        self.assertEqual(snapshot["catalog_stats"]["pending_review_fields"], 0)
+
     def test_field_guards_and_live_reload(self):
         store = CatalogStore(self.catalog_dir)
         core_table, core_column = next(

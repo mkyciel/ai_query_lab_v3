@@ -336,7 +336,7 @@ class Workbench:
         if path == "/api/model-presets":
             return model_config.MODEL_PROVIDER_PRESETS
         if path == "/api/v3/examples":
-            return self.examples(_scope(param("scope", "phase1")))
+            return self.examples(_scope(param("scope", "all")))
         if path == "/api/v3/metadata/snapshot":
             data = self.editor.get_governance_snapshot(_scope(param("scope", "phase1")))
             return {
@@ -393,7 +393,7 @@ class Workbench:
             if mode not in (None, "enabled", "disabled"):
                 raise RequestError("思考模式只能设为启用或停用")
             return pipeline.run_query_v3(
-                question.strip(), scope=_scope(payload.get("scope", "phase1")),
+                question.strip(), scope=_scope(payload.get("scope", "all")),
                 as_of=_observation_day(payload.get("as_of", DEFAULT_AS_OF)), thinking_mode=mode,
                 config=model_config.load_config(), llm_caller=self.call_model,
             )
@@ -417,6 +417,7 @@ class Workbench:
             return distractor_eval.evaluate_table_retrieval_robustness(
                 _public_questions(_public_benchmark(), catalog), scope=scope,
                 distractor_tables=payload.get("tables"), catalog_dir=self.editor.catalog_dir,
+                distractor_relations=payload.get("relations"), distractor_metrics=payload.get("metrics"),
             )
         if path == "/api/v3/distractor-e2e/start":
             scope = _scope(payload.get("scope", "phase1"))
@@ -443,6 +444,7 @@ class Workbench:
 
             job_id = self.distractor_e2e.start_job(
                 questions, scope=scope, distractor_tables=payload.get("tables"), concurrency=concurrency,
+                distractor_relations=payload.get("relations"), distractor_metrics=payload.get("metrics"),
                 db_path=self.editor.connector.db_path, catalog_dir=self.editor.catalog_dir,
                 as_of=as_of, baseline_accuracy=baseline, query_runner=run_query,
             )

@@ -94,7 +94,11 @@ class _SQLAnalysis:
         self.scopes = traverse_scope(tree)
         self.scopes_by_expression = {id(scope.expression): scope for scope in self.scopes}
         self.sources = {
-            scope: {name.casefold(): source for name, (_, source) in scope.selected_sources.items()}
+            scope: {
+                name.casefold(): self.scopes_by_expression.get(id(source.expression), source)
+                if isinstance(source, Scope) else source
+                for name, (_, source) in scope.selected_sources.items()
+            }
             for scope in self.scopes
         }
         self.tables = {source.name.casefold() for sources in self.sources.values()
@@ -206,7 +210,7 @@ class _SQLAnalysis:
     def _known_output(self, scope, column):
         sources = self._sources_for(scope, column)
         return (self._alias(scope, column) is not None or len(sources) == 1
-                and bool(self._projected(sources[0], column.name.casefold())))
+                and column.name.casefold() in self._source_names(sources[0], frozenset()))
 
     def _scalar_projection(self, expression):
         expression = _unwrap(expression.unalias())
@@ -3019,6 +3023,9 @@ def _check_shape(checklist, analysis, execution, result):
 
 
 def _check_direct(checklist, analysis, catalog, result, as_of):
+    if analysis.untraced:
+        result.add("V4", "直算 SQL 含有无法追溯到物理字段或查询作用域的列。")
+        return
     try:
         compiled = compile_direct_metric(checklist, catalog, as_of=as_of)
     except DirectCompilationError as error:
@@ -3045,6 +3052,8 @@ def _check_metric_tables(checklist, analysis, result):
         return
     visible_tables = set(analysis.catalog.get_scope_tables())
     metrics = analysis.catalog._data["metric_index"]
+    used = {source.name.casefold() for scope in analysis.active_scopes
+            for source in analysis.sources[scope].values() if isinstance(source, exp.Table)}
     for metric_id in metric_ids:
         if metric_id not in metrics:
             continue
@@ -3060,8 +3069,11 @@ def _check_metric_tables(checklist, analysis, result):
             expected_tables.update(_metric_tables(metric, include_source=True) & visible_tables)
             pending.extend(metric.get("depends_on") or ())
             pending.extend((metric.get("numerator_id"), metric.get("denominator_id")))
-        if expected_tables and expected_tables.isdisjoint(analysis.tables):
-            label = metrics[metric_id]["name"]
+        card = metrics[metric_id]
+        main = card.get("source_table") or (card.get("default_time_field") or "").rpartition(".")[0]
+        required = {main} if main in visible_tables else expected_tables
+        if required and required.isdisjoint(used):
+            label = card["name"]
             tables_text = "、".join(sorted(expected_tables))
             result.add("V4", f"查询清单已匹配标准指标「{label}」（{metric_id}），其已登记主表为「{tables_text}」，"
                        "当前 SQL 未从该主表取数。请调用 get_metric_detail 并基于标准指标主表重写 SQL。")

@@ -249,8 +249,7 @@
           "default": null,
           "business_name": "合同服务费占放款本金的比例",
           "short_aliases": [
-            "合同服务费占放款本金的比例",
-            "比例"
+            "合同服务费占放款本金的比例"
           ],
           "name_source": "auto_extracted",
           "review_status": "approved",
@@ -1122,9 +1121,11 @@
           "primary_key": 0,
           "default": null,
           "business_name": "活动类型",
-          "short_aliases": [],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "short_aliases": [
+            "活动类型"
+          ],
+          "name_source": "auto_extracted",
+          "review_status": "approved",
           "review_priority": 0.0,
           "semantic_role": "dimension",
           "status": "active",
@@ -1872,11 +1873,10 @@
           "default": null,
           "business_name": "作业人员的业务编码",
           "short_aliases": [
-            "业务编码",
-            "编码"
+            "业务编码"
           ],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "name_source": "auto_extracted",
+          "review_status": "approved",
           "review_priority": 0.0,
           "semantic_role": "dimension",
           "status": "active",
@@ -1900,11 +1900,10 @@
           "default": null,
           "business_name": "计划的后续跟进日期",
           "short_aliases": [
-            "后续跟进日期",
-            "日期"
+            "后续跟进日期"
           ],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "name_source": "auto_extracted",
+          "review_status": "approved",
           "review_priority": 0.0,
           "semantic_role": "time",
           "status": "active",
@@ -2677,10 +2676,10 @@
           "default": null,
           "business_name": "作出承诺的日期",
           "short_aliases": [
-            "日期"
+            "作出承诺日期"
           ],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "name_source": "auto_extracted",
+          "review_status": "approved",
           "review_priority": 0.0,
           "semantic_role": "time",
           "status": "active",
@@ -2709,11 +2708,10 @@
           "default": null,
           "business_name": "约定的最晚还款日期",
           "short_aliases": [
-            "最晚还款日期",
-            "日期"
+            "最晚还款日期"
           ],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "name_source": "auto_extracted",
+          "review_status": "approved",
           "review_priority": 0.0,
           "semantic_role": "time",
           "status": "active",
@@ -2741,11 +2739,11 @@
           "default": null,
           "business_name": "承诺偿还的总金额",
           "short_aliases": [
-            "总金额",
-            "金额"
+            "承诺金额",
+            "承诺还款金额"
           ],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "name_source": "auto_extracted",
+          "review_status": "approved",
           "review_priority": 0.0,
           "semantic_role": "measure",
           "status": "active",
@@ -2769,9 +2767,7 @@
           "default": null,
           "business_name": "针对该承诺实际发生还款的日期",
           "short_aliases": [
-            "针对该承诺实际发生还款的日期",
-            "针对该承诺实际发生还款",
-            "日期"
+            "承诺实还日期"
           ],
           "name_source": "auto_extracted",
           "review_status": "approved",
@@ -2800,11 +2796,10 @@
           "default": null,
           "business_name": "实际偿还的总金额",
           "short_aliases": [
-            "总金额",
-            "金额"
+            "承诺实还金额"
           ],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "name_source": "auto_extracted",
+          "review_status": "approved",
           "review_priority": 0.0,
           "semantic_role": "measure",
           "status": "active",
@@ -2828,11 +2823,10 @@
           "default": null,
           "business_name": "截至观测日的承诺结果",
           "short_aliases": [
-            "承诺结果",
-            "结果"
+            "承诺结果"
           ],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "name_source": "auto_extracted",
+          "review_status": "approved",
           "review_priority": 0.0,
           "semantic_role": "dimension",
           "status": "active",
@@ -3936,9 +3930,11 @@
           "primary_key": 0,
           "default": null,
           "business_name": "是否命中黑名单",
-          "short_aliases": [],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "short_aliases": [
+            "黑名单命中标记"
+          ],
+          "name_source": "auto_extracted",
+          "review_status": "approved",
           "review_priority": 0.0,
           "semantic_role": "dimension",
           "status": "active",
@@ -3961,9 +3957,11 @@
           "primary_key": 0,
           "default": null,
           "business_name": "是否命中欺诈标识",
-          "short_aliases": [],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "short_aliases": [
+            "欺诈命中标记"
+          ],
+          "name_source": "auto_extracted",
+          "review_status": "approved",
           "review_priority": 0.0,
           "semantic_role": "dimension",
           "status": "active",
@@ -4121,11 +4119,9 @@
           "primary_key": 0,
           "default": null,
           "business_name": "有近期查询记录的标记",
-          "short_aliases": [
-            "标记"
-          ],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "short_aliases": [],
+          "name_source": "auto_extracted",
+          "review_status": "approved",
           "review_priority": 0.0,
           "semantic_role": "dimension",
           "status": "active",
@@ -5339,9 +5335,11 @@
           "primary_key": 0,
           "default": null,
           "business_name": "发放时间",
-          "short_aliases": [],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "short_aliases": [
+            "发放时间"
+          ],
+          "name_source": "auto_extracted",
+          "review_status": "approved",
           "review_priority": 0.0,
           "semantic_role": "time",
           "status": "active",
@@ -5431,11 +5429,10 @@
           "default": null,
           "business_name": "券的有效截止时间",
           "short_aliases": [
-            "有效截止时间",
-            "时间"
+            "有效截止时间"
           ],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "name_source": "auto_extracted",
+          "review_status": "approved",
           "review_priority": 0.0,
           "semantic_role": "time",
           "status": "active",
@@ -5462,10 +5459,11 @@
           "default": null,
           "business_name": "快照日券的状态",
           "short_aliases": [
-            "状态"
+            "优惠券状态",
+            "券状态"
           ],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "name_source": "auto_extracted",
+          "review_status": "approved",
           "review_priority": 0.0,
           "semantic_role": "dimension",
           "status": "active",
@@ -5488,9 +5486,12 @@
           "primary_key": 0,
           "default": null,
           "business_name": "券面额度",
-          "short_aliases": [],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "short_aliases": [
+            "券面额",
+            "面值"
+          ],
+          "name_source": "auto_extracted",
+          "review_status": "approved",
           "review_priority": 0.0,
           "semantic_role": "measure",
           "status": "active",
@@ -5803,9 +5804,11 @@
           "primary_key": 0,
           "default": null,
           "business_name": "实际完成结清时间",
-          "short_aliases": [],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "short_aliases": [
+            "结清时间"
+          ],
+          "name_source": "auto_extracted",
+          "review_status": "approved",
           "review_priority": 0.0,
           "semantic_role": "time",
           "status": "active",
@@ -6027,9 +6030,11 @@
           "primary_key": 0,
           "default": null,
           "business_name": "结清结果",
-          "short_aliases": [],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "short_aliases": [
+            "结清结果"
+          ],
+          "name_source": "auto_extracted",
+          "review_status": "approved",
           "review_priority": 0.0,
           "semantic_role": "dimension",
           "status": "active",
@@ -6212,10 +6217,10 @@
           "default": null,
           "business_name": "提交展期请求的时间",
           "short_aliases": [
-            "时间"
+            "提交展期请求时间"
           ],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "name_source": "auto_extracted",
+          "review_status": "approved",
           "review_priority": 0.0,
           "semantic_role": "time",
           "status": "active",
@@ -6322,9 +6327,11 @@
           "primary_key": 0,
           "default": null,
           "business_name": "延期时长",
-          "short_aliases": [],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "short_aliases": [
+            "延期时长"
+          ],
+          "name_source": "auto_extracted",
+          "review_status": "approved",
           "review_priority": 0.0,
           "semantic_role": "measure",
           "status": "active",
@@ -7336,9 +7343,11 @@
           "primary_key": 0,
           "default": null,
           "business_name": "是否为最新有效版本",
-          "short_aliases": [],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "short_aliases": [
+            "当前有效"
+          ],
+          "name_source": "auto_extracted",
+          "review_status": "approved",
           "review_priority": 0.0,
           "semantic_role": "history_attr",
           "status": "active",
@@ -7439,9 +7448,11 @@
           "primary_key": 0,
           "default": null,
           "business_name": "城市名称",
-          "short_aliases": [],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "short_aliases": [
+            "城市名称"
+          ],
+          "name_source": "auto_extracted",
+          "review_status": "approved",
           "review_priority": 0.0,
           "semantic_role": "history_attr",
           "status": "active",
@@ -8803,9 +8814,12 @@
           "primary_key": 0,
           "default": null,
           "business_name": "是否有复借",
-          "short_aliases": [],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "short_aliases": [
+            "复借用户",
+            "复借客户"
+          ],
+          "name_source": "auto_extracted",
+          "review_status": "approved",
           "review_priority": 0.0,
           "semantic_role": "dimension",
           "status": "active",
@@ -8857,9 +8871,12 @@
           "primary_key": 0,
           "default": null,
           "business_name": "是否为高价值客群",
-          "short_aliases": [],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "short_aliases": [
+            "高价值客户",
+            "高价值用户"
+          ],
+          "name_source": "auto_extracted",
+          "review_status": "approved",
           "review_priority": 0.0,
           "semantic_role": "dimension",
           "status": "active",
@@ -8882,9 +8899,11 @@
           "primary_key": 0,
           "default": null,
           "business_name": "是否有价格敏感标签",
-          "short_aliases": [],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "short_aliases": [
+            "价格敏感客户"
+          ],
+          "name_source": "auto_extracted",
+          "review_status": "approved",
           "review_priority": 0.0,
           "semantic_role": "dimension",
           "status": "active",
@@ -8907,9 +8926,11 @@
           "primary_key": 0,
           "default": null,
           "business_name": "是否有优惠券核销记录",
-          "short_aliases": [],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "short_aliases": [
+            "用过优惠券的客户"
+          ],
+          "name_source": "auto_extracted",
+          "review_status": "approved",
           "review_priority": 0.0,
           "semantic_role": "dimension",
           "status": "active",
@@ -8959,9 +8980,11 @@
           "primary_key": 0,
           "default": null,
           "business_name": "是否允许营销触达",
-          "short_aliases": [],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "short_aliases": [
+            "营销触达许可"
+          ],
+          "name_source": "auto_extracted",
+          "review_status": "approved",
           "review_priority": 0.0,
           "semantic_role": "dimension",
           "status": "active",
@@ -9114,11 +9137,10 @@
           "default": null,
           "business_name": "标签的快照日期",
           "short_aliases": [
-            "快照日期",
-            "日期"
+            "快照日期"
           ],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "name_source": "auto_extracted",
+          "review_status": "approved",
           "review_priority": 0.0,
           "semantic_role": "time",
           "status": "active",
@@ -9960,9 +9982,11 @@
           "primary_key": 0,
           "default": null,
           "business_name": "实际广告投放费用",
-          "short_aliases": [],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "short_aliases": [
+            "广告投放费用"
+          ],
+          "name_source": "auto_extracted",
+          "review_status": "approved",
           "review_priority": 0.0,
           "semantic_role": "measure",
           "status": "active",
@@ -9985,9 +10009,11 @@
           "primary_key": 0,
           "default": null,
           "business_name": "渠道费用",
-          "short_aliases": [],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "short_aliases": [
+            "渠道费用"
+          ],
+          "name_source": "auto_extracted",
+          "review_status": "approved",
           "review_priority": 0.0,
           "semantic_role": "measure",
           "status": "active",
@@ -10085,9 +10111,11 @@
           "primary_key": 0,
           "default": null,
           "business_name": "费用币种",
-          "short_aliases": [],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "short_aliases": [
+            "费用币种"
+          ],
+          "name_source": "auto_extracted",
+          "review_status": "approved",
           "review_priority": 0.0,
           "semantic_role": "dimension",
           "status": "active",
@@ -10221,11 +10249,10 @@
           "default": null,
           "business_name": "批次的产品类别",
           "short_aliases": [
-            "产品类别",
-            "类别"
+            "产品类别"
           ],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "name_source": "auto_extracted",
+          "review_status": "approved",
           "review_priority": 0.0,
           "semantic_role": "primary_key",
           "status": "active",
@@ -10280,8 +10307,7 @@
           "short_aliases": [
             "此 MOB 对应的月末观察日期",
             "此 MOB 对应的月末观察",
-            "月末观察日期",
-            "日期"
+            "月末观察日期"
           ],
           "name_source": "auto_extracted",
           "review_status": "approved",

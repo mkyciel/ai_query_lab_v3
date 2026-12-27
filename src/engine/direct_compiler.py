@@ -8,16 +8,17 @@ from datetime import date, timedelta
 import sqlglot
 from sqlglot import exp
 from sqlglot.errors import SqlglotError
+from sqlglot.optimizer.scope import traverse_scope, walk_in_scope
 
 if __package__ == "src.engine":
     from ..catalog.store import CatalogStore, _FORMULA_REF
     from ..project_paths import DEFAULT_AS_OF
-    from ..security_policy import sql_identifier
+    from ..security_policy import SQLExecutionError, _validate_readonly_sql, sql_identifier
     from ..time_resolver import normalize_period_bounds
 else:
     from catalog.store import CatalogStore, _FORMULA_REF
     from project_paths import DEFAULT_AS_OF
-    from security_policy import sql_identifier
+    from security_policy import SQLExecutionError, _validate_readonly_sql, sql_identifier
     from time_resolver import normalize_period_bounds
 
 
@@ -168,6 +169,130 @@ def _group_sql(column, grain):
     raise DirectCompilationError("分组时间粒度不受直算支持")
 
 
+def _composite_formula(metric):
+    if metric.get("compose_mode") == "ratio":
+        numerator, denominator = metric["numerator_id"], metric["denominator_id"]
+        return f"1.0 * {{{numerator}}} / NULLIF({{{denominator}}}, 0)"
+    return metric["formula"]
+
+
+def _period_bounds(condition, as_of):
+    mode = condition.get("time_mode") or "range"
+    start, end = condition.get("start"), condition.get("end_exclusive")
+    if mode not in {"range", "up_to_as_of"}:
+        raise DirectCompilationError("时间条件类型不受直算支持")
+    if not (start or end) and condition.get("raw_text"):
+        bounds = normalize_period_bounds(condition["raw_text"], condition.get("as_of") or as_of) or {}
+        start, end = bounds.get("start"), bounds.get("end_exclusive")
+    if mode == "up_to_as_of" and end is None:
+        end = (_date(condition.get("as_of") or as_of) + timedelta(days=1)).isoformat()
+    if not end or mode == "range" and not start:
+        raise DirectCompilationError("时间范围缺少可核实的起止日期")
+    end_date = _date(end)
+    if start and _date(start) >= end_date:
+        raise DirectCompilationError("时间范围的开始日期必须早于结束日期")
+    return start, end
+
+
+def _time_predicates(column, start, end):
+    terms = [f"{column} >= {_literal(start)}"] if start else []
+    return [*terms, f"{column} < {_literal(end)}"]
+
+
+def _safe_join_path(catalog, source, target):
+    paths = catalog.find_join_paths([source, target], max_hops=2, safe_only=True)
+    if len(paths) != 1:
+        raise DirectCompilationError(f"「{source}」与「{target}」之间缺少唯一安全关联路径")
+    if any((catalog.get_field(table, column) or {}).get("status") != "active"
+           for edge in paths[0]["steps"] for pair in edge["join_columns"]
+           for table, column in ((edge["from_table"], pair["from_column"]),
+                                 (edge["to_table"], pair["to_column"]))):
+        raise DirectCompilationError("关联路径包含不可用字段")
+    return paths[0]["steps"]
+
+
+def _join_clause(edge, left_alias, right_alias):
+    table = sql_identifier(edge["to_table"])
+    left, right = sql_identifier(left_alias), sql_identifier(right_alias)
+    predicates = [f'{left}.{sql_identifier(pair["from_column"])} = {right}.{sql_identifier(pair["to_column"])}'
+                  for pair in edge["join_columns"]]
+    return f" LEFT JOIN {table}" + (f" AS {right}" if right != table else "") + " ON " + _conjunction(predicates)
+
+
+def _qualify_columns(expression, bindings):
+    tree = _parse(expression)
+    for node in walk_in_scope(tree):
+        if isinstance(node, exp.Column) and not node.table and node.name.casefold() in bindings:
+            node.set("table", exp.to_identifier(bindings[node.name.casefold()], quoted=True))
+    return tree.sql(dialect="sqlite")
+
+
+def _bind(tree, bindings):
+    return tree.transform(
+        lambda node: exp.Literal.string(bindings[node.name])
+        if isinstance(node, exp.Placeholder) and node.name in bindings else node
+    )
+
+
+def _scalar_custom(metric, catalog, conditions, observed):
+    if observed != DEFAULT_AS_OF and metric.get("as_of_mode") == "current_only":
+        raise DirectCompilationError("该指标的自定义口径仅支持当前观测日")
+    _validate_readonly_sql(metric["custom_sql"])
+    tree = _parse(metric["custom_sql"])
+    if not isinstance(tree, exp.Select) or len(tree.expressions) != 1 or tree.expressions[0].is_star:
+        raise DirectCompilationError("自定义指标必须返回一列")
+    default = metric.get("default_time_field")
+    ranged = [item for item in conditions if item.get("time_mode") != "as_of_snapshot"]
+    if len(ranged) > 1 or any(item.get("time_event") not in (None, "", default) for item in conditions):
+        raise DirectCompilationError("自定义指标需要一个登记时间口径")
+    period = catalog._data["metrics"]["business_period"]
+    bindings = {"as_of": observed, "period_start": period["start_date"], "period_end": period["end_date"]}
+    placeholders = {node.name for node in tree.find_all(exp.Placeholder)}
+    if ranged:
+        start, end = _period_bounds(ranged[0], observed)
+        if placeholders & {"period_start", "period_end"}:
+            if not start:
+                raise DirectCompilationError("多阶段指标需要明确的周期起点")
+            bindings.update(period_start=start, period_end=(_date(end) - timedelta(days=1)).isoformat())
+        else:
+            table, column = default.split(".", 1)
+            scans = [(scope.expression, alias) for scope in traverse_scope(tree)
+                     if isinstance(scope.expression, exp.Select)
+                     for alias, (_, source) in scope.selected_sources.items()
+                     if isinstance(source, exp.Table) and source.name.casefold() == table.casefold()]
+            if len(scans) != 1:
+                raise DirectCompilationError("无法唯一定位该指标时间字段的物理扫描")
+            select, alias = scans[0]
+            operand = exp.column(column, table=alias, quoted=True).sql(dialect="sqlite")
+            if (catalog.get_field(table, column) or {}).get("time_grain") == "month":
+                operand = f"({operand} || '-01')"
+            select.where(_conjunction(_time_predicates(operand, start, end)), append=True, copy=False, dialect="sqlite")
+    tree.set("expressions", [exp.alias_(tree.expressions[0].unalias(), "val")])
+    return _bind(tree, bindings).sql(dialect="sqlite")
+
+
+def _cross_table_scalar(metric, catalog, conditions, observed):
+    formula = _composite_formula(metric)
+    components = {ref: catalog.get_metric(ref) for ref in _FORMULA_REF.findall(formula)}
+    if not components or any(not component or component.get("metric_type") != "atomic"
+                             for component in components.values()):
+        raise DirectCompilationError("复合指标引用了无法直接聚合的分项")
+    if len({component.get("source_table") for component in components.values()}) == 1:
+        return None
+    if metric.get("base_where") or any(item.get("time_event") not in (None, "", metric.get("default_time_field"))
+                                       for item in conditions):
+        raise DirectCompilationError("跨表指标无法共享额外筛选或非标准时间口径")
+    aggregates = {}
+    for ref, component in components.items():
+        query = _MetricQuery(catalog, component, observed)
+        measure = query.build_measure()
+        for condition in conditions:
+            query.time_bounds(dict(condition, time_event=None), component.get("default_time_field"))
+        where = " WHERE " + _conjunction(query.extra_where) if query.extra_where else ""
+        aggregates[ref] = f"(SELECT COALESCE({measure}, 0) FROM {query.from_sql}{where})"
+    return "SELECT " + _FORMULA_REF.sub(lambda match: aggregates[match[1]], formula) + " AS val"
+
+
 class _MetricQuery:
     def __init__(self, catalog, metric, as_of):
         self.catalog = catalog
@@ -240,13 +365,7 @@ class _MetricQuery:
     def _composite(self):
         metric = self.metric
         mode = metric.get("compose_mode")
-        if mode == "ratio":
-            numerator, denominator = metric["numerator_id"], metric["denominator_id"]
-            formula = f"1.0 * {{{numerator}}} / NULLIF({{{denominator}}}, 0)"
-        elif mode == "formula":
-            formula = metric["formula"]
-        else:
-            raise DirectCompilationError("该指标的自定义 SQL 需要转交工具循环")
+        formula = _composite_formula(metric)
         aggregates = {}
         populations = {}
         for ref in dict.fromkeys(_FORMULA_REF.findall(formula)):
@@ -265,7 +384,7 @@ class _MetricQuery:
             raise DirectCompilationError("复合指标公式没有可聚合的分项")
         self.extra_where.extend(_terms(metric.get("base_where")))
         self.population = metric.get("group_population") or (
-            populations[denominator] if mode == "ratio" else
+            populations[metric["denominator_id"]] if mode == "ratio" else
             " OR ".join(f"({term})" for term in dict.fromkeys(populations.values()))
         )
         if isinstance(self.population, list):
@@ -283,24 +402,47 @@ class _MetricQuery:
             self.sources.setdefault(table.name, []).append(table.alias_or_name)
 
     def link_dimensions(self, fields, measure, snapshot_requested):
-        linked = self.linked
-        if not linked:
-            return measure
-        table = linked["join_table"]
-        linked_fields = {dimension if "." in dimension else f"{table}.{dimension}"
-                         for dimension in linked["dimensions"]}
-        historical = linked.get("historical_snapshot") if self.as_of != DEFAULT_AS_OF and snapshot_requested else None
-        if not (linked_fields.intersection(fields) or historical):
-            return measure
-        alias, on = linked["join_alias"], linked["join_on"]
-        self.from_sql += f" JOIN {sql_identifier(table)} AS {sql_identifier(alias)} ON ({on})"
-        self._load_sources()
+        original_sources = self.sources
+        historical = self.linked.get("historical_snapshot") if self.as_of != DEFAULT_AS_OF and snapshot_requested else None
+        targets = dict.fromkeys(field.split(".", 1)[0] for field in fields if field and "." in field)
+        if historical:
+            targets[self.linked["join_table"]] = None
+        for target in targets:
+            if target in self.sources:
+                continue
+            explicit_only = (self.catalog.get_table(target) or {}).get("usage_scope") == "explicit_only"
+            if explicit_only:
+                raise DirectCompilationError("关联维度来源仅允许在显式指定时使用")
+            for edge in _safe_join_path(self.catalog, self.default_table, target):
+                if edge["to_table"] in self.sources:
+                    continue
+                left, = self.sources[edge["from_table"]]
+                alias = self.linked.get("join_alias") if historical and edge["to_table"] == target else None
+                self.from_sql += _join_clause(edge, left, alias or edge["to_table"])
+                self._load_sources()
         if historical:
             if (historical.get("expected_measure_expr", self.metric.get("measure_expr")) != self.metric.get("measure_expr")
                     or historical.get("require_empty_base_where") and self.extra_where):
                 raise DirectCompilationError("指标当前口径与历史快照配置不一致")
             self.extra_where.extend(_terms(historical.get("extra_where")))
             measure = historical["measure_expr"]
+
+        # 新增维表可能有与原聚合列同名的键。保留原 SQL 的归属，避免改变列绑定或导致歧义。
+        added = self.sources.keys() - original_sources.keys()
+        if added:
+            candidates = {name.casefold() for table in added for name in self.catalog.get_table(table)["fields"]}
+            bindings = {}
+            for table, aliases in original_sources.items():
+                for name in self.catalog.get_table(table)["fields"]:
+                    key = name.casefold()
+                    if key in candidates:
+                        bindings[key] = aliases[0] if len(aliases) == 1 and key not in bindings else None
+            bindings = {key: alias for key, alias in bindings.items() if alias is not None}
+            if bindings:
+                measure = _qualify_columns(measure, bindings)
+                self.extra_where = [_qualify_columns(term, bindings) for term in self.extra_where]
+                if self.population:
+                    self.population = _qualify_columns(self.population, bindings)
         return measure
 
     def field(self, field):
@@ -314,15 +456,11 @@ class _MetricQuery:
             raise DirectCompilationError(f"字段「{field or '未映射字段'}」无法匹配指标来源")
         if metadata.get("status") == "deprecated":
             raise DirectCompilationError(f"字段「{field}」已废弃，请使用目录中的替代字段")
-        if self.linked and table == self.linked["join_table"]:
-            if not any(dimension in {name, f"{table}.{name}"} for dimension in self.linked["dimensions"]):
-                raise DirectCompilationError(f"字段「{field}」未登记为该指标的关联维度")
         return f"{sql_identifier(aliases[0])}.{sql_identifier(name)}", table, name
 
     def time_bounds(self, condition, default_time):
         mode = condition.get("time_mode") or "range"
         time_field = condition.get("time_event") or default_time
-        start, end = condition.get("start"), condition.get("end_exclusive")
         if mode == "as_of_snapshot":
             if time_field:
                 self.field(time_field)
@@ -333,24 +471,11 @@ class _MetricQuery:
             if self.as_of < DEFAULT_AS_OF and not (self.snapshot or self.linked.get("historical_snapshot")):
                 raise DirectCompilationError("该指标没有可用于历史观测日的快照配置")
             return time_field
-        if mode not in {"range", "up_to_as_of"}:
-            raise DirectCompilationError("时间条件类型不受直算支持")
-        if not (start or end) and condition.get("raw_text"):
-            bounds = normalize_period_bounds(condition["raw_text"], condition.get("as_of") or self.as_of) or {}
-            start, end = bounds.get("start"), bounds.get("end_exclusive")
-        if mode == "up_to_as_of" and end is None:
-            end = (_date(condition.get("as_of") or self.as_of) + timedelta(days=1)).isoformat()
-        if not end or mode == "range" and not start:
-            raise DirectCompilationError("时间范围缺少可核实的起止日期")
-        end_date = _date(end)
-        if start and _date(start) >= end_date:
-            raise DirectCompilationError("时间范围的开始日期必须早于结束日期")
+        start, end = _period_bounds(condition, self.as_of)
         column, table, name = self.field(time_field)
         if self.catalog.get_field(table, name).get("time_grain") == "month":
             column = f"({column} || '-01')"
-        if start:
-            self.extra_where.append(f"{column} >= {_literal(start)}")
-        self.extra_where.append(f"{column} < {_literal(end)}")
+        self.extra_where.extend(_time_predicates(column, start, end))
         return f"{table}.{name}"
 
 
@@ -380,7 +505,7 @@ def compile_direct_metric(
         return _compile(checklist, catalog, as_of, scope)
     except DirectCompilationError:
         raise
-    except (SqlglotError, KeyError, ValueError, TypeError, AttributeError, OverflowError) as error:
+    except (SqlglotError, SQLExecutionError, KeyError, ValueError, TypeError, AttributeError, OverflowError) as error:
         raise DirectCompilationError("查询清单或指标配置无效，无法生成确定性 SQL") from error
 
 
@@ -414,18 +539,58 @@ def _compile(checklist, catalog, as_of, scope):
         raise DirectCompilationError("直算无法在同一查询中合并多个快照观测日")
     observed = next((condition["as_of"] for condition in snapshot_conditions if condition.get("as_of")), as_of)
     _date(observed)
+    time_field = metric.get("default_time_field")
+    main = metric.get("source_table") or (time_field or "").rpartition(".")[0]
+    requested = checklist.get("requested_source")
+    if requested and requested.get("table") != main:
+        raise DirectCompilationError("指定数据来源与指标的默认来源不一致")
+    sql = None
+    applied, notes, groups = [], [], []
+    if not filters and not dimensions and not metric.get("snapshot_config"):
+        mode = metric.get("compose_mode")
+        if mode == "custom_sql":
+            sql = _scalar_custom(metric, catalog, conditions, observed)
+        elif mode in {"ratio", "formula"}:
+            if observed < DEFAULT_AS_OF and snapshot_conditions:
+                raise DirectCompilationError("该指标没有可用于历史观测日的快照配置")
+            sql = _cross_table_scalar(metric, catalog, conditions, observed)
+    if sql is None:
+        sql, time_field, applied, notes, groups = _compile_groupable(
+            checklist, catalog, metric, item, observed, conditions, snapshot_conditions, filters, dimensions,
+        )
+    else:
+        sql += _order_and_limit(checklist.get("sort_limit"), item, groups)
+    _validate_readonly_sql(sql)
+    sql = _bind(_parse(sql), {"as_of": observed}).sql(dialect="sqlite")
+    tree = _parse(sql)
+    if not isinstance(tree, exp.Select) or tree.find(exp.Into, exp.Placeholder, exp.Parameter):
+        raise DirectCompilationError("直算 SQL 必须是已绑定全部参数的只读查询")
+    analysis = _SQLAnalysis(tree, catalog)
+    allowed = set(catalog.get_scope_tables(scope))
+    if not analysis.tables or analysis.tables - allowed or analysis.untraced or any(
+        not (field := catalog.get_field(table, column)) or field.get("status") == "deprecated"
+        for table, column in analysis.fields
+    ):
+        raise DirectCompilationError("生成的 SQL 含有无法使用目录核实的表或字段")
+    return {
+        "sql": sql,
+        "metric": metric,
+        "time_field": time_field or "",
+        "applied_filters": applied,
+        "covered_by_metric_notes": notes,
+        "group_by_columns": groups,
+        "used_tables": sorted(analysis.tables),
+        "used_fields": sorted(f"{table}.{column}" for table, column in analysis.fields),
+    }
+
+
+def _compile_groupable(checklist, catalog, metric, item, observed, conditions, snapshot_conditions, filters, dimensions):
     query = _MetricQuery(catalog, metric, observed)
     measure = query.build_measure()
     measure = query.link_dimensions(
         [condition.get("field") for condition in [*filters, *dimensions]],
         measure, bool(snapshot_conditions),
     )
-    requested = checklist.get("requested_source")
-    if requested:
-        main = query.default_table or (metric.get("default_time_field") or "").rpartition(".")[0]
-        if not requested.get("table") or requested["table"] != main:
-            raise DirectCompilationError("指定数据来源与指标的默认来源不一致")
-
     time_field = metric.get("default_time_field")
     for condition in conditions:
         time_field = query.time_bounds(condition, metric.get("default_time_field"))
@@ -461,27 +626,4 @@ def _compile(checklist, catalog, as_of, scope):
         if query.population:
             sql += f" HAVING COUNT(*) FILTER (WHERE {query.population}) > 0"
     sql += _order_and_limit(checklist.get("sort_limit"), item, groups)
-    tree = _parse(sql)
-    sql = tree.transform(
-        lambda node: exp.Literal.string(observed) if isinstance(node, exp.Placeholder) and node.name == "as_of" else node
-    ).sql(dialect="sqlite")
-    tree = _parse(sql)
-    if not isinstance(tree, exp.Select) or tree.find(exp.Into, exp.Placeholder, exp.Parameter):
-        raise DirectCompilationError("直算 SQL 必须是已绑定全部参数的只读查询")
-    analysis = _SQLAnalysis(tree, catalog)
-    allowed = set(catalog.get_scope_tables(scope))
-    if not analysis.tables or analysis.tables - allowed or analysis.untraced or any(
-        not (field := catalog.get_field(table, column)) or field.get("status") == "deprecated"
-        for table, column in analysis.fields
-    ):
-        raise DirectCompilationError("生成的 SQL 含有无法使用目录核实的表或字段")
-    return {
-        "sql": sql,
-        "metric": metric,
-        "time_field": time_field or "",
-        "applied_filters": applied,
-        "covered_by_metric_notes": notes,
-        "group_by_columns": groups,
-        "used_tables": sorted(analysis.tables),
-        "used_fields": sorted(f"{table}.{column}" for table, column in analysis.fields),
-    }
+    return sql, time_field, applied, notes, groups

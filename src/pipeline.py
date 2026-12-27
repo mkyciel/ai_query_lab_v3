@@ -56,9 +56,10 @@ def _scope_catalog(catalog, connector, scope):
         return CatalogStore(db_connector=connector, scope=scope)
     if scope == catalog.scope and connector is catalog.db_connector:
         return catalog
-    return CatalogStore(catalog.catalog_dir,
+    return type(catalog)(catalog.catalog_dir,
                         db_connector=connector if catalog._check_physical or connector is not catalog.db_connector else None,
-                        scope=scope, distractor_tables=catalog._distractors)
+                        scope=scope, distractor_tables=catalog._distractors,
+                        distractor_relations=catalog._distractor_relations, distractor_metrics=catalog._distractor_metrics)
 
 
 def _policy_chunks(question, checklist, catalog):
@@ -155,7 +156,8 @@ def _run_data(state, catalog, connector, context, as_of, config, thinking_mode, 
     state.trace("tool_loop", "模型工具循环", "转兜底" if loop["needs_fallback"] else
                 status_labels.get(loop["status"], "通过"),
                 verify_retries=loop.get("verify_retries", 0), llm_calls=loop.get("llm_calls", 0),
-                total_tokens=loop.get("total_tokens", 0), verification=loop.get("last_verification"))
+                total_tokens=loop.get("total_tokens", 0), verification=loop.get("last_verification"),
+                **({"table_choice_reason": loop["table_choice_reason"]} if loop.get("table_choice_reason") else {}))
     if not loop["needs_fallback"]:
         return loop
     result = fallback.run_fallback(
@@ -178,7 +180,7 @@ def _run_data(state, catalog, connector, context, as_of, config, thinking_mode, 
 
 
 def run_query_v3(
-    question: str, *, scope: str = "phase1", as_of: str = DEFAULT_AS_OF,
+    question: str, *, scope: str = "all", as_of: str = DEFAULT_AS_OF,
     context: QueryContext | None = None, config: dict | None = None, thinking_mode: str | None = None,
     eval_mode: bool = False, shadow_fallback: bool = False, catalog: CatalogStore | None = None,
     connector: SQLiteConnector | None = None, llm_caller=None,

@@ -15,8 +15,8 @@ from itertools import combinations, islice
 from time import monotonic
 
 if __package__:
-    from .catalog.store import CatalogStore
-    from .db_connector import QueryContext, QueryTimeoutError, SQLiteConnector
+    from .catalog.store import CatalogStore, _text
+    from .db_connector import QueryContext, QueryTimeoutError, SQLiteConnector, _lookup_text
     from .project_paths import DEFAULT_AS_OF
     from .security_policy import (
         SQLExecutionError, SecurityViolationError, _ReadonlyAuthorizer,
@@ -24,8 +24,8 @@ if __package__:
     )
     from .time_resolver import normalize_period_bounds
 else:
-    from catalog.store import CatalogStore
-    from db_connector import QueryContext, QueryTimeoutError, SQLiteConnector
+    from catalog.store import CatalogStore, _text
+    from db_connector import QueryContext, QueryTimeoutError, SQLiteConnector, _lookup_text
     from project_paths import DEFAULT_AS_OF
     from security_policy import (
         SQLExecutionError, SecurityViolationError, _ReadonlyAuthorizer,
@@ -75,8 +75,8 @@ _TOOL_SPECS = {
     "dry_run_sql": ("在只读数据库试跑 SQL 并返回少量样本或执行错误。", {
         "sql": _TEXT, "max_rows": _INTEGER,
     }, ("sql",)),
-    "submit_answer": ("提交最终 SQL、说明和制度引用。", {
-        "sql": _TEXT, "explanation": _TEXT, "policy_citations": _nullable(_TEXT_LIST),
+    "submit_answer": ("提交最终 SQL、说明和制度引用。若有多张相近候选表，请填写选表依据。", {
+        "sql": _TEXT, "explanation": _TEXT, "policy_citations": _nullable(_TEXT_LIST), "table_choice_reason": _TEXT,
     }, ("sql",)),
 }
 
@@ -153,6 +153,20 @@ def _clip(result, budget, *, drop=(), notice=_TRUNCATION):
 
 def _select(entry, keys):
     return {key: entry[key] for key in keys if key in entry}
+
+
+def _fuzzy_values(tokens, rows, limit):
+    def bigrams(text):
+        return {text[index:index + 2] for index in range(len(text) - 1)} or {text}
+
+    expected = bigrams("".join(tokens))
+    ranked = []
+    for row in rows:
+        actual = bigrams("".join(_lookup_text(row[0]).split()))
+        if overlap := expected & actual:
+            ranked.append((len(overlap) / len(expected | actual), row))
+    ranked.sort(key=lambda item: (item[0], item[1][1]), reverse=True)
+    return [row for _, row in ranked[:limit]]
 
 
 def _positive(value):
@@ -235,9 +249,10 @@ class UnifiedToolbox:
         context: QueryContext | None = None, scope: str | None = None,
     ):
         # 目录的单项读取和日期查询使用实例作用域，独立视图可避免修改共享实例。
-        self.catalog = catalog if scope in (None, catalog.scope) else CatalogStore(
+        self.catalog = catalog if scope in (None, catalog.scope) else type(catalog)(
             catalog.catalog_dir, db_connector=catalog.db_connector if catalog._check_physical else None, scope=scope,
-            distractor_tables=catalog._distractors,
+            distractor_tables=catalog._distractors, distractor_relations=catalog._distractor_relations,
+            distractor_metrics=catalog._distractor_metrics,
         )
         self.connector = connector
         self.as_of = as_of
@@ -303,6 +318,12 @@ class UnifiedToolbox:
         # 多取一项，以区分恰好达到上限和实际有结果被截断。
         matches = self.catalog.search(query, [kind[:-1] for kind in selected], min(top_k, 12) + 1)
         result = {"ok": True, "tables": [], "fields": [], "metrics": [], "enums": [], "truncated": False}
+        dates = {}
+        if matches["tables"] and not (self.context and (self.context.row_filters or self.context.denied_columns)
+                                       or getattr(self.connector, "sensitive", None)):
+            dates = self.catalog.get_table_max_dates(self.as_of)
+        for entry in matches["tables"]:
+            entry["latest_data_date"] = dates.get(entry["table"]) or entry.get("latest_data_date")
         for key, limit in _CATALOG_LIMITS.items():
             entries = matches[key]
             if key in {"fields", "enums"}:
@@ -310,6 +331,13 @@ class UnifiedToolbox:
             limit = min(top_k, limit)
             result["truncated"] |= len(entries) > limit
             result[key] = [self._search_summary(key, item) for item in entries[:limit]]
+            if key == "tables":
+                for summary in result[key]:
+                    if summary["default_time_field"] and self._denied(summary["table"], summary["default_time_field"]):
+                        summary.update(default_time_field=None, latest_data_date=None)
+                    table = self.catalog.get_table(summary["table"]) or {}
+                    hidden = {column for column in table.get("fields", {}) if self._denied(summary["table"], column)}
+                    summary.update(_hide_identifiers({key: summary[key] for key in ("description", "notes")}, hidden))
         notice = "检索结果已截断，请使用更具体的关键词"
         if result["truncated"] or len(_json(result)) > 4000:
             result.update(truncated=True, truncation_notice=notice)
@@ -336,7 +364,11 @@ class UnifiedToolbox:
     @staticmethod
     def _search_summary(kind, entry):
         if kind == "tables":
-            summary = _select(entry, ("table", "name", "description", "default_time_field", "score"))
+            notes = entry.get("notes") or entry.get("usage_notes") or ""
+            summary = {key: entry.get(key) for key in ("table", "name", "description", "default_time_field",
+                                                      "latest_data_date", "usage_scope", "score")}
+            summary["usage_scope"] = summary["usage_scope"] or "default"
+            summary["notes"] = _preview("；".join(map(str, notes)) if isinstance(notes, list) else str(notes), 120)
         elif kind == "fields":
             summary = _select(entry, ("table", "column", "business_name", "short_aliases",
                                       "semantic_role", "description", "score"))
@@ -445,30 +477,78 @@ class UnifiedToolbox:
             return _error("INVALID_PARAM", "取值条数必须是正整数")
         limit = min(limit, 20)
         table_sql, column_sql = sql_identifier(table_name), sql_identifier(column_name)
-        sql = f"""
-            WITH grouped AS (
-                SELECT {column_sql} AS value, COUNT(*) AS count FROM {table_sql}
-                WHERE {column_sql} IS NOT NULL
-                  AND (:keyword IS NULL OR instr(lower(CAST({column_sql} AS TEXT)), lower(:keyword)) > 0)
-                GROUP BY {column_sql}
-            )
-            SELECT value, count, COUNT(*) OVER () AS total_distinct
-            FROM grouped ORDER BY count DESC, value LIMIT :limit
-        """
-        execution = self.connector.execute_readonly(
-            sql, {"keyword": keyword or None, "limit": limit},
-            max_rows=limit, context=self._query_context(),
-        )
-        rows = execution["rows"]
-        values = [{"value": _sql_cell(value), "count": count} for value, count, _ in rows]
-        total = rows[0][2] if rows else 0
         metadata = self.catalog.get_enum_and_cleaning(table_name, column_name)
+        tokens = _lookup_text(keyword or "").split()
+        mode, matched_aliases = "frequency", []
+
+        def read(predicate="", params=None, cap=limit):
+            sql = f"""
+                WITH grouped AS (
+                    SELECT {column_sql} AS value, COUNT(*) AS count FROM {table_sql}
+                    WHERE {column_sql} IS NOT NULL {predicate}
+                    GROUP BY {column_sql}
+                )
+                SELECT value, count, COUNT(*) OVER () AS total_distinct
+                FROM grouped ORDER BY count DESC, value LIMIT :limit
+            """
+            return self.connector.execute_readonly(
+                sql, {**(params or {}), "limit": cap}, max_rows=cap, context=self._query_context(),
+            )["rows"]
+
+        rows = []
+        if tokens:
+            normalized = "".join(tokens)
+            synonyms = self.catalog._synonyms(_text(keyword))
+            terms = {normalized, *("".join(_lookup_text(term).split()) for term in synonyms)}
+            variants = (terms - {""}) if synonyms else set()
+            for code, entry in metadata["enums"].items():
+                aliases = {code, entry["label"], *entry.get("aliases", ())}
+                keys = {"".join(_lookup_text(alias).split()) for alias in aliases}
+                if terms & keys:
+                    matched_aliases.extend(sorted(alias for alias in aliases
+                                                  if "".join(_lookup_text(alias).split()) in terms))
+                    variants.update(keys - {""})
+            operand = f"lookup_text({column_sql})"
+            if variants:
+                keys = {f"alias_{index}": value for index, value in enumerate(sorted(variants))}
+                placeholders = ", ".join(f":{key}" for key in keys)
+                rows = read(f"AND replace({operand}, ' ', '') IN ({placeholders})", keys)
+                mode = "enum_alias" if matched_aliases else "synonym_alias"
+                if rows and not matched_aliases:
+                    matched_aliases = [term for term in synonyms if "".join(_lookup_text(term).split())
+                                       in {"".join(_lookup_text(row[0]).split()) for row in rows}]
+            if not rows:
+                keys = {f"token_{index}": token for index, token in enumerate(dict.fromkeys(tokens))}
+                predicate = " AND ".join(f"instr({operand}, :{key}) > 0" for key in keys)
+                rows = read(f"AND {predicate}", keys)
+                mode = "multi_token"
+        else:
+            rows = read()
+
+        total = rows[0][2] if rows else 0
+        notice = ""
+        if tokens and not rows:
+            samples = read(cap=500)
+            total = samples[0][2] if samples else 0
+            if total <= 500:
+                rows = _fuzzy_values(tokens, samples, min(limit, 10))
+                mode = "fuzzy_candidates"
+                notice = "以下是近似候选，请确认实际取值后再筛选。"
+            else:
+                rows = samples[:limit]
+                mode = "frequency_sample"
+                notice = "未找到匹配项，以下为常见真实取值。请缩小关键词范围后重试。"
+        values = [{"value": _sql_cell(value), "count": count} for value, count, _ in rows]
         result = {
             "ok": True, "enum_mappings": metadata["enums"], "cleaning_rules": metadata["cleaning_rules"],
-            "distinct_values": values, "total_distinct": total,
+            "distinct_values": values, "total_distinct": total, "match_mode": mode,
             "truncated": total > len(values) or any(item["value"] != row[0] for item, row in zip(values, rows)),
         }
-        return _clip(result, 4000, drop=("distinct_values", "enum_mappings", "cleaning_rules"),
+        if matched_aliases:
+            result["matched_aliases"] = list(dict.fromkeys([keyword.strip(), *matched_aliases]))
+        if notice:
+            result["notice"] = notice
+        return _clip(result, 4000, drop=("distinct_values", "enum_mappings", "cleaning_rules", "matched_aliases"),
                      notice="取值结果已截断，请提供更具体的关键词")
 
     @_tracked
@@ -561,18 +641,20 @@ class UnifiedToolbox:
         return self._run_sql(sql, max_rows)
 
     @_tracked
-    def submit_answer(self, sql: str, explanation: str = "", policy_citations: list[str] | None = None) -> dict:
+    def submit_answer(self, sql: str, explanation: str = "", policy_citations: list[str] | None = None,
+                      table_choice_reason: str = "") -> dict:
         citations = list(policy_citations or [])
+        reason = _preview(table_choice_reason.strip(), 300)
         if self.verifier_callback is not None:
             verification = self.verifier_callback(sql=sql, explanation=explanation, policy_citations=citations)
             if not verification.get("ok"):
                 return _clip(_error("VERIFICATION_FAILED", "交付前核对未通过，请根据缺漏修改",
                                     verification=deepcopy(verification)), 1500)
             return {"ok": True, "sql": sql, "explanation": explanation, "policy_citations": citations,
-                    "verification": verification}
+                    "verification": verification, "table_choice_reason": reason}
         result = self._run_sql(sql, 20)
         if result["ok"]:
-            result.update(sql=sql, explanation=explanation, policy_citations=citations)
+            result.update(sql=sql, explanation=explanation, policy_citations=citations, table_choice_reason=reason)
         return result
 
     openai_tool_schemas = staticmethod(openai_tool_schemas)

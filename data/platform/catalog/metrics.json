@@ -412,7 +412,11 @@
       ],
       "calculation_notes": "用额度按成功放款认定。同一用户多笔授信或支用仍只计一人。",
       "as_of_mode": "current_only",
-      "spans_entities": true
+      "spans_entities": true,
+      "lineage_components": {
+        "numerator": "获批授信中至少一笔借款成功放款的去重用户数",
+        "denominator": "按授信申请日归属的获批授信去重用户数"
+      }
     },
     {
       "metric_id": "credit_apply_user_cnt",
@@ -902,7 +906,11 @@
       ],
       "calculation_notes": "按获批进件衡量实际使用。同一进件多次借款只计一笔成功支用。",
       "as_of_mode": "current_only",
-      "spans_entities": true
+      "spans_entities": true,
+      "lineage_components": {
+        "numerator": "至少一笔借款成功放款的获批授信申请数，每笔授信只计一次",
+        "denominator": "按授信申请日归属的获批授信申请数"
+      }
     },
     {
       "metric_id": "credit_high_risk_apply_rate",
@@ -936,7 +944,11 @@
         "dwd_user_risk_level_hist"
       ],
       "calculation_notes": "还原进件当时的客户结构，按申请日关联有效区间。审批评级是另一项风险信息。",
-      "as_of_mode": "current_only"
+      "as_of_mode": "current_only",
+      "lineage_components": {
+        "numerator": "申请日有效风险等级为高风险的授信申请数",
+        "denominator": "能匹配申请日有效风险版本的授信申请数"
+      }
     },
     {
       "metric_id": "credit_high_risk_curr_rate",
@@ -970,7 +982,11 @@
         "dwd_user_info"
       ],
       "calculation_notes": "用观测日当前风险等级回标历史进件。按进件计数，同一客户可有多笔。",
-      "as_of_mode": "current_only"
+      "as_of_mode": "current_only",
+      "lineage_components": {
+        "numerator": "观测日最新风险等级为高风险的授信申请数",
+        "denominator": "能关联当前用户信息的授信申请数"
+      }
     },
     {
       "metric_id": "loan_apply_user_cnt",
@@ -1593,8 +1609,6 @@
       "as_of_mode": "point_in_time",
       "linked_dimensions": {
         "join_table": "dwd_loan_application",
-        "join_alias": "l",
-        "join_on": "\"dwd_repay_schedule\".\"loan_apply_id\" = l.\"loan_apply_id\"",
         "dimensions": [
           "product_type"
         ],
@@ -1602,7 +1616,7 @@
           "expected_measure_expr": "principal_due - paid_principal",
           "require_empty_base_where": true,
           "extra_where": [
-            "l.disbursement_time < date(:as_of, '+1 day')"
+            "dwd_loan_application.disbursement_time < date(:as_of, '+1 day')"
           ],
           "measure_expr": "SUM(principal_due - CASE WHEN paid_date <= :as_of THEN paid_principal WHEN partial_paid_date <= :as_of THEN partial_paid_principal ELSE 0 END)"
         }
@@ -1756,8 +1770,7 @@
       "compose_mode": "custom_sql",
       "custom_sql": "WITH open_loan AS (\n    SELECT loan_apply_id, MAX(overdue_days) AS max_dpd\n    FROM dwd_repay_schedule WHERE principal_due - paid_principal > 0\n    GROUP BY loan_apply_id\n)\nSELECT AVG(1.0 * (max_dpd > 30)) FROM open_loan",
       "depends_on": [
-        "risk_open_principal_amt",
-        "risk_m1_overdue_amt"
+        "loan_suc_order_cnt"
       ],
       "compiled_sql": "WITH open_loan AS (\n    SELECT loan_apply_id, MAX(overdue_days) AS max_dpd\n    FROM dwd_repay_schedule WHERE principal_due - paid_principal > 0\n    GROUP BY loan_apply_id\n)\nSELECT AVG(1.0 * (max_dpd > 30)) FROM open_loan",
       "last_preview_value": 0.4828425407641762,
@@ -1765,7 +1778,11 @@
         "dwd_repay_schedule"
       ],
       "calculation_notes": "一笔借款多期达到阈值只计一次，分母也按在贷借款去重。",
-      "as_of_mode": "current_only"
+      "as_of_mode": "current_only",
+      "lineage_components": {
+        "numerator": "至少一期未偿本金且逾期超过 30 天的在贷借款去重笔数",
+        "denominator": "至少一期仍欠本金的在贷借款去重笔数"
+      }
     },
     {
       "metric_id": "risk_m3_amt_rate",
@@ -1823,8 +1840,7 @@
       "compose_mode": "custom_sql",
       "custom_sql": "WITH open_loan AS (\n    SELECT loan_apply_id, MAX(overdue_days) AS max_dpd\n    FROM dwd_repay_schedule WHERE principal_due - paid_principal > 0\n    GROUP BY loan_apply_id\n)\nSELECT AVG(1.0 * (max_dpd > 90)) FROM open_loan",
       "depends_on": [
-        "risk_open_principal_amt",
-        "risk_m3_overdue_amt"
+        "loan_suc_order_cnt"
       ],
       "compiled_sql": "WITH open_loan AS (\n    SELECT loan_apply_id, MAX(overdue_days) AS max_dpd\n    FROM dwd_repay_schedule WHERE principal_due - paid_principal > 0\n    GROUP BY loan_apply_id\n)\nSELECT AVG(1.0 * (max_dpd > 90)) FROM open_loan",
       "last_preview_value": 0.41859333171087854,
@@ -1832,7 +1848,11 @@
         "dwd_repay_schedule"
       ],
       "calculation_notes": "用于比较长期逾期借款覆盖面。同一笔借款跨期多次达到阈值仍只计一次。",
-      "as_of_mode": "current_only"
+      "as_of_mode": "current_only",
+      "lineage_components": {
+        "numerator": "至少一期未偿本金且逾期超过 90 天的在贷借款去重笔数",
+        "denominator": "至少一期仍欠本金的在贷借款去重笔数"
+      }
     },
     {
       "metric_id": "risk_fpd7_order_rate",
@@ -1884,6 +1904,10 @@
           "p.overdue_days": "(julianday(CASE WHEN p.paid_date <= :as_of THEN p.paid_date ELSE :as_of END) - julianday({due}))",
           "p.due_date": "{due}"
         }
+      },
+      "lineage_components": {
+        "numerator": "成熟队列中首期逾期超过 7 天的借款笔数",
+        "denominator": "首期应还日距观测日超过 7 天的成功放款笔数"
       }
     },
     {
@@ -1936,6 +1960,10 @@
           "p.overdue_days": "(julianday(CASE WHEN p.paid_date <= :as_of THEN p.paid_date ELSE :as_of END) - julianday({due}))",
           "p.due_date": "{due}"
         }
+      },
+      "lineage_components": {
+        "numerator": "成熟队列中首期逾期超过 30 天的合同放款本金",
+        "denominator": "首期应还日距观测日超过 30 天的合同放款本金"
       }
     },
     {
@@ -1969,7 +1997,11 @@
         "dwd_repay_schedule"
       ],
       "calculation_notes": "此前晚还后已经清偿与当前仍逾期均计，分母只保留首期应还日早于观察日的成功放款。",
-      "as_of_mode": "current_only"
+      "as_of_mode": "current_only",
+      "lineage_components": {
+        "numerator": "成熟队列中曾有任一期逾期的借款去重笔数",
+        "denominator": "首期应还日早于观测日的成功放款笔数"
+      }
     },
     {
       "metric_id": "risk_roll_m0_m1_rate",
@@ -1995,8 +2027,7 @@
       "compose_mode": "custom_sql",
       "custom_sql": "WITH RECURSIVE months(month_start) AS (\n    VALUES (:period_start) UNION ALL\n    SELECT date(month_start, '+1 month') FROM months WHERE month_start < date(:period_end, 'start of month')\n), cuts AS (\n    SELECT date(month_start, '+1 month', '-1 day') AS observed FROM months\n), open_loans AS (\n    SELECT c.observed, l.loan_apply_id,\n           MAX(0, MAX(julianday(c.observed) - julianday(CASE\n               WHEN p.extension_date > c.observed THEN p.original_due_date ELSE p.due_date END))) AS age\n    FROM cuts c\n    JOIN dwd_loan_application l ON l.disbursement_time < date(c.observed, '+1 day')\n    JOIN dwd_repay_schedule p ON l.loan_apply_id = p.loan_apply_id\n    WHERE (p.paid_date IS NULL OR p.paid_date > c.observed)\n    GROUP BY c.observed, l.loan_apply_id\n)\nSELECT AVG(CASE WHEN next.age BETWEEN 31 AND 60 THEN 1.0 ELSE 0.0 END)\nFROM open_loans prev\nLEFT JOIN open_loans next ON next.loan_apply_id = prev.loan_apply_id\n AND next.observed = date(prev.observed, 'start of month', '+2 months', '-1 day')\nWHERE prev.observed < :period_end AND prev.age BETWEEN 0 AND 30",
       "depends_on": [
-        "loan_suc_order_cnt",
-        "risk_open_principal_amt"
+        "loan_suc_order_cnt"
       ],
       "compiled_sql": "WITH RECURSIVE months(month_start) AS (\n    VALUES (:period_start) UNION ALL\n    SELECT date(month_start, '+1 month') FROM months WHERE month_start < date(:period_end, 'start of month')\n), cuts AS (\n    SELECT date(month_start, '+1 month', '-1 day') AS observed FROM months\n), open_loans AS (\n    SELECT c.observed, l.loan_apply_id,\n           MAX(0, MAX(julianday(c.observed) - julianday(CASE\n               WHEN p.extension_date > c.observed THEN p.original_due_date ELSE p.due_date END))) AS age\n    FROM cuts c\n    JOIN dwd_loan_application l ON l.disbursement_time < date(c.observed, '+1 day')\n    JOIN dwd_repay_schedule p ON l.loan_apply_id = p.loan_apply_id\n    WHERE (p.paid_date IS NULL OR p.paid_date > c.observed)\n    GROUP BY c.observed, l.loan_apply_id\n)\nSELECT AVG(CASE WHEN next.age BETWEEN 31 AND 60 THEN 1.0 ELSE 0.0 END)\nFROM open_loans prev\nLEFT JOIN open_loans next ON next.loan_apply_id = prev.loan_apply_id\n AND next.observed = date(prev.observed, 'start of month', '+2 months', '-1 day')\nWHERE prev.observed < :period_end AND prev.age BETWEEN 0 AND 30",
       "last_preview_value": 0.03909982611044519,
@@ -2005,7 +2036,11 @@
         "dwd_repay_schedule"
       ],
       "calculation_notes": "M0 为最大未偿 DPD 0–30 天，M1 为 31–60 天。次月末必须仍在贷且恰好处于 M1，次月结清保留在起始分母。",
-      "as_of_mode": "current_only"
+      "as_of_mode": "current_only",
+      "lineage_components": {
+        "numerator": "M0 起始队列中次月末仍在贷且进入 M1 的借款观察对数",
+        "denominator": "起始月末在贷且处于 M0 的借款观察对数"
+      }
     },
     {
       "metric_id": "risk_roll_m1_m2_rate",
@@ -2031,8 +2066,7 @@
       "compose_mode": "custom_sql",
       "custom_sql": "WITH RECURSIVE months(month_start) AS (\n    VALUES (:period_start) UNION ALL\n    SELECT date(month_start, '+1 month') FROM months WHERE month_start < date(:period_end, 'start of month')\n), cuts AS (\n    SELECT date(month_start, '+1 month', '-1 day') AS observed FROM months\n), open_loans AS (\n    SELECT c.observed, l.loan_apply_id,\n           MAX(0, MAX(julianday(c.observed) - julianday(CASE\n               WHEN p.extension_date > c.observed THEN p.original_due_date ELSE p.due_date END))) AS age\n    FROM cuts c\n    JOIN dwd_loan_application l ON l.disbursement_time < date(c.observed, '+1 day')\n    JOIN dwd_repay_schedule p ON l.loan_apply_id = p.loan_apply_id\n    WHERE (p.paid_date IS NULL OR p.paid_date > c.observed)\n    GROUP BY c.observed, l.loan_apply_id\n)\nSELECT AVG(CASE WHEN next.age BETWEEN 61 AND 90 THEN 1.0 ELSE 0.0 END)\nFROM open_loans prev\nLEFT JOIN open_loans next ON next.loan_apply_id = prev.loan_apply_id\n AND next.observed = date(prev.observed, 'start of month', '+2 months', '-1 day')\nWHERE prev.observed < :period_end AND prev.age BETWEEN 31 AND 60",
       "depends_on": [
-        "loan_suc_order_cnt",
-        "risk_m1_overdue_amt"
+        "loan_suc_order_cnt"
       ],
       "compiled_sql": "WITH RECURSIVE months(month_start) AS (\n    VALUES (:period_start) UNION ALL\n    SELECT date(month_start, '+1 month') FROM months WHERE month_start < date(:period_end, 'start of month')\n), cuts AS (\n    SELECT date(month_start, '+1 month', '-1 day') AS observed FROM months\n), open_loans AS (\n    SELECT c.observed, l.loan_apply_id,\n           MAX(0, MAX(julianday(c.observed) - julianday(CASE\n               WHEN p.extension_date > c.observed THEN p.original_due_date ELSE p.due_date END))) AS age\n    FROM cuts c\n    JOIN dwd_loan_application l ON l.disbursement_time < date(c.observed, '+1 day')\n    JOIN dwd_repay_schedule p ON l.loan_apply_id = p.loan_apply_id\n    WHERE (p.paid_date IS NULL OR p.paid_date > c.observed)\n    GROUP BY c.observed, l.loan_apply_id\n)\nSELECT AVG(CASE WHEN next.age BETWEEN 61 AND 90 THEN 1.0 ELSE 0.0 END)\nFROM open_loans prev\nLEFT JOIN open_loans next ON next.loan_apply_id = prev.loan_apply_id\n AND next.observed = date(prev.observed, 'start of month', '+2 months', '-1 day')\nWHERE prev.observed < :period_end AND prev.age BETWEEN 31 AND 60",
       "last_preview_value": 0.8429276315789473,
@@ -2041,7 +2075,11 @@
         "dwd_repay_schedule"
       ],
       "calculation_notes": "M2 为最大未偿 DPD 61–90 天。只用相邻完整月末，次月结清保留在起始分母，不能用当前状态回填历史。",
-      "as_of_mode": "current_only"
+      "as_of_mode": "current_only",
+      "lineage_components": {
+        "numerator": "M1 起始队列中次月末仍在贷且进入 M2 的借款观察对数",
+        "denominator": "起始月末在贷且处于 M1 的借款观察对数"
+      }
     },
     {
       "metric_id": "risk_vintage_mob3_m1_amt",
@@ -2393,8 +2431,7 @@
       "compose_mode": "custom_sql",
       "custom_sql": "SELECT AVG(1.0 * (e.loan_apply_id IS NOT NULL))\nFROM dwd_loan_application l JOIN dim_loan_product cfg ON l.product_id = cfg.product_id\nJOIN dwd_repay_schedule p ON p.loan_apply_id = l.loan_apply_id AND p.installment_no = 1\nLEFT JOIN dwd_repay_early_settlement e ON e.loan_apply_id = l.loan_apply_id AND e.settlement_status = 'completed'\nWHERE l.loan_status = 'disbursed' AND cfg.allow_early_settle = 1 AND p.due_date <= :as_of",
       "depends_on": [
-        "loan_suc_order_cnt",
-        "repay_early_settle_amt"
+        "loan_suc_order_cnt"
       ],
       "compiled_sql": "SELECT AVG(1.0 * (e.loan_apply_id IS NOT NULL))\nFROM dwd_loan_application l JOIN dim_loan_product cfg ON l.product_id = cfg.product_id\nJOIN dwd_repay_schedule p ON p.loan_apply_id = l.loan_apply_id AND p.installment_no = 1\nLEFT JOIN dwd_repay_early_settlement e ON e.loan_apply_id = l.loan_apply_id AND e.settlement_status = 'completed'\nWHERE l.loan_status = 'disbursed' AND cfg.allow_early_settle = 1 AND p.due_date <= :as_of",
       "last_preview_value": 0.12129934210526316,
@@ -2405,7 +2442,11 @@
         "dwd_repay_schedule"
       ],
       "calculation_notes": "比较有提前结清资格的借款。只提交结清申请尚未办结的借款不计入分子。",
-      "as_of_mode": "current_only"
+      "as_of_mode": "current_only",
+      "lineage_components": {
+        "numerator": "符合资格且完成提前结清的借款笔数",
+        "denominator": "成功放款、首期已到期且产品支持提前结清的借款笔数"
+      }
     },
     {
       "metric_id": "repay_early_settle_amt",
@@ -2463,8 +2504,7 @@
       "compose_mode": "custom_sql",
       "custom_sql": "SELECT AVG(1.0 * (e.loan_apply_id IS NOT NULL))\nFROM dwd_loan_application l JOIN dim_loan_product cfg ON l.product_id = cfg.product_id\nJOIN dwd_repay_schedule p ON p.loan_apply_id = l.loan_apply_id AND p.installment_no = 1\nLEFT JOIN dwd_repay_loan_extension e ON e.loan_apply_id = l.loan_apply_id AND e.extension_status = 'effective'\nWHERE l.loan_status = 'disbursed' AND cfg.allow_extension = 1 AND p.due_date <= :as_of",
       "depends_on": [
-        "loan_suc_order_cnt",
-        "repay_extension_amt"
+        "loan_suc_order_cnt"
       ],
       "compiled_sql": "SELECT AVG(1.0 * (e.loan_apply_id IS NOT NULL))\nFROM dwd_loan_application l JOIN dim_loan_product cfg ON l.product_id = cfg.product_id\nJOIN dwd_repay_schedule p ON p.loan_apply_id = l.loan_apply_id AND p.installment_no = 1\nLEFT JOIN dwd_repay_loan_extension e ON e.loan_apply_id = l.loan_apply_id AND e.extension_status = 'effective'\nWHERE l.loan_status = 'disbursed' AND cfg.allow_extension = 1 AND p.due_date <= :as_of",
       "last_preview_value": 0.07216609303874764,
@@ -2475,7 +2515,11 @@
         "dwd_repay_schedule"
       ],
       "calculation_notes": "衡量有展期资格借款的实际展期，按是否已生效判定，请求日期与生效日期可不同。",
-      "as_of_mode": "current_only"
+      "as_of_mode": "current_only",
+      "lineage_components": {
+        "numerator": "符合资格且展期已生效的借款笔数",
+        "denominator": "成功放款、首期已到期且产品支持展期的借款笔数"
+      }
     },
     {
       "metric_id": "repay_extension_amt",
@@ -2725,7 +2769,7 @@
       "custom_sql": "WITH entered AS (SELECT DISTINCT loan_apply_id FROM dwd_coll_case)\nSELECT AVG(1.0 * (e.loan_apply_id IS NOT NULL))\nFROM dwd_loan_application l JOIN dwd_repay_schedule p ON l.loan_apply_id = p.loan_apply_id\nLEFT JOIN entered e ON l.loan_apply_id = e.loan_apply_id\nWHERE l.loan_status = 'disbursed' AND p.installment_no = 1 AND p.due_date < date(:as_of, '-30 days')",
       "depends_on": [
         "loan_suc_order_cnt",
-        "coll_entry_principal_amt"
+        "coll_entry_case_cnt"
       ],
       "compiled_sql": "WITH entered AS (SELECT DISTINCT loan_apply_id FROM dwd_coll_case)\nSELECT AVG(1.0 * (e.loan_apply_id IS NOT NULL))\nFROM dwd_loan_application l JOIN dwd_repay_schedule p ON l.loan_apply_id = p.loan_apply_id\nLEFT JOIN entered e ON l.loan_apply_id = e.loan_apply_id\nWHERE l.loan_status = 'disbursed' AND p.installment_no = 1 AND p.due_date < date(:as_of, '-30 days')",
       "last_preview_value": 0.20619170470331416,
@@ -2735,7 +2779,11 @@
         "dwd_repay_schedule"
       ],
       "calculation_notes": "首期应还日距观测日须超过 30 天才进入分母，同一借款有多个入催案件仍只计一笔借款。",
-      "as_of_mode": "current_only"
+      "as_of_mode": "current_only",
+      "lineage_components": {
+        "numerator": "成熟队列中至少有一个入催案件的借款去重笔数",
+        "denominator": "首期应还日距观测日超过 30 天的成功放款笔数"
+      }
     },
     {
       "metric_id": "coll_ptp_kept_cnt",
@@ -3153,13 +3201,15 @@
       "compose_mode": "formula",
       "depends_on": [
         "rev_upfront_fee_amt",
-        "rev_repay_charge_amt",
+        "rev_repay_interest_amt",
+        "rev_repay_fee_amt",
+        "rev_repay_penalty_amt",
         "rev_settle_penalty_amt",
         "rev_coupon_subsidy_amt",
         "loan_suc_amt"
       ],
-      "formula": "1.0 * ({rev_upfront_fee_amt} + {rev_repay_charge_amt} + {rev_settle_penalty_amt} - {rev_coupon_subsidy_amt}) / NULLIF({loan_suc_amt}, 0)",
-      "compiled_sql": "WITH _ref_0(val) AS (\nSELECT SUM(upfront_fee) AS val FROM \"dwd_loan_application\" WHERE (loan_status = 'disbursed')\n), _ref_1(val) AS (\nSELECT SUM(paid_interest + paid_fee + paid_penalty) AS val FROM \"dwd_repay_schedule\"\n), _ref_2(val) AS (\nSELECT SUM(early_settle_penalty) AS val FROM \"dwd_repay_early_settlement\" WHERE (settlement_status = 'completed')\n), _ref_3(val) AS (\nSELECT SUM(actual_subsidy_amt) AS val FROM \"dwd_mkt_coupon_grant\" WHERE (coupon_status = 'redeemed')\n), _ref_4(val) AS (\nSELECT SUM(disbursed_amount) AS val FROM \"dwd_loan_application\" WHERE (loan_status = 'disbursed')\n)\nSELECT 1.0 * ( CAST((SELECT val FROM _ref_0) AS REAL) + CAST((SELECT val FROM _ref_1) AS REAL) + CAST((SELECT val FROM _ref_2) AS REAL) - CAST((SELECT val FROM _ref_3) AS REAL) ) / NULLIF ( CAST((SELECT val FROM _ref_4) AS REAL) , 0 ) AS val",
+      "formula": "1.0 * ({rev_upfront_fee_amt} + {rev_repay_interest_amt} + {rev_repay_fee_amt} + {rev_repay_penalty_amt} + {rev_settle_penalty_amt} - {rev_coupon_subsidy_amt}) / NULLIF({loan_suc_amt}, 0)",
+      "compiled_sql": "WITH part_0(val) AS (\nSELECT SUM(upfront_fee) AS val FROM \"dwd_loan_application\" WHERE (loan_status = 'disbursed')\n), part_1(val) AS (\nSELECT SUM(paid_interest) AS val FROM \"dwd_repay_schedule\"\n), part_2(val) AS (\nSELECT SUM(paid_fee) AS val FROM \"dwd_repay_schedule\"\n), part_3(val) AS (\nSELECT SUM(paid_penalty) AS val FROM \"dwd_repay_schedule\"\n), part_4(val) AS (\nSELECT SUM(early_settle_penalty) AS val FROM \"dwd_repay_early_settlement\" WHERE (settlement_status = 'completed')\n), part_5(val) AS (\nSELECT SUM(actual_subsidy_amt) AS val FROM \"dwd_mkt_coupon_grant\" WHERE (coupon_status = 'redeemed')\n), part_6(val) AS (\nSELECT SUM(disbursed_amount) AS val FROM \"dwd_loan_application\" WHERE (loan_status = 'disbursed')\n) SELECT 1.0 * (part_0.val + part_1.val + part_2.val + part_3.val + part_4.val - part_5.val) / NULLIF(part_6.val, 0) AS val FROM part_0, part_1, part_2, part_3, part_4, part_5, part_6",
       "last_preview_value": 0.06094674630323153,
       "sql_tables": [
         "dwd_loan_application",
@@ -3203,6 +3253,87 @@
         "dwd_mkt_coupon_grant"
       ],
       "calculation_notes": "使用实际核销补贴。券面值和预估营销投入分别核算，分母取同一观测范围的成功放款本金。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "rev_repay_interest_amt",
+      "name": "还款实收利息",
+      "department_owner": "资金财务",
+      "unit": "元",
+      "business_definition": "加总分期还款中的实收利息。",
+      "default_time_field": "dwd_repay_schedule.paid_date",
+      "metric_type": "atomic",
+      "aliases": [],
+      "domain": "收益与定价",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_repay_schedule"
+      ],
+      "conflict_group": null,
+      "aggregation": "SUM",
+      "base_where": [],
+      "measure_expr": "paid_interest",
+      "source_table": "dwd_repay_schedule",
+      "compiled_sql": "SELECT SUM(paid_interest) AS val FROM \"dwd_repay_schedule\"",
+      "last_preview_value": 2851415.25,
+      "sql_tables": [
+        "dwd_repay_schedule"
+      ],
+      "calculation_notes": "按还款实收口径统计，排除未来计划收款和分期偿还本金。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "rev_repay_fee_amt",
+      "name": "还款实收服务费",
+      "department_owner": "资金财务",
+      "unit": "元",
+      "business_definition": "加总分期还款中的实收服务费。",
+      "default_time_field": "dwd_repay_schedule.paid_date",
+      "metric_type": "atomic",
+      "aliases": [],
+      "domain": "收益与定价",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_repay_schedule"
+      ],
+      "conflict_group": null,
+      "aggregation": "SUM",
+      "base_where": [],
+      "measure_expr": "paid_fee",
+      "source_table": "dwd_repay_schedule",
+      "compiled_sql": "SELECT SUM(paid_fee) AS val FROM \"dwd_repay_schedule\"",
+      "last_preview_value": 468396.61,
+      "sql_tables": [
+        "dwd_repay_schedule"
+      ],
+      "calculation_notes": "按还款实收口径统计，排除未来计划收款和分期偿还本金。",
+      "as_of_mode": "current_only"
+    },
+    {
+      "metric_id": "rev_repay_penalty_amt",
+      "name": "还款实收罚息",
+      "department_owner": "资金财务",
+      "unit": "元",
+      "business_definition": "加总分期还款中的实收罚息。",
+      "default_time_field": "dwd_repay_schedule.paid_date",
+      "metric_type": "atomic",
+      "aliases": [],
+      "domain": "收益与定价",
+      "answer_type": "scalar_number",
+      "primary_tables": [
+        "dwd_repay_schedule"
+      ],
+      "conflict_group": null,
+      "aggregation": "SUM",
+      "base_where": [],
+      "measure_expr": "paid_penalty",
+      "source_table": "dwd_repay_schedule",
+      "compiled_sql": "SELECT SUM(paid_penalty) AS val FROM \"dwd_repay_schedule\"",
+      "last_preview_value": 57925.9,
+      "sql_tables": [
+        "dwd_repay_schedule"
+      ],
+      "calculation_notes": "按还款实收口径统计，排除未来计划收款和分期偿还本金。",
       "as_of_mode": "current_only"
     }
   ]

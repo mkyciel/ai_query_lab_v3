@@ -139,7 +139,8 @@ window.TraceInspector = (() => {
     return el("div", {class: "stack"},
       pairs([["采用路径", routes[path] || path], ["判定依据", data.route_reason]]),
       data.trace_steps?.length ? table(["执行阶段", "状态", "依据或耗时"], data.trace_steps.map(step => [
-        step.label || step.stage, step.status, step.reason || ms(step.elapsed_ms)
+        step.label || step.stage, step.status,
+        step.table_choice_reason ? `选表依据：${step.table_choice_reason}` : step.reason || ms(step.elapsed_ms)
       ])) : el("p", {class: "muted"}, "报告未记录阶段明细"));
   }
 

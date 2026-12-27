@@ -23,7 +23,7 @@ _BROAD_TERMS = frozenset("""
 """.split())
 _STRUCTURAL_TERMS = (
     "截至观测日", "唯一", "所属", "当前", "配置", "记录", "该笔", "该案",
-    "是否", "支持", "发生", "采用", "对应", "实际", "正式", "的",
+    "支持", "发生", "采用", "对应", "实际", "正式", "的",
 )
 _INCOMPLETE_ENDINGS = ("的", "唯一", "业务", "配置", "记录", "生效", "所属", "发生")
 _CHINESE_ALIAS = re.compile(r"[\u3400-\u9fff]{2,8}")
@@ -33,6 +33,22 @@ _MANUAL_SOURCE = "man" "ual"
 
 def _alias_candidates(name):
     # 从改动最少的词干开始，优先保留原名中的限定成分。
+    name = name.strip()
+    if name.startswith("是否"):
+        noun = re.sub(r"^是否[有为]?", "", name, count=1)
+        if noun.startswith("命中"):
+            noun = noun[len("命中"):]
+            if noun and len(noun) <= 5:
+                yield noun.removesuffix("标识") + "命中标记"
+        elif noun.startswith("允许"):
+            noun = noun[len("允许"):]
+            if noun and len(noun) <= 6:
+                yield noun + "许可"
+        elif _CHINESE_ALIAS.fullmatch(noun) and noun not in _BROAD_TERMS and noun.endswith(
+            ("标记", "标识", "标签", "记录", "状态", "资格", "用户", "客户", "版本", "权限", "客群")
+        ):
+            yield noun
+        return
     queue = deque([name.strip()])
     seen = set(queue)
     while queue:
@@ -52,9 +68,10 @@ def _alias_candidates(name):
                 seen.add(candidate)
 
 
-def plan_alias_changes(snapshot):
+def plan_alias_changes(snapshot, reviewed_aliases=None):
     """按表预留现有名称，并让每个新建议仅归属一个字段。"""
     changes = []
+    reviewed_aliases = reviewed_aliases or {}
     for table, entry in snapshot["entities"]["tables"].items():
         fields = entry["fields"]
         aliases = {}
@@ -62,7 +79,8 @@ def plan_alias_changes(snapshot):
         for column, field in fields.items():
             existing = field.get("short_aliases") or []
             aliases[column] = (existing if field.get("name_source") == _MANUAL_SOURCE else
-                               [alias for alias in existing if _text(alias) not in _BROAD_TERMS])
+                               reviewed_aliases.get(f"{table}.{column}",
+                                                    [alias for alias in existing if _text(alias) not in _BROAD_TERMS]))
             for term in (column, field.get("business_name"), *aliases[column], *(field.get("time_aliases") or [])):
                 if term:
                     owners[_text(term)].add(column)
@@ -80,7 +98,11 @@ def plan_alias_changes(snapshot):
                 and not column.casefold().endswith("_id")
                 and field.get("time_role") != "technical"
             )
-            if can_suggest and (not after or redundant):
+            qualified = f"{table}.{column}"
+            if qualified in reviewed_aliases:
+                if any(owners[_text(alias)] - {column} for alias in after):
+                    raise ValueError(f"审定短别名与同表其他字段重复（{qualified}）")
+            elif can_suggest and (not after or redundant):
                 suggestions = []
                 for candidate in _alias_candidates(name):
                     term = _text(candidate)
@@ -93,6 +115,7 @@ def plan_alias_changes(snapshot):
                 if suggestions:
                     after = suggestions
             if before != after:
+                after = [alias for alias in after if not owners[_text(alias)] - {column}]
                 changes.append({"table": table, "column": column, "before": before, "after": after})
     return changes
 

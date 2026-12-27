@@ -2483,6 +2483,19 @@
         "action_type = PHONE",
         "action_type = 短信"
       ]
+    },
+    {
+      "rule_id": "dwd_user_tag.preferred_channel",
+      "table": "dwd_user_tag",
+      "field": "preferred_channel",
+      "mode": "enum_case_map",
+      "rule": "去除首尾空白并统一大小写，再按枚举别名映射到规范渠道。",
+      "fallback": null,
+      "note": "APP 归入 app，小程序归入 mini_program。",
+      "dirty_examples": [
+        "APP",
+        "小程序"
+      ]
     }
   ],
   "version": 1,

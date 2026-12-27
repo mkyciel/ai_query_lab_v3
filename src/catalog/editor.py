@@ -21,7 +21,7 @@ from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.qualify import qualify
 from sqlglot.optimizer.scope import traverse_scope
 
-from .store import _JSON_FILES, _metric_tables, _text, _validate_catalog
+from .store import _JSON_FILES, _join_graph, _metric_tables, _safe_paths, _text, _validate_catalog
 
 if __package__ == "src.catalog":
     from ..db_connector import QueryContext, SQLiteConnector
@@ -447,7 +447,10 @@ class CatalogEditor:
             if single:
                 key = next(iter(before))
                 return self._save(files, data, "entities", "field", key, f"更新字段 {key}", before[key], after[key])
-            summary = f"清理 {len(before)} 个字段的短别名并提交待审" if preserve_auto_source else f"批量更新 {len(before)} 个字段"
+            summary = f"批量更新 {len(before)} 个字段"
+            if preserve_auto_source:
+                pending = sum(field.get("review_status") == "pending_review" for field in after.values())
+                summary = f"清理 {len(before)} 个字段的短别名，{pending} 个待审"
             return self._save(files, data, "entities", "field_batch", list(before), summary, before, after)
 
     @staticmethod
@@ -457,7 +460,7 @@ class CatalogEditor:
         if type(mark_reviewed) is not bool:
             raise ValueError(f"{location}的审核通过标记必须是布尔值")
         if preserve_auto_source and (field.get("name_source") == "man" "ual" or
-                                     patch.keys() != {"short_aliases"} or mark_reviewed):
+                                     patch.keys() != {"short_aliases"}):
             raise ValueError(f"{location}不可通过自动短别名流程修改")
         updated = {**field, **deepcopy(patch)}
         if updated.get("status") not in ("active", "sensitive", "deprecated"):
@@ -790,7 +793,7 @@ class CatalogEditor:
         tables, _ = _sql_references(sql, data, location)
         period = data["metrics"].get("business_period", {})
         params = {"as_of": DEFAULT_AS_OF, "period_start": period.get("start_date"), "period_end": period.get("end_date")}
-        for extra_sql in _metric_extra_queries(candidate):
+        for extra_sql in _metric_extra_queries(candidate, data):
             extra_tables, _ = _sql_references(extra_sql, data, location)
             self._execute(data, extra_sql, location, params)
             tables.update(extra_tables)
@@ -1029,7 +1032,7 @@ def _metric_references(metric, data):
     tables.update(_metric_tables(metric))
     if metric.get("default_time_field"):
         fields.add(_field_ref(data, metric["default_time_field"]))
-    for sql in _metric_extra_queries(metric):
+    for sql in _metric_extra_queries(metric, data):
         extra_tables, extra_fields = _try_sql_references(sql, data)
         tables.update(extra_tables)
         fields.update(extra_fields)
@@ -1137,7 +1140,7 @@ def _validate_expression(expression, location):
         raise ValueError(f"{location}无法解析（{error}）") from error
 
 
-def _metric_extra_queries(metric):
+def _metric_extra_queries(metric, data):
     """把可选的时点及关联维度表达式放回其 SQL 作用域。"""
     snapshot = metric.get("snapshot_config")
     if snapshot is not None:
@@ -1168,16 +1171,31 @@ def _metric_extra_queries(metric):
     if linked is not None:
         location = f"指标 {metric['metric_id']} 的关联维度"
         _object(linked, location)
-        source = sql_identifier(_nonempty(metric.get("source_table"), f"{location}的源表"))
-        target = sql_identifier(_nonempty(linked.get("join_table"), f"{location}的关联表"))
-        alias = sql_identifier(_nonempty(linked.get("join_alias"), f"{location}的关联别名"))
-        on = _nonempty(linked.get("join_on"), f"{location}的关联条件")
-        _validate_expression(on, f"{location}的关联条件")
-        from_sql = f"{source} JOIN {target} AS {alias} ON ({on})"
-        dimensions = _strings(linked.get("dimensions", []), f"{location}的维度列表")
-        for column in dimensions:
-            yield f"SELECT {alias}.{sql_identifier(column)} FROM {from_sql} LIMIT 1"
+        if __package__ == "src.catalog":
+            from ..engine.direct_compiler import _join_clause
+        else:
+            from engine.direct_compiler import _join_clause
+
+        source = _nonempty(metric.get("source_table"), f"{location}的源表")
+        target = _nonempty(linked.get("join_table"), f"{location}的关联表")
+        tables = data["entities"]["tables"]
+        graph = _join_graph(data["relations"]["relations"], tables, tables.keys())
+        paths = list(_safe_paths(graph, source, target, 2, {source}))
+        if len(paths) != 1:
+            raise ValueError(f"{location}缺少唯一安全关联路径")
+        from_sql = sql_identifier(source) + "".join(
+            _join_clause(edge, edge["from_table"], edge["to_table"]) for edge in paths[0]
+        )
+        for dimension in _strings(linked.get("dimensions", []), f"{location}的维度列表"):
+            table, column = _field_ref(data, dimension, target)
+            yield f"SELECT {sql_identifier(table)}.{sql_identifier(column)} FROM {from_sql} LIMIT 1"
         historical = _object(linked.get("historical_snapshot", {}), f"{location}的历史配置")
+        historical_alias = linked.get("join_alias")
+        if historical_alias:
+            from_sql = sql_identifier(source) + "".join(
+                _join_clause(edge, edge["from_table"], historical_alias if edge["to_table"] == target else edge["to_table"])
+                for edge in paths[0]
+            )
         predicates = _strings(historical.get("extra_where", []), f"{location}的历史条件")
         where = " WHERE " + " AND ".join(f"({term})" for term in predicates) if predicates else ""
         for key in ("measure_expr", "expected_measure_expr"):

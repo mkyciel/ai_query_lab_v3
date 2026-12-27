@@ -44,8 +44,8 @@ class TestCatalogStore(unittest.TestCase):
             self.assertEqual(sum(counts[scope].values()), 155 if scope == "phase1" else 368)
         self.assertEqual(counts["phase1"]["pending_review"], 51)
         self.assertEqual(counts["all"], {"auto_ok": 223, "pending_review": 115, "inactive": 30})
-        self.assertEqual(len(self.store.list_metrics()), 66)
-        self.assertEqual(len(self.store.list_metrics("all")), 95)
+        self.assertEqual(len(self.store.list_metrics()), 69)
+        self.assertEqual(len(self.store.list_metrics("all")), 98)
 
         product = self.store.get_field("dim_loan_product", "product_id")
         self.assertEqual(product["rollup_parent"], "product_type")

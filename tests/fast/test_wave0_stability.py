@@ -111,7 +111,8 @@ class Wave0StabilityTests(unittest.TestCase):
 
     def test_metric_name_alias_and_particle_stability(self):
         cards = self.catalog.list_metrics(scope="all")
-        self.assertEqual(len(cards), 95)
+        self.assertEqual(len(cards), 98)
+        self.assertEqual(len(self.catalog.list_metrics(scope="phase1")), 69)
         checked, failures = 0, []
         for card in cards:
             snapshot = (card["answer_type"].startswith("snapshot") or card.get("snapshot_config")
