@@ -1,11 +1,13 @@
 """在核对未通过时提供明确标注的只读查询结果。"""
 from __future__ import annotations
 
+import re
 from time import monotonic
 
 import sqlglot
 from sqlglot import exp
 from sqlglot.errors import SqlglotError
+from sqlglot.optimizer.scope import walk_in_scope
 
 if __package__ == "src.engine":
     from ..catalog.store import CatalogStore
@@ -76,6 +78,19 @@ def _flag_dimension(analysis, scope, expression):
             or column == "flag" or column.startswith(("is_", "has_")) or column.endswith("_flag"))
 
 
+def _requests_time_extrema(metrics, catalog):
+    for item in metrics:
+        card = catalog.get_metric(item.get("metric_id")) or {}
+        if str(card.get("aggregation")).upper() in {"MIN", "MAX"}:
+            return True
+        if re.search(r"(?:最早|最晚|起止|起讫).{0,10}(?:日期|时间|时点)|(?:最早|最晚).{0,10}(?:何时|哪天)",
+                     item.get("raw_text") or ""):
+            return True
+        if re.search(r"\b(?:MIN|MAX)\s*\(", item.get("expression_hint") or "", re.IGNORECASE):
+            return True
+    return False
+
+
 def is_exploratory_probe_sql(sql: str, checklist: dict, catalog: CatalogStore) -> bool:
     """仅用 SQL 结构和目录判断明显不符合交付形态的试探查询。"""
     try:
@@ -106,14 +121,24 @@ def is_exploratory_probe_sql(sql: str, checklist: dict, catalog: CatalogStore) -
     used = {table for scope in analysis.active_scopes for table in analysis.source_tables(scope)}
     if wanted and not wanted.intersection(used):
         return True
+    aggregates = [(scope, node) for scope, expression in projections for node in walk_in_scope(expression)
+                  if isinstance(node, exp.AggFunc)]
+    if aggregates and all(isinstance(node, (exp.Min, exp.Max)) and len(refs := analysis.refs(scope, node.this)) == 1
+                          and (catalog.get_field(*next(iter(refs))) or {}).get("time_grain")
+                          for scope, node in aggregates) and not _requests_time_extrema(metrics, catalog):
+        return True
+    has_time_filter = any(next(_time_filter_nodes(analysis, scope, root), None)
+                          for scope, root in analysis.conditions(filters=True))
+    targets = {name.casefold() for item in checklist.get("exists_conditions") or () if (name := item.get("target_table"))}
+    if checklist.get("time_conditions") and targets and not (has_time_filter or targets & used):
+        return True
     # 布尔分布和条件计数可用于诊断，但在没有请求该维度时不能代替业务聚合。
     if metrics and not detail and not checklist.get("group_by") and groups and all(
         _flag_dimension(analysis, scope, expression) for scope, expression in groups
     ) and all(_flag_dimension(analysis, scope, expression)
               or isinstance(expression, exp.Count) and isinstance(expression.this, exp.Star)
               for scope, expression in projections):
-        return not any(next(_time_filter_nodes(analysis, scope, root), None)
-                       for scope, root in analysis.conditions())
+        return not has_time_filter
     return False
 
 

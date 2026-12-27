@@ -572,6 +572,20 @@ def _time_grain(node):
     return None
 
 
+def _calendar_part(node):
+    node = _unwrap(node)
+    while isinstance(node, exp.Cast):
+        node = _unwrap(node.this)
+    if _time_grain(node) == "year":
+        return "year"
+    if _strftime_format(node) == "%m" or (
+        isinstance(node, exp.Substring) and _literal_value(node.args.get("start")) == 6
+        and _literal_value(node.args.get("length")) == 2
+    ):
+        return "month"
+    return None
+
+
 def _shifted_time_expression(analysis, scope, expression, seen=frozenset()):
     for node in walk_in_scope(expression):
         if isinstance(node, exp.Anonymous):
@@ -1808,7 +1822,7 @@ _GROUP_FORMATS = {
 }
 
 
-def _time_group_shape(checklist, dimension, ref, execution, positions):
+def _time_group_shape(checklist, dimension, ref, execution, positions, *, complete=False):
     grain = dimension["grain"]
     rows = (execution or {}).get("rows") or ()
     if not rows or execution.get("ok") is False:
@@ -1837,9 +1851,10 @@ def _time_group_shape(checklist, dimension, ref, execution, positions):
             continue
         if len({year is None for year, _ in keys}) > 1:
             continue
-        if periods and (len(keys) > len(periods) or any(
-            year is not None and year * 12 // step + period - 1 not in periods for year, period in keys
-        )):
+        dated = {year * 12 // step + period - 1 for year, period in keys if year is not None}
+        if complete and (not periods or dated != periods):
+            continue
+        if periods and (len(keys) > len(periods) or not dated <= periods):
             continue
         return True
     return False
@@ -1849,8 +1864,11 @@ def _check_groups(checklist, analysis, result, execution_result=None):
     grouped = {}
     group_sources = {}
     unknown = {}
+    month_parts = {}
+    month_positions = {}
     shifted_groups = set()
     check_quarters = any(item.get("grain") == "quarter" for item in checklist.get("group_by") or ())
+    check_months = any(item.get("grain") == "month" for item in checklist.get("group_by") or ())
     check_intervals = any(item.get("point_in_time") for item in checklist.get("group_by") or ())
     for scope in analysis.active_scopes:
         for expression in analysis.group_expressions(scope):
@@ -1877,6 +1895,11 @@ def _check_groups(checklist, analysis, result, execution_result=None):
                         pending.extend(analysis.origin(target_scope, column) for column in walk_in_scope(target)
                                        if isinstance(column, exp.Column) and analysis.refs(target_scope, column) == {ref})
             grain = _time_grain(_sqlite_time_literals(analysis, origin_scope, origin))
+            if check_months and _calendar_part(_sqlite_time_literals(analysis, origin_scope, origin)) == "month" and (
+                (analysis.catalog.get_field(*ref) or {}).get("time_grain")
+                and not _shifted_time_expression(analysis, origin_scope, origin)
+            ):
+                month_parts.setdefault(ref, set()).add((origin_scope, _canonical_expression(analysis, origin_scope, origin)))
             if check_quarters and _shifted_time_expression(analysis, origin_scope, origin):
                 shifted_groups.add((ref, _canonical_expression(analysis, scope, expression)))
                 if grain == "quarter":
@@ -1913,6 +1936,12 @@ def _check_groups(checklist, analysis, result, execution_result=None):
                         signature = _canonical_expression(analysis, output, item.unalias())
                         if signature in unknown.get(ref, ()):
                             output_positions.setdefault(ref, []).append((index, (ref, signature) in shifted_groups))
+                        if ref in month_parts and any(
+                            (source, _canonical_expression(analysis, source, column_origin)) in month_parts[ref]
+                            for node in walk_in_scope(item) if isinstance(node, exp.Column)
+                            for source, column_origin in (analysis.origin(output, node),)
+                        ):
+                            month_positions.setdefault(ref, []).append(index)
     aligned = set()
     # 独立分组的指标可以在外层按同粒度分组键对齐，并共同展示其中一列。
     for scope, root in analysis.conditions():
@@ -1940,6 +1969,11 @@ def _check_groups(checklist, analysis, result, execution_result=None):
                 and _time_group_shape(checklist, dimension, field, execution_result, [
                     index for index, shifted in positions if not shifted or grain != "quarter"
                 ])
+            })
+        if grain == "month":
+            candidates = sorted(set(candidates) | {
+                field for field, positions in month_positions.items() if (not field_name or field == ref)
+                and _time_group_shape(checklist, dimension, field, execution_result, positions, complete=True)
             })
         if field_name:
             if ref in candidates or dimension.get("applies_to_metrics") and (ref, grain) in aligned:
@@ -2392,6 +2426,27 @@ def _uses_aggregate(analysis, scope, expression, seen=frozenset()):
     return False
 
 
+def _conditional_years(analysis, scope, expression):
+    predicates = [expression.expression.this] if isinstance(expression, exp.Filter) else []
+    for case in expression.find_all(exp.Case):
+        predicates.extend(exp.EQ(this=case.this.copy(), expression=branch.this.copy()) if case.this else branch.this
+                          for branch in case.args["ifs"])
+    years = set()
+    for predicate in predicates:
+        for term in _conjuncts(predicate):
+            spec = _predicate(_sqlite_time_literals(analysis, scope, term))
+            if not spec or spec[1] != "=" or not re.fullmatch(r"[1-9][0-9]{3}", str(spec[2][0])):
+                continue
+            operand, _, (year,) = spec
+            source, origin = analysis.origin(scope, operand)
+            refs = analysis.refs(scope, operand)
+            if len(refs) == 1 and _calendar_part(_sqlite_time_literals(analysis, source, origin)) == "year" and (
+                not _shifted_time_expression(analysis, source, origin)
+            ):
+                years.add((next(iter(refs)), int(year)))
+    return years
+
+
 def _comparison_measures(analysis, scope, expression, grain, binding=None, seen=frozenset()):
     expression = _unwrap(expression)
     marker = (scope, id(expression))
@@ -2414,10 +2469,10 @@ def _comparison_measures(analysis, scope, expression, grain, binding=None, seen=
         if expression.args.get("order") is not None and (
             offset == expected or offset == 1 and expression.args.get("partition_by")
         ):
-            for origin, bound, periods, _ in _comparison_measures(
+            for origin, bound, periods, _, years in _comparison_measures(
                 analysis, scope, expression.this.this, grain, binding, seen,
             ):
-                yield origin, bound, periods, True
+                yield origin, bound, periods, True, years
         return
     if isinstance(expression, exp.AggFunc) or isinstance(expression, exp.Filter) and isinstance(expression.this, exp.AggFunc):
         predicates = [expression]
@@ -2426,16 +2481,26 @@ def _comparison_measures(analysis, scope, expression, grain, binding=None, seen=
                 predicates.extend(exp.EQ(this=case.this.copy(), expression=branch.this.copy()) for branch in case.args["ifs"])
         periods = frozenset(_date_signature(analysis, scope, term) for predicate in predicates
                             for term, _ in _time_filter_nodes(analysis, scope, predicate))
-        yield scope, binding, periods, False
+        yield scope, binding, periods, False, _conditional_years(analysis, scope, expression)
         return
     for child in expression.iter_expressions():
         yield from _comparison_measures(analysis, scope, child, grain, binding, seen)
 
 
-def _different_period_measures(analysis, left, right):
-    left_scope, left_binding, left_dates, left_shifted = left
-    right_scope, right_binding, right_dates, right_shifted = right
-    if left_shifted != right_shifted or left_dates and right_dates and left_dates != right_dates:
+def _different_period_measures(analysis, left, right, year_windows):
+    left_scope, left_binding, left_dates, left_shifted, left_years = left
+    right_scope, right_binding, right_dates, right_shifted, right_years = right
+    if left_shifted != right_shifted:
+        return True
+    if left_scope is right_scope and (left_years or right_years):
+        if len(left_years) != 1 or len(right_years) != 1:
+            return False
+        (left_ref, left_year), = left_years
+        (right_ref, right_year), = right_years
+        return left_ref == right_ref and any(
+            ref in {None, left_ref} and {left_year, right_year} == {year, year - 1} for ref, year in year_windows
+        )
+    if left_dates and right_dates and left_dates != right_dates:
         return True
     if not left_binding or not right_binding or left_binding[:2] == right_binding[:2]:
         return False
@@ -2463,30 +2528,115 @@ def _different_period_measures(analysis, left, right):
     return False
 
 
+def _output_expressions(analysis, scope):
+    for item in scope.expression.selects:
+        if item.is_star:
+            table = item.table if isinstance(item, exp.Column) else None
+            yield from (exp.column(name, table=table) for name in analysis._star_names(scope, item))
+        else:
+            yield item.unalias()
+
+
 def _has_yoy_comparison(checklist, analysis):
     if not any(item.get("start") and item.get("end_exclusive") for item in checklist.get("time_conditions") or ()):
         return False
     if not analysis.scopes:
         return False
+    year_windows = [(_field_ref(analysis, item.get("time_event")), start.year)
+                    for item in checklist.get("time_conditions") or ()
+                    if (start := _day(item.get("start"))) and (end := _day(item.get("end_exclusive")))
+                    and start < end and start.year == (end - timedelta(days=1)).year]
     grains = {item.get("grain") for item in checklist.get("group_by") or ()} & {"month", "quarter", "year"}
     grain = next(iter(grains)) if len(grains) == 1 else "year"
     scope = analysis.scopes[-1]
-    outputs = []
-    for item in scope.expression.selects:
-        if item.is_star:
-            table = item.table if isinstance(item, exp.Column) else None
-            outputs.extend(exp.column(name, table=table) for name in analysis._star_names(scope, item))
-        else:
-            outputs.append(item.unalias())
-    for output in outputs:
+    for output in _output_expressions(analysis, scope):
         origin_scope, expression = analysis.origin(scope, output)
         for node in walk_in_scope(expression):
             if not isinstance(node, (exp.Sub, exp.Div)):
                 continue
             left = list(_comparison_measures(analysis, origin_scope, node.left, grain))
             right = list(_comparison_measures(analysis, origin_scope, node.right, grain))
-            if any(_different_period_measures(analysis, lhs, rhs) for lhs in left for rhs in right):
+            if any(_different_period_measures(analysis, lhs, rhs, year_windows) for lhs in left for rhs in right):
                 return True
+    return False
+
+
+def _lag_windows(analysis, scope, expression, seen=frozenset()):
+    scope, expression = analysis.origin(scope, expression)
+    key = (scope, id(expression))
+    if key in seen:
+        return
+    for node in walk_in_scope(expression):
+        if isinstance(node, exp.Window) and isinstance(node.this, exp.Lag):
+            yield scope, node
+        elif isinstance(node, exp.Column) and node is not expression:
+            yield from _lag_windows(analysis, scope, node, seen | {key})
+
+
+def _display_period(value, grain):
+    match = _GROUP_FORMATS[grain].fullmatch(str(value).strip())
+    if not match or match[1] is None:
+        return None
+    number = next((int(part) for part in match.groups()[1:] if part), 1)
+    return date(int(match[1]), (number - 1) * 3 + 1 if grain == "quarter" else number, 1)
+
+
+def _lag_where_cuts_baseline(analysis, scope, where, ref, grain, baseline):
+    for term in _conjuncts(where.this):
+        term = _sqlite_time_literals(analysis, scope, term)
+        if isinstance(term, exp.Between):
+            operand, lower_bound, *_ = term.iter_expressions()
+            op, value = ">=", _literal_value(lower_bound)
+        elif (spec := _predicate(term)) and spec[1] in {">", ">="}:
+            operand, op, (value,) = spec
+        else:
+            continue
+        boundary = _midnight_boundary(value) or _display_period(value, grain)
+        if not boundary or analysis.refs(scope, operand) != {ref}:
+            continue
+        source, origin = analysis.origin(scope, operand)
+        key_grain = _time_grain(_sqlite_time_literals(analysis, source, origin))
+        if boundary > baseline or boundary == baseline and op == ">" and (
+            key_grain == grain or _display_period(value, grain) is not None
+        ):
+            return True
+    return False
+
+
+def _lag_loses_baseline(checklist, analysis, execution, derived):
+    rows = execution.get("rows") or ()
+    if not rows or not analysis.scopes or not analysis.tree.find(exp.Lag):
+        return False
+    shifts = {item.get("calc_type") for item in derived} & {"mom", "yoy"}
+    if not shifts:
+        return False
+    output = analysis.scopes[-1]
+    outputs = list(_output_expressions(analysis, output))
+    refs = [analysis.refs(output, expression) for expression in outputs]
+    for condition in checklist.get("time_conditions") or ():
+        ref = _field_ref(analysis, condition.get("time_event"))
+        start = _day(condition.get("start"))
+        if not start or not ref:
+            continue
+        for dimension in checklist.get("group_by") or ():
+            grain = dimension.get("grain")
+            if grain not in _GROUP_FORMATS or _field_ref(analysis, dimension.get("field")) not in {None, ref}:
+                continue
+            month = {"month": start.month, "quarter": (start.month - 1) // 3 * 3 + 1, "year": 1}[grain]
+            display_start = date(start.year, month, 1)
+            baselines = {_shift_month(display_start, -12 if calc == "yoy" else -1) for calc in shifts}
+            for index, expression in enumerate(outputs):
+                if not any(index < len(row) and row[index] is None and any(
+                    fields == {ref} and pos < len(row) and _display_period(row[pos], grain) == display_start
+                    for pos, fields in enumerate(refs)
+                ) for row in rows):
+                    continue
+                for scope, window in _lag_windows(analysis, output, expression):
+                    order, where = window.args.get("order"), scope.expression.args.get("where")
+                    if where is not None and order is not None and ref in analysis.refs(scope, order) and any(
+                        _lag_where_cuts_baseline(analysis, scope, where, ref, grain, baseline) for baseline in baselines
+                    ):
+                        return True
     return False
 
 
@@ -2595,6 +2745,9 @@ def _check_shape(checklist, analysis, execution, result):
         result.add("V7", "同比查询须覆盖本期与上年同期，并在结果中返回两期的差值、比值或变化率。")
     if not execution or execution.get("ok") is False:
         return
+    if _lag_loses_baseline(checklist, analysis, execution, derived):
+        result.add("V7", "同一层 WHERE 过滤掉了 LAG() 的基期，导致首期对比值为空。"
+                   "请先在 CTE 或子查询中计算窗口值，再把展示周期的 WHERE 移到外层。")
     if checklist.get("group_by") and not any(analysis.group_expressions(scope) for scope in analysis.active_scopes):
         result.add("V7", "查询清单要求分组结果，请添加 GROUP BY 并按维度逐行返回。")
     columns = execution.get("columns") or []

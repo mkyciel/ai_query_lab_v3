@@ -843,6 +843,66 @@ class Wave2EngineTests(unittest.TestCase):
         self.assertEqual(answer["status"], "error")
         self.assertNotIn("sql", answer)
 
+    def test_fallback_distinguishes_date_range_probes_from_requested_aggregates(self):
+        time = f"{LOAN}.disbursement_time"
+        target = "dwd_coll_case"
+        check = {"metrics": [metric("loan_suc_order_cnt", "笔数")],
+                 "time_conditions": [time_condition(time)], "exists_conditions": [{"target_table": target}]}
+        bounds = f"SELECT MIN(disbursement_time), MAX(date(disbursement_time)) FROM {LOAN}"
+        self.assertTrue(fallback.is_exploratory_probe_sql(bounds, check, self.catalog))
+        requested = {"metrics": [{"expression_hint": f"MIN({time}), MAX({time})", "raw_text": "最早和最晚时间"}]}
+        self.assertFalse(fallback.is_exploratory_probe_sql(bounds, requested, self.catalog))
+        count = f"SELECT COUNT(*) FROM {LOAN} l"
+        self.assertTrue(fallback.is_exploratory_probe_sql(count, check, self.catalog))
+        related = f"EXISTS (SELECT 1 FROM {target} c WHERE c.loan_apply_id = l.loan_apply_id)"
+        dated = "l.disbursement_time >= '2026-01-01' AND l.disbursement_time < '2027-01-01'"
+        for conditions in (dated, related, f"{dated} AND {related}"):
+            self.assertFalse(fallback.is_exploratory_probe_sql(f"{count} WHERE {conditions}", check, self.catalog))
+        self.assertFalse(fallback.is_exploratory_probe_sql(f"SELECT MAX(disbursed_amount) FROM {LOAN}",
+                                                          {"metrics": check["metrics"]}, self.catalog))
+
+    def test_month_pivot_yoy_needs_two_correct_periods_and_complete_display(self):
+        check = {"metrics": [metric("credit_apply_order_cnt", "申请量")],
+                 "time_conditions": [time_condition(CREDIT_APPLIED)], "group_by": [group(CREDIT_APPLIED, "month")],
+                 "derived_calcs": [{"calc_type": "yoy", "extra_window_needed": "prev_1_year"}]}
+        sql = f"""WITH base AS (
+            SELECT CAST(substr(apply_time,1,4) AS INTEGER) yr, CAST(substr(apply_time,6,2) AS INTEGER) mth
+            FROM {CREDIT} WHERE apply_time >= '2025-01-01' AND apply_time < '2027-01-01'
+        ), pivoted AS (
+            SELECT mth, SUM(CASE WHEN yr = 2026 THEN 1 ELSE 0 END) cur,
+                   SUM(CASE WHEN yr = 2025 THEN 1 ELSE 0 END) prev FROM base GROUP BY mth
+        ) SELECT '2026-' || substr('0' || mth,-2,2) ym, cur, prev, cur - prev AS delta FROM pivoted ORDER BY mth"""
+        self.assertEqual(len(self.verify(sql, check)), 12)
+        sqlite_format = sql.replace("substr(apply_time,1,4)", "strftime('%Y',apply_time)").replace(
+            "substr(apply_time,6,2)", "strftime('%m',apply_time)")
+        self.verify(sqlite_format, check)
+        for wrong in (sql.replace("yr = 2025", "yr = 2026"), sql.replace("yr = 2025", "yr = 2024"),
+                      sql.replace("cur - prev AS delta", "cur AS delta")):
+            self.verify(wrong, check, rule="V7")
+        for wrong in (sql.replace("'2026-'", "'2025-'"), sql.replace("ORDER BY mth", "WHERE mth > 1 ORDER BY mth")):
+            self.verify(wrong, check, rule="V5")
+
+    def test_lag_requires_the_first_comparison_row_to_keep_its_baseline(self):
+        check = {"metrics": [metric("credit_apply_order_cnt", "申请量")],
+                 "time_conditions": [time_condition(CREDIT_APPLIED)], "group_by": [group(CREDIT_APPLIED, "month")],
+                 "derived_calcs": [{"calc_type": "mom", "extra_window_needed": "prev_1_month"}]}
+        monthly = f"""WITH monthly AS (
+            SELECT substr(apply_time,1,7) ym, COUNT(*) n FROM {CREDIT}
+            WHERE apply_time >= '2025-12-01' AND apply_time < '2027-01-01' GROUP BY ym
+        )"""
+        projected = "SELECT ym, n, n - LAG(n) OVER (ORDER BY ym) AS delta FROM monthly"
+        good = f"{monthly}, compared AS ({projected}) SELECT * FROM compared WHERE ym >= '2026-01' ORDER BY ym DESC"
+        self.assertTrue(all(row[2] is not None for row in self.verify(good, check)))
+        for where in ("ym >= '2026-01'", "'2025-12' < ym", "ym BETWEEN '2026-01' AND '2026-12'"):
+            bad = f"{monthly} {projected} WHERE {where} ORDER BY ym DESC"
+            execution = self.connector.execute_readonly(bad)
+            self.assertIsNone(execution["rows"][-1][2])
+            result = verify_before_delivery(check, bad, execution, self.catalog, self.connector)
+            self.assertIn("移到外层", result["retry_prompt"], result)
+            self.assertIn("V7", [issue["rule_id"] for issue in result["issues"]])
+        preserved = good.replace(projected, projected + " WHERE ym >= '2025-12'")
+        self.verify(preserved, check)
+
     def test_root_inferred_child_filters_omit_guess_in_the_model_prompt(self):
         ref = f"{CREDIT}.credit_status"
         check = {"metrics": [metric("user_reg_cnt", "用户数")], "exists_conditions": [
