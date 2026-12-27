@@ -6,8 +6,10 @@ import io
 import json
 import os
 import sqlite3
+import subprocess
 import unittest
 from contextlib import closing, redirect_stdout
+from datetime import date, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -21,6 +23,9 @@ from catalog.editor import CatalogEditor
 from db_connector import SQLiteConnector
 from project_paths import CATALOG_DIR, DB_PATH, DEFAULT_AS_OF, WEB_DIR
 from tools import clean_short_aliases, run_phase1_eval
+
+
+_JSC = Path("/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc")
 
 
 def _write(path, data):
@@ -96,29 +101,89 @@ class PublicReportTests(unittest.TestCase):
 
     def test_cli_accepts_numeric_and_both_json_baseline_shapes(self):
         with TemporaryDirectory() as directory:
-            root = Path(directory)
-            nested, flat, invalid, restricted = (root / name for name in (
-                "nested.json", "flat.json", "invalid.json", "external_fixture.json",
-            ))
-            _write(nested, {"sql_metrics": {"numeric_accuracy": 0.875}, "numeric_accuracy": 1})
-            _write(flat, {"numeric_accuracy": 0.9})
-            _write(invalid, {"numeric_accuracy": True})
+            root = Path(directory).resolve()
+            nested, flat = root / "nested.json", root / "flat.json"
+            qid = _question()["id"]
+            today = date.today().isoformat()
+            _write(nested, {"sql_metrics": {"numeric_accuracy": 0.875}, "numeric_accuracy": 1,
+                            "date": today + " 13:38:15", "sql_question_ids": [qid]})
+            _write(flat, {"numeric_accuracy": 0.9, "metadata": {"report_date": today},
+                          "records": [{"is_sql": True, "id": qid}, {"is_sql": False, "id": "澄清题"}]})
             for value, accuracy, source in (("0.9667", 0.9667, "手动输入"),
                                              (str(nested), 0.875, str(nested)),
                                              (str(flat), 0.9, str(flat))):
                 out = root / "report.json"
                 with self.subTest(value=value), patch.object(
                     run_phase1_eval, "select_questions", return_value=[_question()],
+                ), patch.object(run_phase1_eval, "EVAL_RUNS_DIR", root), patch.object(
+                    run_phase1_eval, "load_config", return_value={"model": "示例模型"},
                 ), patch.object(run_phase1_eval, "_current_catalog_revision", return_value="rev_0000_init"), patch.object(
                     run_phase1_eval, "_load_query_runner", return_value=lambda *args, **kw: {"status": "error"},
                 ), redirect_stdout(io.StringIO()):
                     run_phase1_eval.main(["--runs", "1", "--v2-baseline", value, "--out", str(out)])
-                metadata = json.loads(out.read_text(encoding="utf-8"))["metadata"]
+                report = json.loads(out.read_text(encoding="utf-8"))
+                metadata = report["metadata"]
                 self.assertEqual(metadata["same_day_v2_baseline"], accuracy)
                 self.assertEqual(metadata["v2_baseline_source"], source)
-            for value in (str(invalid), str(restricted), "1.5", "nan"):
-                with self.assertRaises(ValueError):
-                    run_phase1_eval._load_v2_baseline(value)
+                self.assertEqual(report["sql_question_ids"], [qid])
+                self.assertEqual(report["model"], "示例模型")
+
+    def test_baseline_rejects_unapproved_paths_before_reading(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            runs = root / "runs"
+            runs.mkdir()
+            outside = root / "outside.json"
+            allowed = runs / "allowed.json"
+            restricted = runs / "external_fixture.json"
+            for path in (outside, allowed, restricted):
+                _write(path, {})
+            link = runs / "linked.json"
+            link.symlink_to(allowed)
+            directory_link = runs / "linked_dir"
+            directory_link.symlink_to(root, target_is_directory=True)
+            with patch.object(run_phase1_eval, "EVAL_RUNS_DIR", runs), patch.object(Path, "read_text") as read:
+                for path in (outside, runs / ".." / outside.name, link, directory_link / outside.name, restricted):
+                    with self.subTest(path=path), self.assertRaises(ValueError):
+                        run_phase1_eval._load_v2_baseline(
+                            path, sql_question_ids={"样题一"}, as_of=DEFAULT_AS_OF,
+                            report_date=date.today().isoformat(),
+                        )
+                read.assert_not_called()
+
+    def test_v2_baseline_requires_exact_cohort_observation_day_and_current_date(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            path = root / "baseline.json"
+            today = date.today()
+            valid = {
+                "numeric_accuracy": 0.9, "sql_question_ids": ["样题一"], "date": today.isoformat(),
+                "metadata": {"as_of": DEFAULT_AS_OF},
+            }
+            cases = (
+                ({"sql_question_ids": ["另一道 SQL 题"]}, "SQL 题号"),
+                ({"sql_question_ids": None}, "SQL 题号"),
+                ({"records": [{"is_sql": True, "question_id": "不同题"}]}, "SQL 题号"),
+                ({"metadata": {"as_of": "2000-01-01"}}, "观测日"),
+                ({"date": (today - timedelta(days=1)).isoformat()}, "报告日期"),
+                ({"date": None}, "报告日期"),
+                ({"date": "无效日期"}, "报告日期"),
+                ({"numeric_accuracy": True}, "正确率"),
+            )
+            with patch.object(run_phase1_eval, "EVAL_RUNS_DIR", root):
+                for changes, message in cases:
+                    _write(path, {**valid, **changes})
+                    with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, message):
+                        run_phase1_eval._load_v2_baseline(
+                            path, sql_question_ids={"样题一"}, as_of=DEFAULT_AS_OF, report_date=today.isoformat(),
+                        )
+                _write(path, {**valid, "sql_question_ids": ["样题一", "样题二"]})
+                with patch.object(run_phase1_eval, "select_questions", return_value=[
+                    _question(), _question("样题二"),
+                ]), patch.object(run_phase1_eval, "_load_query_runner") as runner:
+                    with self.assertRaisesRegex(ValueError, "SQL 题号"):
+                        run_phase1_eval.run_phase1_eval(limit=1, v2_baseline=path)
+                    runner.assert_not_called()
 
 
 class TemporaryCatalogTests(unittest.TestCase):
@@ -216,6 +281,30 @@ class TemporaryCatalogTests(unittest.TestCase):
         self.assertTrue(all(not path.parent.exists() for path in temporary_paths))
         self.assertEqual([_digest(path) for path in input_files], original)
 
+    def test_verified_empty_results_referencing_distractor_fail_gate(self):
+        responses = {
+            "程序核实空结果": ("no_data", "passed", None),
+            "徽章核实空结果": ("no_data", None, "已核实"),
+            "未核实空结果": ("no_data", "failed", None),
+            "程序核实回答": ("answered", "passed", None),
+            "未核实兜底": ("unverified_fallback", "passed", "答案未核实"),
+        }
+
+        def runner(text, **options):
+            status, verification, badge = responses[text]
+            return {"status": status, "verification": {"status": verification}, "verification_badge": badge,
+                    "sql": "SELECT COUNT(*) FROM qa_decoy"}
+
+        questions = [_question(text, text, expected=0) for text in responses]
+        result = distractor_eval.evaluate_distractor_end_to_end(
+            questions, db_path=self.db, catalog_dir=self.catalog, distractor_tables=_decoys(),
+            query_runner=runner, baseline_accuracy=1,
+        )
+        self.assertEqual(result["accuracy_drop_pp"], 0)
+        self.assertEqual(result["verified_distractor_used_count"], 3)
+        self.assertEqual(result["any_distractor_used_count"], 5)
+        self.assertFalse(result["passed"])
+
     def test_rejects_unsafe_identifiers_before_creating_copy(self):
         for tables in (
             {'qa_decoy"; DROP TABLE qa_source; --': _decoys()["qa_decoy"]},
@@ -244,12 +333,14 @@ class TemporaryCatalogTests(unittest.TestCase):
             _write(path, {
                 "metadata": {"benchmark_path": app.PUBLIC_SOURCE, "scope": scope, "as_of": DEFAULT_AS_OF,
                              "benchmark_version": benchmark["version"]},
+                "model": "本地模型", "catalog_revision": "rev_0000_init",
                 "sql_metrics": {"numeric_accuracy": accuracy}, "acceptance": {}, "sql_questions": 1,
-                "records": [{"question_id": benchmark["questions"][0]["id"], **fields}],
+                "records": [{"question_id": benchmark["questions"][0]["id"], "is_sql": True, **fields}],
             })
             os.utime(path, (stamp, stamp))
 
         def runner(question, *, connector, **kwargs):
+            self.assertEqual(kwargs["config"]["model"], "本地模型")
             entered.set()
             release.wait(5)
             return {"status": "answered", "verification_badge": "已核实", "sql": "SELECT COUNT(*) FROM qa_source"}
@@ -269,7 +360,9 @@ class TemporaryCatalogTests(unittest.TestCase):
         prefix = "/api/v3/distractor-e2e/"
         payload = {"tables": _decoys(), "concurrency": 1}
         with patch.object(app, "_public_benchmark", return_value=benchmark), patch.object(
-            distractor_eval, "_load_query_runner", return_value=runner,
+            app.pipeline, "run_query_v3", runner,
+        ), patch.object(
+            app.model_config, "load_config", return_value={"model": "本地模型"},
         ):
             reports = app_state.read("/api/v3/eval-reports", lambda key: None)["reports"]
             self.assertEqual({key: reports[0]["records"][0][key] for key in fields}, fields)
@@ -295,6 +388,45 @@ class TemporaryCatalogTests(unittest.TestCase):
             self.assertEqual(app_state.write(prefix + "cancel", {"job_id": state["job_id"]})["status"], "cancelling")
             release.set()
             self.assertIsNone(await_state(state["job_id"], "cancelled")["summary"])
+
+    def test_distractor_start_reruns_incomplete_or_mismatched_report(self):
+        q, other = _question(), {"id": "样题二", "question": "另一个公开问题"}
+        benchmark = {"version": "本地示例", "as_of": DEFAULT_AS_OF, "questions": [q, other]}
+        meta = {"benchmark_path": app.PUBLIC_SOURCE, "scope": "phase1", "as_of": DEFAULT_AS_OF,
+                "benchmark_version": benchmark["version"]}
+        report = {"metadata": meta, "model": "本地模型", "catalog_revision": "rev_0000_init",
+                  "sql_metrics": {"numeric_accuracy": 0.8}, "acceptance": {}, "sql_question_ids": [q["id"]]}
+        cases = (
+            ({"metadata": {**meta, "scope": "all"}}, None),
+            ({"metadata": {**meta, "scope": None}}, None),
+            ({"metadata": {**meta, "as_of": "2000-01-01"}}, None),
+            ({"metadata": {**meta, "as_of": None}}, None),
+            ({"as_of": "2000-01-01"}, None),
+            ({"model": "另一模型"}, None), ({"model": None}, None),
+            ({"catalog_revision": "rev_1234_init"}, None), ({"catalog_revision": None}, None),
+            ({"sql_question_ids": [other["id"]]}, None), ({"sql_question_ids": None}, None),
+            ({"records": [{"question_id": other["id"], "is_sql": True}]}, None),
+            ({}, 0.8),
+        )
+        app_state = app.Workbench(self.editor, self.root)
+        with patch.object(app, "_public_benchmark", return_value=benchmark), patch.object(
+            app.model_config, "load_config", return_value={"model": "本地模型"},
+        ), patch.object(app_state.distractor_e2e, "start_job") as start, patch.object(
+            app_state.distractor_e2e, "get_status",
+        ):
+            for changes, accuracy in cases:
+                with self.subTest(changes=changes):
+                    _write(self.root / "phase1_current.json", {**report, **changes})
+                    app_state.write("/api/v3/distractor-e2e/start", {"tables": _decoys()})
+                    self.assertEqual(start.call_args.kwargs["baseline_accuracy"], accuracy)
+
+    def test_revision_history_flags_missing_local_snapshot(self):
+        saved = self.editor.update_field("qa_source", "probe", {"short_aliases": ["设备巡检结果"]})
+        latest = self.editor.revisions_dir / saved["revision_id"]
+        latest.rename(self.root / "moved_snapshot")
+        history = app.Workbench(self.editor, self.root).read("/api/v3/metadata/revisions", lambda key: None)
+        self.assertEqual([(row["revision_id"], row["restorable"]) for row in history],
+                         [(saved["revision_id"], False), ("rev_0000_init", True)])
 
     def test_alias_preview_and_atomic_apply_preserve_manual_fields(self):
         live_path = CATALOG_DIR / "entities.json"
@@ -391,6 +523,61 @@ class SafetyAndFrontendTests(unittest.TestCase):
                 self.assertEqual(model_config.read_api_key_env(current["api_key_env"]), "新密钥示例")
                 saved = model_config.save_model_config({"provider": "deepseek"})
                 self.assertEqual(saved["base_url"], model_config.MODEL_PROVIDER_PRESETS["deepseek"]["base_url"])
+
+    @unittest.skipUnless(_JSC.is_file(), "当前环境没有 JavaScriptCore 命令行")
+    def test_distractor_ui_resyncs_after_lost_start_response(self):
+        source = (WEB_DIR / "app.js").read_text(encoding="utf-8")
+        code = source[source.index("  const distractorEndpoint"):source.index('  $("distractor-e2e-start").addEventListener')]
+        script = """
+          const nodes = new Map(), calls = [];
+          const $ = id => {
+            if (!nodes.has(id)) nodes.set(id, {replaceChildren() {}});
+            return nodes.get(id);
+          };
+          const feedback = (node, message) => { node.textContent = message; };
+          const clearTimeout = () => {};
+          const setTimeout = () => 1;
+          const api = async path => {
+            calls.push(path);
+            if (path.endsWith("/start")) throw new Error("启动响应中断");
+            return {job_id: "mock", status: "running", status_label: "测试中",
+                    completed_attempts: 1, total_attempts: 2};
+          };
+        """ + code + """
+          distractorAction("start", async () => ({})).then(async () => {
+            if (calls.join() !== "/api/v3/distractor-e2e/start,/api/v3/distractor-e2e/status") {
+              throw new Error("启动失败后未拉取状态");
+            }
+            await pollDistractor();
+            if (!$("distractor-e2e-start").disabled || $("distractor-e2e-cancel").disabled ||
+                $("distractor-e2e-count").textContent !== "1 / 2" ||
+                $("distractor-e2e-message").textContent !== "启动响应中断") {
+              throw new Error("任务状态或错误提示未恢复");
+            }
+            print("通过");
+          }).catch(error => { print(error.message); quit(1); });
+        """
+        result = subprocess.run([str(_JSC), "-e", script], capture_output=True, text=True, timeout=10)
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "通过"), result.stderr)
+
+    @unittest.skipUnless(_JSC.is_file(), "当前环境没有 JavaScriptCore 命令行")
+    def test_revision_ui_disables_restore_only_for_missing_snapshot(self):
+        source = (WEB_DIR / "metadata_editor.js").read_text(encoding="utf-8")
+        code = source[source.index("    function revisionActions"):source.index("    function revisionsView")]
+        script = """
+          const action = (label, onclick) => ({label, onclick});
+          const el = (tag, props, ...children) => ({tag, children});
+        """ + code + """
+          const [disabled, hint] = revisionActions({restorable: false}).children;
+          const [enabled, noHint] = revisionActions({restorable: true}).children;
+          if (disabled.label !== "恢复到此版本" || disabled.disabled !== true || hint.children[0] !== "本地无快照" ||
+              enabled.disabled !== false || noHint !== null) {
+            throw new Error("历史版本的恢复按钮状态有误");
+          }
+          print("通过");
+        """
+        result = subprocess.run([str(_JSC), "-e", script], capture_output=True, text=True, timeout=10)
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "通过"), result.stderr)
 
     def test_frontend_contracts(self):
         html = (WEB_DIR / "index.html").read_text(encoding="utf-8")

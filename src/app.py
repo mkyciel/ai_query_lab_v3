@@ -216,14 +216,21 @@ def _public_reports(runs_dir):
             if len(rows) != len(records) or any(str(q) not in questions for q in report.get("question_ids", [])):
                 continue
             meta = report.get("metadata") or {}
+            sql_ids = distractor_eval.report_sql_question_ids(report)
+            if sql_ids is not None and not sql_ids <= questions.keys():
+                continue
+            context = {}
+            for key in ("model", "scope", "as_of", "catalog_revision"):
+                outer, inner = report.get(key), meta.get(key)
+                context[key] = inner if outer is None else outer if inner in (None, outer) else None
             reports.append({
-                "id": path.name, "phase": phase, "format": "json", "model": report.get("model"),
-                "scope": meta.get("scope"), "as_of": meta.get("as_of"),
+                "id": path.name, "phase": phase, "format": "json", **context,
                 "thinking_mode": report.get("thinking_mode", meta.get("thinking_mode")),
                 "date": report.get("date", meta.get("report_date")), "updated_at": path.stat().st_mtime,
                 "summary": {key: value for key, value in report.items() if type(value) in (bool, int, float)},
                 "sql_metrics": report.get("sql_metrics"), "by_category": _report_categories(report, rows),
-                "acceptance": report.get("acceptance"), "catalog_revision": report.get("catalog_revision"),
+                "acceptance": report.get("acceptance"),
+                "sql_question_ids": sorted(sql_ids) if sql_ids is not None else None,
                 "records": rows,
             })
         except (OSError, ValueError, TypeError, AttributeError, RecursionError):
@@ -245,13 +252,14 @@ def _public_reports(runs_dir):
     return sorted(reports, key=lambda item: (item["updated_at"], item["id"]), reverse=True)
 
 
-def _latest_distractor_baseline(runs_dir, scope, as_of, question_count):
+def _latest_distractor_baseline(runs_dir, *, scope, as_of, sql_question_ids, model, catalog_revision):
+    if not model or not catalog_revision:
+        return None
     for report in _public_reports(runs_dir):
         if report["phase"] != 1 or report["format"] != "json" or report["scope"] != scope:
             continue
-        if report["as_of"] not in (None, as_of) or report["summary"].get(
-            "sql_questions", question_count
-        ) != question_count:
+        if (report["as_of"] != as_of or report["model"] != model or report["catalog_revision"] != catalog_revision
+                or report["sql_question_ids"] is None or set(report["sql_question_ids"]) != sql_question_ids):
             continue
         metrics = report["sql_metrics"]
         if not isinstance(metrics, dict):
@@ -420,11 +428,21 @@ class Workbench:
             catalog = CatalogStore(self.editor.catalog_dir, self.editor.connector, scope=scope)
             questions = [item for item in _public_questions(benchmark, catalog)
                          if item.get("ground_truth_sql") and distractor_eval.physical_tables(item["ground_truth_sql"])]
-            baseline = None if rerun else _latest_distractor_baseline(self.runs_dir, scope, as_of, len(questions))
+            settings = model_config.load_config()
+            baseline = None
+            if not rerun:
+                baseline = _latest_distractor_baseline(
+                    self.runs_dir, scope=scope, as_of=as_of, sql_question_ids={str(item["id"]) for item in questions},
+                    model=settings.get("model"), catalog_revision=self.editor.list_revisions(limit=1)[0]["revision_id"],
+                )
+
+            def run_query(question, **options):
+                return pipeline.run_query_v3(question, config=settings, **options)
+
             job_id = self.distractor_e2e.start_job(
                 questions, scope=scope, distractor_tables=payload.get("tables"), concurrency=concurrency,
                 db_path=self.editor.connector.db_path, catalog_dir=self.editor.catalog_dir,
-                as_of=as_of, baseline_accuracy=baseline,
+                as_of=as_of, baseline_accuracy=baseline, query_runner=run_query,
             )
             return self.distractor_e2e.get_status(job_id)
         if path == "/api/v3/distractor-e2e/cancel":

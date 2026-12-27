@@ -16,9 +16,10 @@ from sqlglot.errors import SqlglotError
 
 from blind_eval_runner import _current_catalog_revision, _load_query_runner, _run_scored_attempt, _validate_options
 from catalog import CatalogStore
-from distractor_eval import physical_tables
+from distractor_eval import physical_tables, report_sql_question_ids
 from eval_isolation import is_blind_benchmark
 from eval_scoring import aggregate_eval_report
+from model_config import load_config
 from project_paths import DEFAULT_AS_OF, EVAL_DIR, EVAL_RUNS_DIR, PROJECT_ROOT
 
 
@@ -64,7 +65,43 @@ def _tool_counts(result):
     }
 
 
-def _load_v2_baseline(value):
+def _public_baseline_path(path):
+    path = path.absolute()
+    directory = EVAL_RUNS_DIR.absolute()
+    if not path.is_relative_to(directory) or is_blind_benchmark(PUBLIC_BENCHMARK, report_path=path):
+        raise ValueError("v2 基线文件须位于公开报告目录，且不能使用盲测文件")
+    try:
+        resolved = path.resolve()
+        if (directory.resolve() != directory or not resolved.is_relative_to(directory)
+                or any(part.is_symlink() for part in (path, *path.parents) if part.is_relative_to(directory))
+                or is_blind_benchmark(PUBLIC_BENCHMARK, report_path=resolved)
+                or not resolved.is_file()):
+            raise ValueError("v2 基线须为公开报告目录内的普通文件，不可使用符号链接")
+    except (OSError, RuntimeError):
+        raise ValueError("无法校验 v2 基线文件路径") from None
+    return resolved
+
+
+def _check_v2_baseline(report, sql_question_ids, as_of, report_date):
+    if report_sql_question_ids(report) != sql_question_ids:
+        raise ValueError("v2 基线的 SQL 题号集合与本次评测不一致或缺失")
+    metadata = report.get("metadata") or {}
+    if not isinstance(metadata, dict):
+        raise ValueError("v2 基线的报告元数据格式无效")
+    if any(value is not None and value != as_of for value in (report.get("as_of"), metadata.get("as_of"))):
+        raise ValueError("v2 基线的观测日与本次评测不一致")
+    dates = [value for value in (report.get("date"), report.get("report_date"), metadata.get("report_date"))
+             if value is not None]
+    try:
+        days = {datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone().date().isoformat()
+                for value in dates if isinstance(value, str)}
+    except ValueError:
+        days = set()
+    if days != {report_date} or any(not isinstance(value, str) for value in dates):
+        raise ValueError("v2 基线须包含当天的有效报告日期")
+
+
+def _load_v2_baseline(value, *, sql_question_ids, as_of, report_date):
     if value is None:
         return None, None
     if type(value) not in (int, float, str) and not isinstance(value, Path):
@@ -72,17 +109,14 @@ def _load_v2_baseline(value):
     try:
         accuracy = float(value)
     except (TypeError, ValueError):
-        path = Path(value)
-        if is_blind_benchmark(PUBLIC_BENCHMARK, report_path=path) or is_blind_benchmark(
-            PUBLIC_BENCHMARK, report_path=path.resolve()
-        ):
-            raise ValueError("请提供非盲测的 v2 基线汇总文件")
+        path = _public_baseline_path(Path(value))
         try:
             report = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             raise ValueError("无法读取 v2 基线，请提供数值或有效的 JSON 汇总文件") from None
         if not isinstance(report, dict) or is_blind_benchmark(PUBLIC_BENCHMARK, report=report):
             raise ValueError("请提供非盲测的 v2 基线汇总文件")
+        _check_v2_baseline(report, sql_question_ids, as_of, report_date)
         metrics = report.get("sql_metrics")
         accuracy = metrics.get("numeric_accuracy") if isinstance(metrics, dict) else None
         if accuracy is None:
@@ -182,6 +216,9 @@ def summarize_report(records, *, runs, metadata, v2_baseline=None, complete_coho
     sql_metrics = aggregate_eval_report(sql_records, runs=runs)
     report["total_questions"] = len({row["question_id"] for row in records})
     report["sql_questions"] = len({row["question_id"] for row in sql_records})
+    report["sql_question_ids"] = sorted({str(row["question_id"]) for row in sql_records})
+    if metadata.get("model"):
+        report["model"] = metadata["model"]
     report["catalog_revision"] = metadata["catalog_revision"]
     report["sql_metrics"] = sql_metrics
     report["condition_loss_or_replacement_count"] = sum(row.get("condition_loss", False) for row in sql_records)
@@ -234,7 +271,6 @@ def run_phase1_eval(*, scope="phase1", include_non_sql=True, runs=3, concurrency
     _validate_options(runs, scope, concurrency)
     if limit is not None and (type(limit) is not int or limit < 1):
         raise ValueError("调试题量必须为正整数")
-    v2_baseline, baseline_source = _load_v2_baseline(v2_baseline)
     if is_blind_benchmark(benchmark_path=PUBLIC_BENCHMARK):
         raise ValueError("公开开发集脚本仅接受仓库指定的公开题集")
     benchmark = json.loads(PUBLIC_BENCHMARK.read_text(encoding="utf-8"))
@@ -247,12 +283,19 @@ def run_phase1_eval(*, scope="phase1", include_non_sql=True, runs=3, concurrency
     if not questions:
         raise ValueError("当前范围没有可评测题目")
     as_of = benchmark.get("as_of", DEFAULT_AS_OF)
+    report_date = datetime.now().astimezone().date().isoformat()
+    v2_baseline, baseline_source = _load_v2_baseline(
+        v2_baseline, sql_question_ids={str(item["id"]) for item in questions if item.get("ground_truth_sql")},
+        as_of=as_of, report_date=report_date,
+    )
+    config = load_config() if query_runner is None else None
     metadata = {
         "scope": scope, "as_of": as_of, "catalog_revision": _current_catalog_revision(),
         "benchmark_path": str(PUBLIC_BENCHMARK.resolve().relative_to(PROJECT_ROOT)),
         "benchmark_version": benchmark.get("version"),
         "thinking_mode": thinking,
-        "shadow_fallback": shadow_fallback, "report_date": datetime.now().astimezone().date().isoformat(),
+        "shadow_fallback": shadow_fallback, "report_date": report_date,
+        "model": config.get("model") if config else None,
         "same_day_v2_baseline": v2_baseline,
         "v2_baseline_source": baseline_source,
     }
@@ -264,6 +307,7 @@ def run_phase1_eval(*, scope="phase1", include_non_sql=True, runs=3, concurrency
                 return _run_scored_attempt(
                     question, runner=runner, run=run, scope=scope, as_of=as_of,
                     thinking_mode=thinking, shadow_fallback=shadow_fallback,
+                    **({"config": config} if config is not None else {}),
                 )
 
             for detail in executor.map(attempt, questions):

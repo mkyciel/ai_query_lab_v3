@@ -191,6 +191,18 @@ class Phase1Round1Tests(unittest.TestCase):
         self.assertEqual(caller.call_count, 3)
         self.assertEqual(result["rows"], self.connector.execute_readonly(sql)["rows"])
 
+    def test_hybrid_direct_sql_excludes_filters_from_the_policy_question(self):
+        question = self.questions["D35"]["question"]
+        checklist = deepcopy(self.checklists["D35"])
+        checklist.update(intent="hybrid_query", filters=[condition(f"{CREDIT}.credit_status", "待审批", "pending")])
+        caller = Mock(side_effect=[response(checklist), {"content": "按已完成审批的进件统计。"}])
+        result = run_query_v3(question, catalog=self.catalog, llm_caller=caller, eval_mode=True)
+        self.assertEqual(result["route"], "direct_metric", result["verification"])
+        self.assertEqual(result["status"], "answered")
+        self.assertFalse(result["checklist"]["filters"])
+        expected = self.connector.execute_readonly(self.questions["D35"]["ground_truth_sql"])["rows"]
+        self.assertEqual(result["rows"], expected)
+
     def test_group_routing_and_snapshot_verification(self):
         for identifier in ("D01", "D03", "D05", "D08", "D34", "D18"):
             with self.subTest(identifier=identifier):

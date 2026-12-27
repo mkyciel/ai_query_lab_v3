@@ -793,7 +793,12 @@ class CatalogEditor:
             raise ValueError("版本列表上限必须是非负整数")
         with self._transaction(read_only=True):
             _, records = self._history()
-            return sorted(records, key=lambda row: row["revision"], reverse=True)[:limit]
+            latest = sorted(records, key=lambda row: row["revision"], reverse=True)[:limit]
+            return [
+                {**row, "restorable": isinstance(row["revision_id"], str)
+                 and (self.revisions_dir / row["revision_id"]).is_dir()}
+                for row in latest
+            ]
 
     def rollback_revision(self, revision_id: str) -> dict:
         _nonempty(revision_id, "恢复版本编号")

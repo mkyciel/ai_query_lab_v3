@@ -45,6 +45,7 @@ _QUERY_START = re.compile(
 
 SQL_GUIDANCE = (
     "所有日期区间使用含开始、不含结束的边界，按观测日区分实际事件与已登记计划。"
+    "若查询清单指定了明确的时间字段与日期区间，直接基于该时间字段过滤，不要在用户未要求时擅自用其他日期列改写或替换该时间字段。"
     "同环比在 SQL 中输出对比列，向前扩充基期，最终只展示所问周期。"
     "按月分组的首列用 YYYY-MM，按实体分组的首列保留主键或标准码。"
     "遵循已登记的标准指标、关联键、关联有效区间及取值清洗规则，关联汇总时处理一对多扇出。"
@@ -285,7 +286,8 @@ def run_tool_loop(
             {"role": "system", "content": (
                 "按未确认条件的零起始顺序返回 JSON 对象。filters 每项含 index 和实际筛选的 field（表.字段）。"
                 "group_by 每项含 index 和满足要求的候选 field。exists_conditions 每项含 index 和 covered，"
-                "仅当已关联的子查询确实按自然语言要求筛选时填写 covered 为 true。无法追溯或确认的项省略。"
+                "仅当已关联的子查询确实按自然语言要求筛选时填写 covered 为 true。"
+                "对 inferred 筛选，使用实际子表谓词核对原文含义。关联键等式本身不能证明筛选已满足。无法追溯或确认的项省略。"
             )},
             {"role": "user", "content": dump_json(evidence)},
         ], max_tokens=450, thinking_mode="disabled", response_format={"type": "json_object"})

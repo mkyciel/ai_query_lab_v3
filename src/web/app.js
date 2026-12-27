@@ -499,6 +499,7 @@
   let distractorTimer;
   let distractorRequest = 0;
   let distractorPending = false;
+  let distractorActionError = "";
 
   function distractorActive() {
     return ["running", "cancelling"].includes(distractorState.status);
@@ -519,9 +520,10 @@
     $("distractor-e2e-start").disabled = active || distractorPending;
     $("distractor-e2e-cancel").disabled = state.status !== "running" || distractorPending;
     $("distractor-e2e-clear").disabled = active || !state.job_id || distractorPending;
-    feedback($("distractor-e2e-message"), state.error || (state.job_id ?
+    const error = distractorActionError || state.error;
+    feedback($("distractor-e2e-message"), error || (state.job_id ?
       (state.baseline_rerun ? "基准使用本次重新测算的结果。" : "基准使用同范围公开报告的结果。") : ""),
-      state.error ? "error" : "");
+      error ? "error" : "");
     const summary = state.summary;
     const labels = {
       answered: "已回答", no_data: "暂无数据", unverified_fallback: "未核实兜底",
@@ -551,7 +553,7 @@
       if (request === distractorRequest) renderDistractorState(state);
     } catch (error) {
       if (request !== distractorRequest) return;
-      feedback($("distractor-e2e-message"), error.message, "error");
+      feedback($("distractor-e2e-message"), distractorActionError || error.message, "error");
       if (distractorActive()) distractorTimer = setTimeout(pollDistractor, 2500);
     }
   }
@@ -559,18 +561,18 @@
   async function distractorAction(action, payload) {
     if (distractorPending) return;
     distractorPending = true;
+    distractorActionError = "";
     ++distractorRequest;
     clearTimeout(distractorTimer);
     let state = distractorState;
-    let error = null;
     for (const control of ["start", "cancel", "clear"]) $(`distractor-e2e-${control}`).disabled = true;
     try {
       state = await api(`${distractorEndpoint}/${action}`, await payload());
-    } catch (failure) { error = failure; }
+    } catch (failure) { distractorActionError = failure.message; }
     finally {
       distractorPending = false;
       renderDistractorState(state);
-      if (error) feedback($("distractor-e2e-message"), error.message, "error");
+      if (distractorActionError) await pollDistractor();
     }
   }
 

@@ -153,6 +153,28 @@ def physical_tables(sql):
         raise ValueError("参考 SQL 无法解析为 SQLite 查询") from None
 
 
+def report_sql_question_ids(report):
+    """读取 SQL 题号集合。两种来源同时存在时须一致。"""
+    explicit = report.get("sql_question_ids")
+    if explicit is not None and not isinstance(explicit, list):
+        return None
+    attempts = report.get("records", [])
+    if not isinstance(attempts, list) or any(not isinstance(row, dict) for row in attempts):
+        return None
+    marked = [row for row in attempts if "is_sql" in row]
+    if marked and any(type(row["is_sql"]) is not bool for row in marked):
+        return None
+    identifiers = [row.get("question_id", row.get("id")) for row in marked if row["is_sql"]]
+    for values in (explicit or [], identifiers):
+        if any(type(value) not in (str, int) or not str(value).strip() for value in values):
+            return None
+    derived = {str(value) for value in identifiers} if marked else None
+    if explicit is None:
+        return derived
+    declared = {str(value) for value in explicit}
+    return declared if derived is None or derived == declared else None
+
+
 def _search_candidates(catalog, question, top_k):
     hits = catalog.search(question, types=("table", "field", "metric"), top_k=top_k)
     tables = [row["table"].casefold() for row in hits["tables"]]
@@ -316,6 +338,7 @@ def _score_e2e_question(question, runner, catalog, as_of, cancel, distractor_nam
         "numeric_passed": numeric_passed,
         "status": result.get("status"),
         "verification_badge": result.get("verification_badge"),
+        "verification_status": (result.get("verification") or {}).get("status"),
         "used_distractor_tables": sorted(used),
     }
 
@@ -378,7 +401,13 @@ def evaluate_distractor_end_to_end(
     accuracy = mean(row["numeric_passed"] for row in rows)
     drop = round((baseline_accuracy - accuracy) * 100, 10)
     used_rows = [row for row in rows if row["used_distractor_tables"]]
-    verified = sum(row["status"] == "answered" and row["verification_badge"] == "已核实" for row in used_rows)
+    verified = sum(
+        row["status"] in {"answered", "no_data"}
+        and (row["verification_status"] == "passed" or row["verification_badge"] == "已核实")
+        for row in used_rows
+    )
+    for row in rows:
+        row.pop("verification_status")
     return {
         "baseline_accuracy": baseline_accuracy, "distractor_accuracy": accuracy, "accuracy_drop_pp": drop,
         "verified_distractor_used_count": verified, "any_distractor_used_count": len(used_rows),

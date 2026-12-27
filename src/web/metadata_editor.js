@@ -588,6 +588,19 @@ window.MetadataEditor = (() => {
       return block;
     }
 
+    function revisionActions(row) {
+      const restore = action("恢复到此版本", event => task(event.currentTarget, async () => {
+        const body = el("div", {class: "stack"}, el("p", {class: "notice warn"},
+          `恢复后，整个目录将采用 ${row.revision_id} 的快照。本次恢复也会生成一个新版本。`),
+        pairs([["当前版本", snapshot.revision_id], ["目标版本", row.revision_id]]));
+        if (await confirmChange("确认恢复目录版本", body, "确认恢复")) {
+          await save("revisions/rollback", {revision_id: row.revision_id}, () => fieldDrafts.clear());
+        } else message("");
+      }), "danger");
+      restore.disabled = row.restorable === false;
+      return el("div", {class: "actions"}, restore, restore.disabled ? el("span", {class: "muted"}, "本地无快照") : null);
+    }
+
     function revisionsView() {
       const list = el("div", {class: "stack"}, empty("正在读取版本历史"));
       api(`${prefix}/revisions`).then(rows => {
@@ -597,14 +610,7 @@ window.MetadataEditor = (() => {
             el("p", {class: "muted"}, row.timestamp ? new Date(row.timestamp).toLocaleString("zh-CN") : "出厂基线")),
           Array.isArray(row.target_id) ? `${row.target_id.length} 个字段` : row.target_id,
           el("div", {}, el("p", {}, row.summary), versionDiff(row)),
-          el("div", {class: "actions"}, action("恢复到此版本", event => task(event.currentTarget, async () => {
-            const body = el("div", {class: "stack"}, el("p", {class: "notice warn"},
-              `恢复后，整个目录将采用 ${row.revision_id} 的快照。本次恢复也会生成一个新版本。`),
-            pairs([["当前版本", snapshot.revision_id], ["目标版本", row.revision_id]]));
-            if (await confirmChange("确认恢复目录版本", body, "确认恢复")) {
-              await save("revisions/rollback", {revision_id: row.revision_id}, () => fieldDrafts.clear());
-            } else message("");
-          }), "danger"))
+          revisionActions(row)
         ])));
       }).catch(error => list.replaceChildren(empty(error.message)));
       return list;

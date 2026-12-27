@@ -1,11 +1,13 @@
 """第二批引擎整改验收，使用公开开发库与模拟模型。"""
 
 import json
+import re
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from catalog.store import CatalogStore
 from db_connector import SQLiteConnector
+from engine.direct_compiler import compile_direct_metric
 from engine.tool_loop import run_tool_loop
 from intake_router import analyze_and_route, check_checklist_omissions
 from pipeline import run_query_v3
@@ -294,7 +296,11 @@ class Wave2EngineTests(unittest.TestCase):
                     time = {"raw_text": period, "time_event": field}
                     selection = dict(item)
                     (time if field else selection)["evidence_text"] = evidence
-                    routed = self.route(question, metrics=[selection], time_conditions=[time])
+                    policies = self.catalog._data["policies"]
+                    # 由目录建立口语与事件的关联，未登记时的反问由审查回归覆盖。
+                    aliases = [*policies["synonym_groups"], ["领取", "领到手"]]
+                    with patch.dict(policies, synonym_groups=aliases):
+                        routed = self.route(question, metrics=[selection], time_conditions=[time])
                     if evidence != valid:
                         self.assertEqual(routed["route"], "clarify", routed)
                         self.assertFalse(routed["checklist"].get("chosen_caliber_notes"))
@@ -402,6 +408,198 @@ class Wave2EngineTests(unittest.TestCase):
                               llm_caller=Mock(return_value=intake(metrics=[metric("user_reg_cnt", "注册用户数")])))
         self.assertEqual(direct["route"], "direct_metric")
         self.assertEqual((direct["tool_calls_total"], direct["tool_calls_valid"]), (0, 0))
+
+    def test_review_correlated_time_comparisons_and_inferred_child_filters(self):
+        check = {"metrics": [metric("credit_suc_amt", "获批额度")],
+                 "time_conditions": [time_condition(f"{CREDIT}.decision_time")],
+                 "exists_conditions": [{"target_table": LOAN, "join_hint": "credit_apply_id",
+                                        "raw_text": "审批之后成功放款", "temporal_relation": "after_main"}]}
+        query = f"""SELECT SUM(c.approved_amount) FROM {CREDIT} c
+            WHERE c.decision_time >= '2026-01-01' AND c.decision_time < '2027-01-01'
+            AND EXISTS (SELECT 1 FROM {LOAN} l WHERE l.credit_apply_id = c.credit_apply_id
+                AND l.loan_status = 'disbursed' AND l.disbursement_time {{}} c.decision_time)"""
+        for op in (">", ">="):
+            self.verify(query.format(op), check)
+        self.verify(query.format("<="), check, rule="V4")
+        check["exists_conditions"][0]["temporal_relation"] = "before_main"
+        self.verify(query.format("<="), check)
+        self.verify(query.format(">="), check, rule="V4")
+
+        repay = "dwd_repay_schedule"
+        child = {"target_table": repay, "raw_text": "曾经逾期", "temporal_relation": "after_main",
+                 "filters": [{"field": f"{repay}.repayment_status", "operator": "=",
+                              "value": "overdue", "raw_text": "逾期", "match": "inferred"}]}
+        question = "2025年放款的借款，曾经逾期的放款金额是多少？"
+        check = {"metrics": [metric("loan_suc_amt", "放款金额")], "exists_conditions": [child]}
+        routed = self.route(question, **check)
+        self.assertIsNone(routed["checklist"]["exists_conditions"][0].get("temporal_relation"))
+        check["exists_conditions"][0] = child
+        query = f"""SELECT SUM(l.disbursed_amount) FROM {LOAN} l WHERE EXISTS (
+                SELECT 1 FROM {repay} p WHERE p.loan_apply_id = l.loan_apply_id {{}})"""
+        self.verify(query.format("AND p.overdue_days > 0"), check)
+        self.verify(query.format(""), check, rule="V4")
+        self.verify(query.format("AND p.loan_apply_id IS NOT NULL"), check, rule="V4")
+        self.verify(query.format("AND p.repayment_status IS NOT NULL"), check, rule="V4")
+        self.verify(query.format("AND p.overdue_days <= 0"), check, rule="V4")
+        child["filters"][0].update(field=f"{repay}.overdue_days", raw_text="未按时还清")
+        reviewer = Mock(return_value={"exists_conditions": [{"index": 0, "covered": True}]})
+        sql = query.format("AND p.repayment_status = 'overdue'")
+        result = verify_before_delivery(check, sql, self.connector.execute_readonly(sql), self.catalog, self.connector,
+                                        semantic_reviewer=reviewer)
+        self.assertTrue(result["passed"], result["issues"])
+        reviewer.assert_called_once()
+        reviewer = Mock(return_value={"exists_conditions": [{"index": 0, "covered": False}]})
+        sql = query.format("AND (p.overdue_days > 0 OR p.repayment_status = 'overdue')")
+        result = verify_before_delivery(check, sql, self.connector.execute_readonly(sql), self.catalog, self.connector,
+                                        semantic_reviewer=reviewer)
+        self.assertIn("V4", {item["rule_id"] for item in result["issues"]}, result)
+        reviewer.assert_called_once()
+        child["temporal_relation"] = "before_main"
+        self.verify(query.format("AND p.overdue_days > 0"), check, rule="V4")
+
+    def test_review_group_prefers_enum_head_and_keeps_explicit_numeric_head(self):
+        table = "dwd_user_risk_level_hist"
+        item = metric("credit_apply_order_cnt", "授信进件")
+        for phrase, column in (("风险等级", "risk_level"), ("风险等级的数字档位", "risk_tier_code")):
+            with self.subTest(phrase=phrase):
+                raw = f"按申请当时客户的{phrase}分"
+                question = f"2026年上半年的授信进件，{raw}，各有多少笔？"
+                hint = {**group(f"{table}.risk_tier_code", "raw", raw), "point_in_time": CREDIT_APPLIED}
+                result = self.route(question, metrics=[item], group_by=[hint])
+                self.assertEqual(result["checklist"]["group_by"][0]["field"], f"{table}.{column}")
+
+    def test_review_omissions_use_source_metadata_and_do_not_cover_entire_metric_text(self):
+        cases = (
+            {"metrics": [{"expression_hint": "SUM(dwd_repay_schedule.principal_due)"}]},
+            {"metrics": [{"raw_text": "合计"}], "time_conditions": [{"time_event": "dwd_repay_schedule.due_date"}]},
+            {"metrics": [{"raw_text": "合计"}], "requested_source": {"table": "dwd_repay_schedule"}},
+        )
+        for check in cases:
+            self.assertEqual(check_checklist_omissions("按还款计划查分期合计", check, self.catalog)["omitted_terms"], [])
+        check = {"metrics": [{"expression_hint": "SUM(dwd_repay_schedule.principal_due)"},
+                             {"expression_hint": "SUM(dwd_repay_schedule.interest_due)"}]}
+        self.assertEqual(check_checklist_omissions(self.public["D43"]["question"], check, self.catalog)["omitted_terms"], [])
+        question = "2026年男性用户每月的注册用户数，列前5名。"
+        check = {"metrics": [metric("user_reg_cnt", question)], "requested_source": {"table": USERS}}
+        omissions = check_checklist_omissions(question, check, self.catalog)["omitted_terms"]
+        for term in ("男性", "每月", "前5名"):
+            self.assertIn(term, omissions)
+
+    def test_review_policy_only_filter_is_removed_on_intake_and_supplement(self):
+        question = "2026年上半年授信审批通过率是多少？为什么待审批不算进分母？"
+        policy = "为什么待审批不算进分母"
+        model = {"intent": "hybrid_query", "metrics": [metric("credit_audit_suc_order_rate", "授信审批通过率")],
+                 "policy_questions": [policy]}
+        unwanted = {"raw_text": "待审批", "field": f"{CREDIT}.credit_status", "operator": "=", "value": "pending"}
+        answer = self.route(question, **model, filters=[unwanted], unmapped_terms=["待审批"])
+        checklist = answer["checklist"]
+        self.assertEqual(checklist["filters"], [])
+        self.assertEqual(checklist["unmapped_terms"], [])
+        self.assertNotIn("待审批", check_checklist_omissions(question, checklist, self.catalog)["omitted_terms"])
+        both = self.route("2026年上半年只看待审批的申请。为什么待审批不算进分母？", **model, filters=[unwanted])
+        self.assertTrue(both["checklist"]["filters"])
+
+        missing = "按产品类别"
+        payload = {"intent": "hybrid_query", "metrics": [metric("loan_apply_order_cnt", "借款申请量")],
+                   "policy_questions": [policy]}
+        caller = Mock(side_effect=[intake(**payload), intake(filters=[unwanted], group_by=[
+            group(f"{LOAN}.product_type", "raw", missing)
+        ])])
+        result = analyze_and_route(f"{missing}查借款申请量。{policy}？", self.catalog, llm_caller=caller)
+        self.assertEqual(result["checklist"]["filters"], [])
+        self.assertEqual(caller.call_count, 2)
+
+    def test_review_tool_prompt_preserves_a_specified_time_column(self):
+        caller = Mock(return_value={"content": f"SELECT COUNT(*) FROM {USERS}"})
+        run_tool_loop("查询指定周期的数量", {"metrics": [metric("user_reg_cnt", "数量")],
+                      "time_conditions": [time_condition(REGISTERED)],}, self.catalog, self.connector,
+                      llm_caller=caller, max_main_steps=1, max_verify_retries=0)
+        prompt = caller.call_args_list[0].args[2][0]["content"]
+        self.assertIn("直接基于该时间字段过滤", prompt)
+        self.assertIn("不要在用户未要求时", prompt)
+
+    def test_review_sensitive_request_has_deterministic_intake_fallback(self):
+        for question in ("请列出符合条件的用户手机号", "给出邮箱明细", "手机号请显示出来",
+                         "手机号不用列。请导出邮箱", "请提供联系方式"):
+            with self.subTest(question=question):
+                result = self.route(question, metrics=[metric("user_reg_cnt", "用户数")])
+                self.assertEqual(result["route"], "reject")
+        for question in ("请给出用户数，手机号不用列", "请统计数量并屏蔽手机号",
+                         "手机号不用列，请给出用户数", "用户量多少？手机号不包含在结果中"):
+            with self.subTest(question=question):
+                self.assertNotEqual(self.route(question, metrics=[metric("user_reg_cnt", "用户数")])["route"], "reject")
+
+    def test_review_evidence_must_identify_the_correct_catalog_candidate(self):
+        question = "2026年上半年，方便核对，按人数算的授信通过率是多少？"
+        for chosen, evidence in (("credit_suc_order_rate", "按人数算"), ("credit_suc_user_rate", "方便核对")):
+            with self.subTest(chosen=chosen, evidence=evidence):
+                result = self.route(question, metrics=[dict(metric(chosen, "授信通过率"), evidence_text=evidence)])
+                self.assertEqual(result["route"], "clarify")
+        result = self.route(question, metrics=[
+            dict(metric("credit_suc_user_rate", "授信通过率"), evidence_text="按人数算")])
+        self.assertNotEqual(result["route"], "clarify")
+        self.assertIn("按人数算", result["checklist"]["chosen_caliber_notes"][0])
+        question = "2026年5月领到手的优惠券有多少张？"
+        result = self.route(question, metrics=[metric("mkt_coupon_grant_cnt", "优惠券")],
+                            time_conditions=[{"raw_text": "2026年5月", "time_event": f"{COUPON}.claim_time",
+                                              "evidence_text": "领到手"}])
+        self.assertEqual(result["route"], "clarify")
+
+    def test_review_reverse_time_checks_other_fields_and_recognizes_snapshot_boundaries(self):
+        check = {"metrics": [metric("credit_apply_order_cnt", "授信申请量")],
+                 "time_conditions": [time_condition(CREDIT_APPLIED)]}
+        sql = f"""SELECT COUNT(*) FROM {CREDIT}
+            WHERE apply_time >= '2026-01-01' AND apply_time < '2027-01-01'"""
+        self.verify(sql, check)
+        self.verify(sql + " AND decision_time < '2026-07-01'", check, rule="V3")
+        self.verify(sql.replace("COUNT(*)", "COUNT(*) FILTER (WHERE decision_time < '2026-07-01')"),
+                    check, rule="V3")
+        check["time_conditions"].append(time_condition(f"{CREDIT}.decision_time", end="2026-07-01"))
+        self.verify(sql + " AND decision_time >= '2026-01-01' AND decision_time < '2026-07-01'", check)
+        snapshot = {"metrics": [metric("risk_fpd7_order_rate", "FPD7")],
+                    "time_conditions": [{"time_mode": "as_of_snapshot", "as_of": "2026-10-15"}]}
+        expected = compile_direct_metric(snapshot, self.catalog)["sql"]
+        swapped, count = re.subn(r"(\([^()]+\)|[a-z]\.[a-z_]+)\s*<\s*(DATE\('[^']+', '[^']+'\))",
+                                 r"\2 > \1", expected)
+        self.assertGreater(count, 0, expected)
+        self.verify(swapped, snapshot)
+        maturity = {"metrics": [metric("risk_fpd7_order_rate", "FPD7")],
+                    "time_conditions": [time_condition(f"{LOAN}.disbursement_time", end="2026-04-01")]}
+        self.verify(compile_direct_metric(maturity, self.catalog)["sql"], maturity)
+        monthly = {"time_conditions": [time_condition(BATCH_MONTH, end="2026-07-01")]}
+        self.verify(f"""SELECT COUNT(*) FROM {VINTAGE} WHERE "2025-12" < cohort_month
+                        AND cohort_month <= '2026-06'""", monthly)
+
+    def test_review_exists_requires_an_actual_main_row_filter(self):
+        check = {"exists_conditions": [{"target_table": CREDIT, "join_hint": "user_id"}]}
+        sub = f"SELECT user_id FROM {CREDIT}"
+        self.verify(f"SELECT COUNT(*) FROM {USERS} u WHERE u.user_id IN ({sub})", check)
+        self.verify(f"SELECT COUNT(*) FROM {USERS} u WHERE u.user_id IN ({sub} LIMIT 1)", check, rule="V4")
+        on = f"c.user_id = u.user_id AND EXISTS (SELECT 1 FROM {CREDIT} e WHERE e.user_id = u.user_id)"
+        outer = f"""SELECT COUNT(DISTINCT u.user_id) FROM {USERS} u
+             LEFT JOIN ({sub} GROUP BY user_id) c ON {on}"""
+        self.verify(outer, check, rule="V4")
+        self.verify(outer.replace("LEFT JOIN", "JOIN"), check)
+
+    def test_review_quarter_shift_and_yoy_plain_counts_are_rejected(self):
+        quarter = {"group_by": [group(REGISTERED, "quarter")], "time_conditions": [time_condition(REGISTERED)]}
+        sql = f"""SELECT strftime('%Y-Q',register_time) ||
+            ((CAST(strftime('%m',register_time) AS INT)+2)/3), COUNT(*) FROM {USERS}
+            WHERE register_time >= '2026-01-01' AND register_time < '2027-01-01' GROUP BY 1"""
+        self.verify(sql, quarter)
+        shifted = sql.replace("',register_time)", "',date(register_time,'+1 month'))")
+        self.verify(shifted, quarter, rule="V5")
+        self.verify(shifted.replace("+1 month", "+0 month"), quarter)
+
+        yoy = {"group_by": [group(CREDIT_APPLIED, "month")], "time_conditions": [time_condition(CREDIT_APPLIED)],
+               "derived_calcs": [{"calc_type": "yoy", "extra_window_needed": "prev_1_year"}]}
+        period_counts = f"""SELECT substr(apply_time,1,7) ym, COUNT(*) n FROM {CREDIT}
+          WHERE apply_time >= '2025-01-01' AND apply_time < '2027-01-01' GROUP BY 1"""
+        self.verify(period_counts, yoy, rule="V7")
+        self.verify(f"WITH m AS ({period_counts}) SELECT ym,n,n-n AS yoy FROM m", yoy, rule="V7")
+        self.verify(f"""WITH m AS ({period_counts}) SELECT ym,n,(n-LAG(n,12) OVER(ORDER BY ym)) AS yoy
+              FROM m""", yoy)
+        self.verify(period_counts.replace("'2025-01-01'", "'2026-01-01'"), yoy, rule="V3")
 
     def test_10_counts_calls_emitted_after_a_security_rejection_without_running_them(self):
         options = {"tool_calls": [
