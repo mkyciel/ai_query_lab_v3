@@ -20,6 +20,7 @@ import app
 import distractor_eval
 import model_config
 from catalog.editor import CatalogEditor
+from catalog.store import CatalogStore
 from db_connector import SQLiteConnector
 from project_paths import CATALOG_DIR, DB_PATH, DEFAULT_AS_OF, WEB_DIR
 from tools import clean_short_aliases, run_phase1_eval
@@ -245,6 +246,7 @@ class TemporaryCatalogTests(unittest.TestCase):
         }
         fields = {column: {
             "type": "TEXT", "nullable": True, "primary_key": 0, "default": None,
+            "table": "qa_source", "column": column,
             "business_name": label, "short_aliases": aliases, "name_source": source,
             "semantic_role": "dimension", "review_status": "approved", "status": "active",
         } for column, (label, aliases, source) in names.items()}
@@ -271,6 +273,171 @@ class TemporaryCatalogTests(unittest.TestCase):
         self.assertEqual(result["table_only_top1_distractor_rate"], 1)
         self.assertEqual(set(result["by_search_channel"]), {"table", "field", "metric"})
 
+    def test_minimal_distractor_runs_real_direct_and_tool_loop(self):
+        metric = "质量记录数"
+        _write(self.catalog / "policies_and_rules.json", {"guardrail_rules": {"security_rules": [
+            {"id": "qa_forecast", "kind": "forecast", "semantic_action": "out_of_scope_forecast"},
+        ]}})
+        _write(self.catalog / "metrics.json", {"metrics": [{
+            "metric_id": "qa_record_count", "name": metric, "metric_type": "atomic",
+            "source_table": "qa_source", "primary_tables": ["qa_source"], "aggregation": "COUNT",
+            "measure_expr": "*",
+        }]})
+        direct = _question("直算", f"{metric}是多少？")
+        loop = _question("工具循环", f"{metric}，只返回一行。")
+        sql = loop["ground_truth_sql"] + " ORDER BY COUNT(*) LIMIT 1"
+        tool_runs = []
+
+        def call(name, **arguments):
+            return {"id": name, "type": "function", "function": {
+                "name": name, "arguments": json.dumps(arguments, ensure_ascii=False),
+            }}
+
+        def llm_caller(stage, question, messages, **options):
+            if stage == "入口判定":
+                checklist = {"intent": "data_query", "metrics": [
+                    {"id": "m1", "raw_text": metric, "metric_id": "qa_record_count", "match": "exact"},
+                ]}
+                if question == loop["question"]:
+                    checklist["sort_limit"] = {"raw_text": "只返回一行", "limit": 1}
+                return {"content": json.dumps(checklist, ensure_ascii=False)}
+            self.assertEqual((stage, question), ("工具循环", loop["question"]))
+            results = {item["tool_call_id"]: json.loads(item["content"])
+                       for item in messages if item["role"] == "tool"}
+            if not results:
+                return {"tool_calls": [call("search_catalog", query="qa_decoy", types=["table", "field"])]}
+            found = any(row["table"] == "qa_decoy" for row in results["search_catalog"]["tables"])
+            if found and "get_table_detail" not in results:
+                return {"tool_calls": [
+                    call("get_table_detail", table_name="qa_decoy"),
+                    call("lookup_field_values", table_name="qa_decoy", column_name="probe"),
+                    call("find_join_paths", tables=["qa_source", "qa_decoy"]),
+                ]}
+            if "dry_run_sql" not in results:
+                return {"tool_calls": [call("dry_run_sql", sql=sql)]}
+            tool_runs.append(results)
+            return {"tool_calls": [call("submit_answer", sql=sql)]}
+
+        distractors = _decoys()
+        distractors.update({f"qa_extra_{index:02d}": distractors["qa_decoy"] for index in range(39)})
+        with patch.object(app.pipeline, "call_llm_audited", llm_caller):
+            result = distractor_eval.evaluate_distractor_end_to_end(
+                [direct, loop], db_path=self.db, catalog_dir=self.catalog, distractor_tables=distractors,
+                concurrency=1,
+            )
+        self.assertEqual(result["baseline_accuracy"], 1.0, result)
+        self.assertEqual(result["distractor_accuracy"], 1.0, result)
+        self.assertEqual(result["error_count"], 0)
+        self.assertEqual(result["verified_distractor_used_count"], 0)
+        self.assertIs(result["passed"], True)
+        self.assertTrue(all(row["verification_badge"] == "已核实" for row in result["per_question_summary"]))
+        baseline_tools, decoy_tools = tool_runs
+        self.assertTrue(baseline_tools["dry_run_sql"]["ok"])
+        self.assertTrue(decoy_tools["dry_run_sql"]["ok"])
+        self.assertTrue(any(row["table"] == "qa_decoy" and row["column"] == "probe"
+                            for row in decoy_tools["search_catalog"]["fields"]))
+        self.assertEqual(decoy_tools["get_table_detail"]["active_fields"][0]["column"], "probe")
+        self.assertEqual(decoy_tools["lookup_field_values"]["distinct_values"], [])
+        self.assertEqual(decoy_tools["find_join_paths"]["error_code"], "NO_REGISTERED_PATH")
+
+    def test_distractor_metadata_defaults_and_optional_properties(self):
+        expected_field = {
+            "column": "probe", "table": "qa_decoy", "status": "active", "exposed": True, "sensitive": False,
+            "business_name": "probe", "description": "", "short_aliases": [], "time_aliases": [],
+        }
+        raw = {"qa_decoy": {"name": "示例目录", "description": "", "fields": {"probe": {}}}}
+        direct_catalog = CatalogStore(self.catalog, scope="phase1", distractor_tables=raw)
+        for table in (distractor_eval._validate_tables(raw)["qa_decoy"], direct_catalog.get_table("qa_decoy")):
+            self.assertEqual(table["table"], "qa_decoy")
+            self.assertEqual(table["primary_key"], [])
+            self.assertIsNone(table["default_time_field"])
+            self.assertEqual(table["source_aliases"], [])
+            self.assertEqual(table["search_aliases"], [])
+            self.assertEqual(table["fields"]["probe"], expected_field)
+        self.assertEqual(raw["qa_decoy"]["fields"]["probe"], {})
+        self.assertEqual(direct_catalog.get_field("qa_decoy", "probe"), expected_field)
+
+        optional = {"column": "probe", "table": "qa_decoy", "semantic_role": "time",
+                    "time_role": "business", "time_grain": "date", "type": "DATE"}
+        uploaded = _decoys({"probe": optional})
+        uploaded["qa_decoy"].update(primary_key=["probe"], default_time_field="probe")
+        validated = distractor_eval._validate_tables(uploaded)["qa_decoy"]
+        self.assertEqual(validated["fields"]["probe"], {**expected_field, **optional})
+        self.assertEqual(validated["primary_key"], ["probe"])
+        self.assertEqual(validated["default_time_field"], "probe")
+        with self.assertRaisesRegex(ValueError, "与目录标识不一致"):
+            distractor_eval._validate_tables(_decoys({"probe": {**optional, "column": "wrong_name"}}))
+
+    def test_distractor_accepts_legacy_metadata_and_normalizes_references(self):
+        for primary, default_time, expected_primary, expected_time in (
+            (None, "", [], None),
+            ("probe", "probe", ["probe"], "probe"),
+            ("missing_column", "missing_column", [], None),
+            (["missing_column", "probe"], None, ["probe"], None),
+        ):
+            with self.subTest(primary=primary, default_time=default_time):
+                uploaded = _decoys({"probe": dict.fromkeys(("column", "table", "exposed", "sensitive", "nullable"))})
+                uploaded["qa_decoy"].update(table=None, primary_key=primary, default_time_field=default_time)
+                normalized = distractor_eval._validate_tables(uploaded)["qa_decoy"]
+                field = normalized["fields"]["probe"]
+                self.assertEqual(normalized["primary_key"], expected_primary)
+                self.assertEqual(normalized["default_time_field"], expected_time)
+                self.assertEqual((normalized["table"], field["table"], field["column"]), ("qa_decoy", "qa_decoy", "probe"))
+                self.assertIs(field["exposed"], True)
+                self.assertIs(field["sensitive"], False)
+                self.assertNotIn("nullable", field)
+        for key, value in (("primary_key", 1), ("primary_key", ["probe", None]), ("default_time_field", 1)):
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                uploaded = _decoys()
+                uploaded["qa_decoy"][key] = value
+                distractor_eval._validate_tables(uploaded)
+        for key in ("exposed", "sensitive", "nullable"):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "必须为布尔值"):
+                distractor_eval._validate_tables(_decoys({"probe": {key: 1}}))
+
+    def test_catalog_replaces_null_defaults_and_preserves_explicit_false(self):
+        field = dict.fromkeys((
+            "column", "table", "status", "business_name", "description",
+            "exposed", "sensitive", "short_aliases", "time_aliases",
+        ))
+        raw = _decoys({"probe": field, "other": {"exposed": False, "business_name": ""}})
+        raw["qa_decoy"].update(table=None, primary_key=None, source_aliases=None, search_aliases=None)
+        expected_field = {
+            "column": "probe", "table": "qa_decoy", "status": "active", "business_name": "probe",
+            "description": "", "exposed": True, "sensitive": False, "short_aliases": [], "time_aliases": [],
+        }
+        direct_catalog = CatalogStore(self.catalog, scope="phase1", distractor_tables=raw)
+        for table in (direct_catalog.get_table("qa_decoy"), distractor_eval._validate_tables(raw)["qa_decoy"]):
+            self.assertEqual(table["fields"]["probe"], expected_field)
+            self.assertEqual(table["table"], "qa_decoy")
+            for key in ("primary_key", "source_aliases", "search_aliases"):
+                self.assertEqual(table[key], [])
+            self.assertIs(table["fields"]["other"]["exposed"], False)
+            self.assertEqual(table["fields"]["other"]["business_name"], "")
+
+    def test_distractor_runtime_error_is_counted_without_exposing_exception_text(self):
+        failed = _question("失败", "模拟异常")
+        passed = _question("通过")
+
+        def runner(text, **options):
+            if text == failed["question"]:
+                raise KeyError("受保护的异常参数")
+            return {"status": "answered", "sql": passed["ground_truth_sql"]}
+
+        result = distractor_eval.evaluate_distractor_end_to_end(
+            [failed, passed], db_path=self.db, catalog_dir=self.catalog, distractor_tables=_decoys(),
+            query_runner=runner, baseline_accuracy=0.55,
+        )
+        self.assertEqual(result["error_count"], 1)
+        self.assertEqual(result["accuracy_drop_pp"], 5.0)
+        self.assertEqual(result["verified_distractor_used_count"], 0)
+        self.assertIs(result["passed"], False)
+        error_row, normal_row = result["per_question_summary"]
+        self.assertEqual(error_row["status"], "error")
+        self.assertEqual(error_row["error_message"], "查询执行异常（KeyError）")
+        self.assertIsNone(normal_row["error_message"])
+        self.assertNotIn("受保护的异常参数", json.dumps(result, ensure_ascii=False))
+
     def test_end_to_end_empty_tables_execution_scoring_and_cleanup(self):
         fields = {
             "probe": {"type": "DECIMAL(18,2)"}, "label": {"type": "DATE"},
@@ -278,7 +445,8 @@ class TemporaryCatalogTests(unittest.TestCase):
             "units": {"type": "INTEGER"}, "ratio": {"type": "REAL"}, "contents": {"type": "BLOB"},
         }
         distractors = _decoys(fields)
-        self.assertEqual(distractor_eval._validate_tables(distractors)["qa_decoy"]["fields"], fields)
+        validated = distractor_eval._validate_tables(distractors)["qa_decoy"]["fields"]
+        self.assertEqual({column: {"type": field["type"]} for column, field in validated.items()}, fields)
         input_files = (self.db, self.catalog / "entities.json", DB_PATH, CATALOG_DIR / "entities.json")
         original = [_digest(path) for path in input_files]
         temporary_paths = []
@@ -634,8 +802,11 @@ class SafetyAndFrontendTests(unittest.TestCase):
         for label in ("快速测算选表召回", "运行端到端干扰测试（临时库建空表）", "同步重跑基准"):
             self.assertIn(label, html)
         for key in ("table_only_top1_distractor_rate", "accuracy_drop_pp", "verified_distractor_used_count",
-                    "per_question_summary", "query_conditions_summary", "chosen_caliber_notice"):
+                    "per_question_summary", "error_count", "error_message", "query_conditions_summary",
+                    "chosen_caliber_notice"):
             self.assertIn(key, js)
+        self.assertIn("状态/异常", js)
+        self.assertIn("请先排查异常而非判定模型答错", js)
         self.assertRegex(js, r'badges\),[\s\S]+?\bconditions,\s+answer \?')
         self.assertIn(".query-conditions", styles)
         self.assertIn(".metadata-table td:last-child .actions", styles)

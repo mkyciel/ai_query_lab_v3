@@ -38,6 +38,23 @@ _COVERAGE_STOPWORDS = frozenset({
 })
 
 
+def _fill_table_defaults(name, table):
+    """为物理表及其字段补齐目录读取契约。"""
+    table["table"] = name
+    table.setdefault("default_time_field", None)
+    for key in ("primary_key", "source_aliases", "search_aliases"):
+        if table.get(key) is None:
+            table[key] = []
+    for column, field in table["fields"].items():
+        for key, default in (
+            ("column", column), ("table", name), ("status", "active"), ("exposed", True),
+            ("sensitive", False), ("business_name", column), ("description", ""),
+            ("short_aliases", []), ("time_aliases", []),
+        ):
+            if field.get(key) is None:
+                field[key] = default
+
+
 def _text(value):
     return re.sub(r"\s+", "", normalize("NFKC", str(value)).casefold())
 
@@ -277,6 +294,7 @@ class CatalogStore:
     @staticmethod
     def _visible_table(name, entry, sensitive):
         result = deepcopy(entry)
+        _fill_table_defaults(name, result)
         fields = result["fields"]
         hidden = {column for column, field in fields.items()
                   if field.get("sensitive") or field.get("status") == "sensitive"
@@ -295,8 +313,7 @@ class CatalogStore:
                 field["replaced_by"] = None
         if result.get("default_time_field") in hidden:
             result["default_time_field"] = None
-        if "primary_key" in result:
-            result["primary_key"] = [key for key in result["primary_key"] if key not in hidden]
+        result["primary_key"] = [key for key in result["primary_key"] if key not in hidden]
         if "field_relationships" in result:
             result["field_relationships"] = [rule for rule in result["field_relationships"]
                                              if not hidden.intersection(rule.get("fields", []))]
@@ -319,7 +336,12 @@ class CatalogStore:
 
     def get_field(self, table_name, column_name):
         table = self.get_table(table_name)
-        return table["fields"].get(column_name) if table else None
+        field = table["fields"].get(column_name) if table else None
+        official = self._data["entities"]["tables"].get(table_name)
+        if field is not None and official is not None and "table" not in official["fields"].get(column_name, {}):
+            # 正式字段的单项读取沿用原记录形态，表视图和干扰字段提供完整定位信息。
+            field.pop("table", None)
+        return field
 
     def get_metric(self, metric_id):
         allowed = set(self.get_scope_tables())

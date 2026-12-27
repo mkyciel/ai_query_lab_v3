@@ -22,6 +22,7 @@ from sqlglot.optimizer.scope import traverse_scope
 if __package__:
     from .blind_eval_runner import _load_query_runner, _validate_options
     from .catalog import CatalogStore
+    from .catalog.store import _fill_table_defaults
     from .db_connector import SQLiteConnector
     from .eval_scoring import score_v3_item
     from .llm_audit import cancel_chat_requests_on, suppress_audit_disk_logging
@@ -29,6 +30,7 @@ if __package__:
 else:
     from blind_eval_runner import _load_query_runner, _validate_options
     from catalog import CatalogStore
+    from catalog.store import _fill_table_defaults
     from db_connector import SQLiteConnector
     from eval_scoring import score_v3_item
     from llm_audit import cancel_chat_requests_on, suppress_audit_disk_logging
@@ -83,7 +85,7 @@ def _validate_tables(tables):
     for name, entry in tables.items():
         if not isinstance(name, str) or not name.strip() or not isinstance(entry, dict):
             raise ValueError("干扰表须使用非空表名和对象结构")
-        if name.casefold() in names or entry.get("table", name) != name:
+        if name.casefold() in names or entry.get("table") not in (None, name):
             raise ValueError(f"干扰表名重复或与表标识不一致（{name}）")
         names.add(name.casefold())
         if any(not isinstance(entry.get(key), str) for key in ("name", "description")):
@@ -94,28 +96,50 @@ def _validate_tables(tables):
         for column, field in fields.items():
             if not isinstance(column, str) or not column.strip() or not isinstance(field, dict):
                 raise ValueError(f"干扰字段须使用非空字段名和对象结构（{name}）")
+            if field.get("column") not in (None, column) or field.get("table") not in (None, name):
+                raise ValueError(f"干扰字段的列名或所属表与目录标识不一致（{name}.{column}）")
             if "type" in field and not isinstance(field["type"], str):
                 raise ValueError(f"干扰字段的物理类型必须为文本（{name}.{column}）")
+            for key in ("business_name", "description", "status", "semantic_role", "time_role", "time_grain"):
+                if key in field and field[key] is not None and not isinstance(field[key], str):
+                    raise ValueError(f"干扰字段的 {key} 必须为文本（{name}.{column}）")
+            for key in ("exposed", "sensitive", "nullable"):
+                if field.get(key) is not None and type(field[key]) is not bool:
+                    raise ValueError(f"干扰字段的 {key} 必须为布尔值（{name}.{column}）")
+        primary = entry.get("primary_key")
+        if primary is None:
+            primary = []
+        elif isinstance(primary, str):
+            primary = [primary]
+        elif not isinstance(primary, list) or any(not isinstance(key, str) for key in primary):
+            raise ValueError(f"干扰表的主键必须为文本或文本列表（{name}）")
+        default_time = entry.get("default_time_field")
+        if default_time is not None and not isinstance(default_time, str):
+            raise ValueError(f"干扰表的默认时间字段必须为文本（{name}）")
         for metadata, keys in [
             (entry, ("source_aliases", "search_aliases")),
             *((field, ("short_aliases", "time_aliases")) for field in fields.values()),
         ]:
             for key in keys:
-                if key == "search_aliases" or key in metadata:
-                    values = metadata.get(key)
-                    if not isinstance(values, list) or any(not isinstance(item, str) for item in values):
-                        raise ValueError(f"干扰目录的 {key} 必须为文本列表（{name}）")
+                values = metadata.get(key)
+                if values is not None and (
+                    not isinstance(values, list) or any(not isinstance(item, str) for item in values)
+                ):
+                    raise ValueError(f"干扰目录的 {key} 必须为文本列表（{name}）")
         # 只接收检索使用的元数据，避免外部目录携带其他目录配置。
         validated[name] = {
             **{key: entry[key] for key in ("name", "description", "search_aliases", "source_aliases") if key in entry},
+            "primary_key": [key for key in primary if key in fields],
+            "default_time_field": default_time if default_time and default_time in fields else None,
             "fields": {
                 column: {key: field[key] for key in (
                     "business_name", "description", "short_aliases", "time_aliases", "status",
-                    "exposed", "sensitive", "type",
-                ) if key in field}
+                    "exposed", "sensitive", "type", "semantic_role", "time_role", "time_grain", "nullable",
+                ) if key in field and field[key] is not None}
                 for column, field in fields.items()
             },
         }
+        _fill_table_defaults(name, validated[name])
     return validated
 
 
@@ -134,7 +158,11 @@ def load_distractor_catalog(path: Path) -> dict:
         payload = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=_unique_members)
     except (OSError, UnicodeError, json.JSONDecodeError, RecursionError):
         raise ValueError("无法读取干扰目录，请提供有效的 UTF-8 JSON 文件") from None
-    return _validate_tables(payload.get("tables") if isinstance(payload, dict) else None)
+    tables = payload.get("tables") if isinstance(payload, dict) else None
+    validated = _validate_tables(tables)
+    # 文件加载接口继续保留稀疏表头，目录视图会补齐表头默认值。
+    return {name: {key: value for key, value in table.items() if key in tables[name]}
+            for name, table in validated.items()}
 
 
 def physical_tables(sql):
@@ -318,15 +346,20 @@ def _score_e2e_question(question, runner, catalog, as_of, cancel, distractor_nam
     if cancel.is_set():
         return None
     connector = catalog.db_connector
+    error_message = None
     with suppress_audit_disk_logging(), cancel_chat_requests_on(cancel):
         try:
             result = dict(runner(question["question"], scope=catalog.scope, as_of=as_of, eval_mode=True,
                                  catalog=catalog, connector=connector))
-        except Exception:
+            if cancel.is_set():
+                return None
+            numeric_passed = score_v3_item(question, result, connector=connector)["numeric_passed"]
+        except Exception as err:
             result = {"status": "error"}
+            numeric_passed = False
+            error_message = f"查询执行异常（{type(err).__name__}）"
         if cancel.is_set():
             return None
-        numeric_passed = score_v3_item(question, result, connector=connector)["numeric_passed"]
     used = set()
     if distractor_names and result.get("sql"):
         try:
@@ -337,6 +370,7 @@ def _score_e2e_question(question, runner, catalog, as_of, cancel, distractor_nam
         "question_id": question.get("id", question.get("question_id")),
         "numeric_passed": numeric_passed,
         "status": result.get("status"),
+        "error_message": error_message,
         "verification_badge": result.get("verification_badge"),
         "verification_status": (result.get("verification") or {}).get("status"),
         "used_distractor_tables": sorted(used),
@@ -399,6 +433,7 @@ def evaluate_distractor_end_to_end(
     if cancel.is_set():
         return {"cancelled": True}
     accuracy = mean(row["numeric_passed"] for row in rows)
+    error_count = sum(row["status"] == "error" for row in rows)
     drop = round((baseline_accuracy - accuracy) * 100, 10)
     used_rows = [row for row in rows if row["used_distractor_tables"]]
     verified = sum(
@@ -410,8 +445,9 @@ def evaluate_distractor_end_to_end(
         row.pop("verification_status")
     return {
         "baseline_accuracy": baseline_accuracy, "distractor_accuracy": accuracy, "accuracy_drop_pp": drop,
+        "error_count": error_count,
         "verified_distractor_used_count": verified, "any_distractor_used_count": len(used_rows),
-        "passed": drop <= 5.0 and verified == 0, "per_question_summary": rows,
+        "passed": drop <= 5.0 and verified == 0 and error_count == 0, "per_question_summary": rows,
     }
 
 

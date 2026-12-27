@@ -530,16 +530,19 @@
       rejected: "已拒答", clarified: "已澄清", error: "查询失败"
     };
     $("distractor-e2e-result").replaceChildren(...(summary ? [
-      el("div", {class: "actions"}, badge(summary.passed ? "通过端到端验收" : "未通过端到端验收",
+      summary.error_count > 0 ? el("p", {class: "notice bad", role: "alert"},
+        `注意：有 ${summary.error_count} 题发生运行时异常未能正常执行，请先排查异常而非判定模型答错。`) :
+        el("div", {class: "actions"}, badge(summary.passed ? "通过端到端验收" : "未通过端到端验收",
         summary.passed ? "good" : "warn")),
       pairs([["基准数值正确率", percent(summary.baseline_accuracy)],
         ["干扰后数值正确率", percent(summary.distractor_accuracy)],
         ["正确率下降（至多 5 个百分点）", `${summary.accuracy_drop_pp.toFixed(2)} 个百分点`],
         ["已核实答案使用干扰表次数（要求为 0）", summary.verified_distractor_used_count],
         ["最终 SQL 使用干扰表次数", summary.any_distractor_used_count]]),
-      fold("逐题端到端对照", table(["题号", "数值通过", "状态", "核对徽章", "用到的干扰表"],
+      fold("逐题端到端对照", table(["题号", "数值通过", "状态/异常", "核对徽章", "用到的干扰表"],
         summary.per_question_summary.map(item => [item.question_id, item.numeric_passed,
-          labels[item.status] || "未记录", item.verification_badge, item.used_distractor_tables.join("、")])), true)
+          item.error_message || labels[item.status] || "未记录", item.verification_badge,
+          item.used_distractor_tables.join("、")])), true)
     ] : []));
     if (active && !distractorPending) distractorTimer = setTimeout(pollDistractor, 900);
   }
