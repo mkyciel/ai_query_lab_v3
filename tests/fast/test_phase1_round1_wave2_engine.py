@@ -651,6 +651,28 @@ class Wave2EngineTests(unittest.TestCase):
         self.verify(count.format(lower.replace("c.apply_time", "date(c.apply_time, '+1 day')"), upper),
                     check, rule="V5")
 
+    def test_history_group_traces_wrapped_cte_column_to_its_interval(self):
+        history = "dwd_user_risk_level_hist"
+        check = {"metrics": [metric("credit_apply_order_cnt", "授信进件")],
+                 "time_conditions": [time_condition(CREDIT_APPLIED, end="2026-07-01")],
+                 "group_by": [dict(group(f"{history}.risk_level", "raw"), point_in_time=CREDIT_APPLIED)]}
+        lower = "AND h.valid_from <= date(b.apply_time)"
+        upper = "AND h.valid_to > date(b.apply_time)"
+        ctes = f"""WITH base AS (
+            SELECT user_id, apply_time FROM {CREDIT}
+            WHERE apply_time >= '2026-01-01' AND apply_time < '2026-07-01'
+        ), matched AS (
+            SELECT h.risk_level FROM base b LEFT JOIN {history} h ON h.user_id = b.user_id {lower} {upper}
+        )"""
+        wrapped = ", wrapped AS (SELECT TRIM(risk_level) AS risk_level FROM matched)"
+        for source, projection, extra_cte in (("matched", "COALESCE(m.risk_level, '未知')", ""),
+                                              ("wrapped", "UPPER(m.risk_level)", wrapped)):
+            with self.subTest(source=source):
+                sql = f"{ctes}{extra_cte} SELECT {projection}, COUNT(*) FROM {source} m GROUP BY {projection}"
+                self.verify(sql, check)
+                for boundary in (lower, upper):
+                    self.verify(sql.replace(boundary, ""), check, rule="V5")
+
     def test_final_inferred_existence_disjunctions_and_contradictions(self):
         repay = "dwd_repay_schedule"
         child = {"target_table": repay, "raw_text": "曾经出现过逾期",

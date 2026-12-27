@@ -1859,12 +1859,23 @@ def _check_groups(checklist, analysis, result, execution_result=None):
                 continue
             ref = next(iter(refs))
             origin_scope, origin = analysis.origin(scope, expression)
-            binding = _interval_operand(analysis, origin_scope, origin) if check_intervals else None
             scopes = group_sources.setdefault(ref, {})
-            for group_scope in (scope, origin_scope):
-                bindings = scopes.setdefault(group_scope, set())
-                if binding:
-                    bindings.add(binding[1])
+            if check_intervals:
+                pending = [(origin_scope, origin)]
+                seen = set()
+                while pending:
+                    target_scope, target = pending.pop()
+                    key = (target_scope, id(target))
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    binding = _interval_operand(analysis, target_scope, target)
+                    if binding and binding[0] == ref:
+                        for group_scope in (scope, origin_scope, target_scope):
+                            scopes.setdefault(group_scope, set()).add(binding[1])
+                    if not isinstance(target, exp.Column):
+                        pending.extend(analysis.origin(target_scope, column) for column in walk_in_scope(target)
+                                       if isinstance(column, exp.Column) and analysis.refs(target_scope, column) == {ref})
             grain = _time_grain(_sqlite_time_literals(analysis, origin_scope, origin))
             if check_quarters and _shifted_time_expression(analysis, origin_scope, origin):
                 shifted_groups.add((ref, _canonical_expression(analysis, scope, expression)))
