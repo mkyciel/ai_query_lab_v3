@@ -204,6 +204,29 @@ class BlindEvalTests(unittest.TestCase):
 
 
 class Phase1EvalTests(unittest.TestCase):
+    def test_condition_failure_with_correct_fallback_counts_only_as_review(self):
+        question = {"ground_truth_sql": "SELECT 2"}
+        for rule in ("V3", "V4", "V5"):
+            for status, numeric, expected in (("unverified_fallback", True, (False, True)),
+                                              ("unverified_fallback", False, (True, False)),
+                                              ("answered", True, (True, False))):
+                with self.subTest(rule=rule, status=status, numeric=numeric):
+                    result = {"status": status, "sql": "SELECT 2", "verification": {
+                        "issues": [{"rule_id": rule, "severity": "failed"}],
+                    }}
+                    self.assertEqual(phase1_eval._condition_diagnostic(question, result, {"numeric_passed": numeric}),
+                                     expected)
+        self.assertEqual(phase1_eval._condition_diagnostic(question, result), (True, False))
+        question.update(id="mock_public", question="示例问题", expected_behavior="answer",
+                        expected_answer_type="scalar_number", expected_value=2, tolerance=0)
+        result.update(status="unverified_fallback", rows=[[2]])
+        with patch.object(phase1_eval, "select_questions", return_value=[question]):
+            report = phase1_eval.run_phase1_eval(runs=1, query_runner=lambda *args, **kwargs: result)
+        self.assertTrue(report["records"][0]["is_false_block"])
+        self.assertTrue(report["records"][0]["is_unverified_fallback"])
+        self.assertEqual(report["condition_loss_or_replacement_count"], 0)
+        self.assertEqual(report["condition_review_count"], 1)
+
     def test_phase1_selects_exact_sql_cohort_and_non_sql(self):
         benchmark = json.loads(phase1_eval.PUBLIC_BENCHMARK.read_text(encoding="utf-8"))
         catalog = CatalogStore(scope="phase1")

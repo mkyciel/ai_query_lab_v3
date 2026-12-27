@@ -195,7 +195,7 @@ def _condition_shapes(sql):
     return shapes
 
 
-def _condition_diagnostic(question, result):
+def _condition_diagnostic(question, result, score=None):
     """核对已交付结果，另外标记需要复核的参考 SQL 结构差异。"""
     if not question.get("ground_truth_sql") or result.get("status") not in {
         "answered", "unverified_fallback", "no_data",
@@ -207,6 +207,8 @@ def _condition_diagnostic(question, result):
         for issue in issues
     )
     if known:
+        if score and score.get("numeric_passed") and result.get("status") == "unverified_fallback":
+            return False, True
         return True, False
     try:
         required = _condition_shapes(question["ground_truth_sql"])
@@ -339,7 +341,7 @@ def run_phase1_eval(*, scope="phase1", include_non_sql=True, runs=3, concurrency
             for detail in executor.map(attempt, questions):
                 result = detail["result"]
                 question = detail["question"]
-                loss, review = _condition_diagnostic(question, result)
+                loss, review = _condition_diagnostic(question, result, detail["score"])
                 records.append({
                     **detail["score"], "run": run, "is_sql": bool(question.get("ground_truth_sql")),
                     **{key: result.get(key) for key in _RESULT_DETAILS}, **_tool_counts(result),

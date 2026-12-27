@@ -673,6 +673,31 @@ class Wave2EngineTests(unittest.TestCase):
                 for boundary in (lower, upper):
                     self.verify(sql.replace(boundary, ""), check, rule="V5")
 
+    def test_nullable_history_end_with_ranked_primary_key_join(self):
+        history = "dwd_user_risk_level_hist"
+        check = {"metrics": [metric("credit_apply_order_cnt", "申请量")],
+                 "time_conditions": [time_condition(CREDIT_APPLIED, end="2026-07-01")],
+                 "group_by": [dict(group(f"{history}.risk_level", "raw"), point_in_time=CREDIT_APPLIED)]}
+        cutoff = "(h.valid_to IS NULL OR a.event_day < h.valid_to)"
+        ranking = "PARTITION BY a.credit_apply_id"
+        sql = f"""WITH base AS (
+            SELECT credit_apply_id, user_id, date(apply_time) AS event_day FROM {CREDIT}
+            WHERE apply_time >= '2026-01-01' AND apply_time < '2026-07-01'
+        ), ranked AS (
+            SELECT a.credit_apply_id, h.risk_level, ROW_NUMBER() OVER (
+                {ranking} ORDER BY h.valid_from DESC, h.decision_version DESC) AS seq
+            FROM base a JOIN {history} h ON h.user_id = a.user_id AND h.valid_from <= a.event_day AND {cutoff}
+        ) SELECT COALESCE(r.risk_level, '未知'), COUNT(*) FROM base a
+          LEFT JOIN ranked r ON r.credit_apply_id = a.credit_apply_id AND r.seq = 1 GROUP BY 1"""
+        self.verify(sql, check)
+        self.verify(sql.replace(cutoff, "(h.valid_to > a.event_day OR (h.valid_to IS NULL))"), check)
+        for invalid in ("h.valid_to IS NULL", "(h.valid_to IS NULL OR a.event_day <= h.valid_to)",
+                        "(h.valid_from IS NULL OR a.event_day < h.valid_to)"):
+            self.verify(sql.replace(cutoff, invalid), check, rule="V5")
+        for invalid in (sql.replace(" AND r.seq = 1", ""), sql.replace("r.seq = 1", "r.seq = 2"),
+                        sql.replace(ranking, "PARTITION BY a.user_id, a.credit_apply_id")):
+            self.verify(invalid, check, rule="V6")
+
     def test_final_inferred_existence_disjunctions_and_contradictions(self):
         repay = "dwd_repay_schedule"
         child = {"target_table": repay, "raw_text": "曾经出现过逾期",
@@ -933,6 +958,26 @@ class Wave2EngineTests(unittest.TestCase):
         ):
             with self.subTest(rule=rule, sql=incorrect):
                 self.verify(incorrect, check, rule=rule)
+
+    def test_yoy_cast_year_and_month_suffix_through_comparison_cte(self):
+        check = {"metrics": [metric("credit_apply_order_cnt", "申请量")],
+                 "time_conditions": [time_condition(CREDIT_APPLIED)], "group_by": [group(CREDIT_APPLIED, "month")],
+                 "derived_calcs": [{"calc_type": "yoy", "extra_window_needed": "prev_1_year"}]}
+        year_shift = "CAST(CAST(substr(cur.ym, 1, 4) AS INTEGER) - 1 AS TEXT) || substr(cur.ym, 5, 3)"
+        sql = f"""WITH monthly AS (
+            SELECT substr(apply_time, 1, 7) AS ym, COUNT(*) AS n FROM {CREDIT}
+            WHERE apply_time >= '2025-01-01' AND apply_time < '2027-01-01' GROUP BY ym
+        ), compared AS (
+            SELECT cur.ym, cur.n AS current_count, prev.n AS previous_count
+            FROM monthly cur LEFT JOIN monthly prev ON prev.ym = ({year_shift})
+        ) SELECT ym, current_count, current_count - previous_count AS delta FROM compared
+        WHERE ym >= '2026-01' ORDER BY ym"""
+        self.assertTrue(all(row[2] is not None for row in self.verify(sql, check)))
+        wrapped = sql.replace(") SELECT ym, current_count,", "), projected AS (SELECT * FROM compared) SELECT ym, current_count,").replace(
+            "AS delta FROM compared", "AS delta FROM projected")
+        self.assertEqual(self.verify(wrapped, check), self.verify(sql, check))
+        for invalid in (year_shift.replace("- 1", "- 0"), year_shift.replace("5, 3", "6, 2"), "cur.ym"):
+            self.verify(sql.replace(year_shift, invalid), check, rule="V7")
 
     def test_root_inferred_child_filters_omit_guess_in_the_model_prompt(self):
         ref = f"{CREDIT}.credit_status"

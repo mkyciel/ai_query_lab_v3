@@ -1751,6 +1751,14 @@ def _contains_interval(analysis, conditions, event, history, interval, history_b
     matched = {}
     for scope, root in conditions:
         for term in _conjuncts(root):
+            null_check = None
+            if isinstance(term, exp.Or):
+                comparison, null_check = map(_unwrap, (term.left, term.right))
+                if isinstance(comparison, exp.Is):
+                    comparison, null_check = null_check, comparison
+                if not isinstance(null_check, exp.Is) or not isinstance(null_check.expression, exp.Null):
+                    continue
+                term = comparison
             op = _OPERATORS.get(type(term))
             if not op:
                 continue
@@ -1759,6 +1767,8 @@ def _contains_interval(analysis, conditions, event, history, interval, history_b
                 continue
             if rhs[0] == event:
                 lhs, rhs, op = rhs, lhs, _REVERSE[op]
+            if null_check is not None and (rhs[0] != end or _interval_operand(analysis, scope, null_check.this) != rhs):
+                continue
             if lhs[0] == event and checks.get(rhs[0]) == op and (not history_bindings or rhs[1] in history_bindings):
                 pair = (lhs[1], rhs[1])
                 matched.setdefault(pair, set()).add(rhs[0])
@@ -2232,10 +2242,59 @@ def _check_joins(checklist, analysis, result):
                 left_source, right_source = sources[alias], sources[target]
                 if _synthetic_join_side(analysis, left_source, right_source, operands) is not None:
                     continue
+                if join.side == "LEFT" and _ranked_primary_key_join(analysis, scope, target, join.args["on"], operands):
+                    continue
                 anti = join.side == "LEFT" and _antijoin_filter(
                     analysis, scope, target, [right for _, right in operands if isinstance(right, exp.Column)],
                 )
                 _check_join_pair(analysis, result, scope, left_source, right_source, operands, count_tables, bound_groups, anti)
+
+
+def _ranked_primary_key_join(analysis, scope, alias, on, operands):
+    ranked = analysis.sources[scope][alias]
+    if not isinstance(ranked, Scope):
+        return False
+    windows = []
+    for term in _conjuncts(on):
+        spec = _predicate(term)
+        if spec and spec[1:] == ("=", (1,)) and isinstance(spec[0], exp.Column) and (
+            _join_side(analysis, scope, spec[0], alias) == (alias, True)
+        ):
+            source, window = analysis.origin(scope, spec[0])
+            if source is ranked and isinstance(window, exp.Window) and isinstance(window.this, exp.RowNumber) and (
+                window.args.get("order") is not None
+            ):
+                windows.append(window)
+    if not windows:
+        return False
+
+    def local_key(column):
+        column = _unwrap(column)
+        side = _join_side(analysis, ranked, column, "") if isinstance(column, exp.Column) else None
+        return (side[0], column.name.casefold()) if side else None
+
+    refs = set()
+    keys = set()
+    for left, right in operands:
+        left, right = map(_unwrap, (left, right))
+        if not all(isinstance(node, exp.Column) and _key_expression(analysis, scope, node) for node in (left, right)):
+            return False
+        fields = analysis.refs(scope, left)
+        if len(fields) != 1 or fields != analysis.refs(scope, right):
+            return False
+        projections = analysis._projected(ranked, right.name.casefold())
+        if len(projections) != 1 or (key := local_key(projections[0][1])) is None:
+            return False
+        keys.add(key)
+        refs.update(fields)
+    tables = {table for table, _ in refs}
+    if len(tables) != 1:
+        return False
+    parent = next(iter(tables))
+    primary = (analysis.catalog.get_table(parent) or {}).get("primary_key") or ()
+    return refs == {(parent, column.casefold()) for column in primary} and any(
+        keys == {local_key(column) for column in window.args.get("partition_by") or ()} for window in windows
+    )
 
 
 def _check_join_pair(analysis, result, scope, left_source, right_source, operands, count_tables, bound_groups, anti=False):
@@ -2538,20 +2597,23 @@ def _conditional_years(analysis, scope, expression):
     return years
 
 
-def _comparison_measures(analysis, scope, expression, grain, binding=None, seen=frozenset()):
+def _comparison_measures(analysis, scope, expression, grain, bindings=(), seen=frozenset()):
     expression = _unwrap(expression)
+    if projection := analysis._scalar_projection(expression):
+        scope, expression = projection
     marker = (scope, id(expression))
     if marker in seen:
         return
     seen = seen | {marker}
     if isinstance(expression, exp.Column):
         origins = analysis._sources_for(scope, expression)
-        if binding is None and len(origins) == 1:
-            binding = next(((scope, alias, origins[0]) for alias, source in analysis.sources[scope].items()
-                            if source is origins[0] and (not expression.table or expression.table.casefold() == alias)), None)
-        origin_scope, origin = analysis.origin(scope, expression)
-        if origin is not expression:
-            yield from _comparison_measures(analysis, origin_scope, origin, grain, binding, seen)
+        if len(origins) == 1:
+            projections = analysis._projected(origins[0], expression.name.casefold())
+            if len(projections) == 1:
+                side = _join_side(analysis, scope, expression, "")
+                local = (*bindings, (scope, side[0])) if side else bindings
+                origin_scope, origin = projections[0]
+                yield from _comparison_measures(analysis, origin_scope, origin, grain, local, seen)
         return
     if isinstance(expression, exp.Window) and isinstance(expression.this, (exp.Lag, exp.Lead)):
         shift = expression.this.args.get("offset")
@@ -2561,7 +2623,7 @@ def _comparison_measures(analysis, scope, expression, grain, binding=None, seen=
             offset == expected or offset == 1 and expression.args.get("partition_by")
         ):
             for origin, bound, periods, _, years in _comparison_measures(
-                analysis, scope, expression.this.this, grain, binding, seen,
+                analysis, scope, expression.this.this, grain, bindings, seen,
             ):
                 yield origin, bound, periods, True, years
         return
@@ -2572,36 +2634,35 @@ def _comparison_measures(analysis, scope, expression, grain, binding=None, seen=
                 predicates.extend(exp.EQ(this=case.this.copy(), expression=branch.this.copy()) for branch in case.args["ifs"])
         periods = frozenset(_date_signature(analysis, scope, term) for predicate in predicates
                             for term, _ in _time_filter_nodes(analysis, scope, predicate))
-        yield scope, binding, periods, False, _conditional_years(analysis, scope, expression)
+        yield scope, bindings, periods, False, _conditional_years(analysis, scope, expression)
         return
     for child in expression.iter_expressions():
-        yield from _comparison_measures(analysis, scope, child, grain, binding, seen)
+        yield from _comparison_measures(analysis, scope, child, grain, bindings, seen)
 
 
-def _different_period_measures(analysis, left, right, year_windows):
-    left_scope, left_binding, left_dates, left_shifted, left_years = left
-    right_scope, right_binding, right_dates, right_shifted, right_years = right
-    if left_shifted != right_shifted:
-        return True
-    if left_scope is right_scope and (left_years or right_years):
-        if len(left_years) != 1 or len(right_years) != 1:
-            return False
-        (left_ref, left_year), = left_years
-        (right_ref, right_year), = right_years
-        return left_ref == right_ref and any(
-            ref in {None, left_ref} and {left_year, right_year} == {year, year - 1} for ref, year in year_windows
-        )
-    if left_dates and right_dates and left_dates != right_dates:
-        return True
-    if not left_binding or not right_binding or left_binding[:2] == right_binding[:2]:
+def _previous_year_month_text(analysis, scope, expression):
+    parts = list(_concat_parts(expression))
+    if len(parts) != 2:
+        return None
+    year, suffix = parts
+    if not isinstance(year, exp.Cast) or not isinstance(suffix, exp.Substring):
+        return None
+    shift = _unwrap(year.this)
+    if year.to.this != exp.DataType.Type.TEXT or not isinstance(shift, exp.Sub) or _literal_value(shift.right) != 1:
         return False
-    if left_scope is not right_scope:
-        return True
+    prefix = _unwrap(shift.left)
+    if isinstance(prefix, exp.Cast):
+        prefix = _unwrap(prefix.this)
+    return (isinstance(prefix, exp.Substring) and _literal_value(prefix.args.get("start")) == 1
+            and _literal_value(prefix.args.get("length")) == 4
+            and _literal_value(suffix.args.get("start")) == 5
+            and (suffix.args.get("length") is None or _literal_value(suffix.args["length"]) == 3)
+            and prefix.this == suffix.this
+            and _time_grain(analysis.origin(scope, prefix.this)[1]) == "month")
+
+
+def _has_shifted_period_join(analysis, scope, left_alias, right_alias):
     # 同一预聚合数据源的自连接必须改变一个周期键，不能把同一期与自身作差。
-    scope, left_alias, _ = left_binding
-    other_scope, right_alias, _ = right_binding
-    if scope is not other_scope:
-        return False
     for _, condition in analysis.conditions(scopes={scope}):
         for term in _conjuncts(condition):
             if not isinstance(term, exp.EQ):
@@ -2614,9 +2675,37 @@ def _different_period_measures(analysis, left, right, year_windows):
                     and any((analysis.catalog.get_field(*ref) or {}).get("time_grain")
                             for ref in analysis.refs(scope, term.left))
                     and not all(_key_expression(analysis, scope, operand) for operand in (term.left, term.right))
-                    and not all(isinstance(operand, exp.Column) for operand in (term.left, term.right))):
-                return True
+                    and not all(isinstance(_unwrap(operand), exp.Column) for operand in (term.left, term.right))):
+                text_shifts = [_previous_year_month_text(analysis, scope, node) for node in (term.left, term.right)]
+                if all(value is None for value in text_shifts) or (
+                    text_shifts.count(True) == 1 and text_shifts.count(None) == 1
+                    and any(isinstance(_unwrap(node), exp.Column)
+                            for node in (term.left, term.right))
+                ):
+                    return True
     return False
+
+
+def _different_period_measures(analysis, left, right, year_windows):
+    left_scope, left_bindings, left_dates, left_shifted, left_years = left
+    right_scope, right_bindings, right_dates, right_shifted, right_years = right
+    if left_shifted != right_shifted:
+        return True
+    if left_scope is right_scope and (left_years or right_years):
+        if len(left_years) != 1 or len(right_years) != 1:
+            return False
+        (left_ref, left_year), = left_years
+        (right_ref, right_year), = right_years
+        return left_ref == right_ref and any(
+            ref in {None, left_ref} and {left_year, right_year} == {year, year - 1} for ref, year in year_windows
+        )
+    if left_dates and right_dates and left_dates != right_dates:
+        return True
+    distinct_aliases = [(scope, left_alias, right_alias) for scope, left_alias in left_bindings
+                        for other, right_alias in right_bindings if scope is other and left_alias != right_alias]
+    return bool(distinct_aliases) and (left_scope is not right_scope or any(
+        _has_shifted_period_join(analysis, scope, left_alias, right_alias) for scope, left_alias, right_alias in distinct_aliases
+    ))
 
 
 def _output_expressions(analysis, scope):
