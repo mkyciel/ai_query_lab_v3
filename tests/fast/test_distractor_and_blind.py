@@ -245,14 +245,23 @@ class Phase1EvalTests(unittest.TestCase):
 
         for row in report["records"]:
             row["stage_diagnostics"].update(table_recall=1.0, field_recall=1.0)
+        report["records"][0]["condition_review"] = True
         accepted = phase1_eval.summarize_report(
             report["records"], runs=3, metadata=report["metadata"], v2_baseline=1.0,
         )
         self.assertTrue(accepted["passed"])
+        self.assertEqual(accepted["condition_review_count"], 1)
+        self.assertEqual(accepted["acceptance"]["condition_loss_or_replacement_count"]["actual"], 0)
+        for key, value in (("numeric_passed", False), ("process_compliant", False), ("is_false_block", True)):
+            with self.subTest(key=key):
+                records = [{**report["records"][0], key: value}, *report["records"][1:]]
+                unresolved = phase1_eval.summarize_report(records, runs=3, metadata=report["metadata"])
+                self.assertIsNone(unresolved["acceptance"]["condition_loss_or_replacement_count"]["passed"])
         self.assertIn("工具循环", phase1_eval.render_markdown(accepted))
         report["records"][0]["condition_loss"] = True
         failed = phase1_eval.summarize_report(report["records"], runs=3, metadata=report["metadata"], v2_baseline=1.0)
         self.assertFalse(failed["passed"])
+        self.assertFalse(failed["acceptance"]["condition_loss_or_replacement_count"]["passed"])
 
     def test_condition_diagnostics_use_final_verifier_and_reference_ast(self):
         question = {"ground_truth_sql": "SELECT 1 WHERE 2 = 2"}
@@ -262,3 +271,27 @@ class Phase1EvalTests(unittest.TestCase):
         final = {**sql, "verification": {"issues": [issue]}}
         self.assertEqual(phase1_eval._condition_diagnostic(question, final), (True, False))
         self.assertEqual(phase1_eval._condition_diagnostic(question, {**final, "status": "error"}), (False, False))
+
+    def test_group_positions_resolve_to_normalized_unaliased_select_expressions(self):
+        reference = (
+            "SELECT segment, SUBSTR(observed, 1, 7), COUNT(*) FROM demo "
+            "GROUP BY segment, SUBSTR(observed, 1, 7)"
+        )
+        actual = (
+            "SELECT d.SEGMENT AS combined_label, SUBSTR(d.OBSERVED, 1, 7) AS period_label, COUNT(*) "
+            "FROM demo AS d GROUP BY 1, 2"
+        )
+        self.assertEqual(phase1_eval._condition_shapes(reference), phase1_eval._condition_shapes(actual))
+        self.assertEqual(phase1_eval._condition_diagnostic(
+            {"ground_truth_sql": reference}, {"status": "answered", "sql": actual},
+        ), (False, False))
+
+    def test_group_positions_use_local_select_and_preserve_non_positions(self):
+        reference = "WITH stats AS (SELECT category FROM demo GROUP BY category) SELECT region FROM stats GROUP BY region"
+        actual = "WITH stats AS (SELECT category AS bucket FROM demo GROUP BY 1) SELECT region FROM stats GROUP BY 1"
+        self.assertEqual(phase1_eval._condition_shapes(reference), phase1_eval._condition_shapes(actual))
+        self.assertEqual(
+            phase1_eval._condition_shapes("SELECT category FROM demo GROUP BY 1, 0, -1, 2, 1.5, '1'"),
+            {("group", item) for item in ("category", "0", "-1", "2", "1.5", "'1'")},
+        )
+        self.assertEqual(phase1_eval._condition_shapes("SELECT demo.*, category FROM demo GROUP BY 2"), {("group", "2")})

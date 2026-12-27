@@ -113,6 +113,7 @@ class ReadonlyExecution:
         self.connector = connector
         self.allowed_tables = {name.casefold() for name in catalog.get_scope_tables()}
         self.deadline = deadline
+        self.last_execution = None
 
     def __getattr__(self, name):
         return getattr(self.connector, name)
@@ -135,7 +136,9 @@ class ReadonlyExecution:
             timeout_seconds = min(timeout_seconds, self.deadline - monotonic())
             if timeout_seconds <= 0:
                 raise QueryTimeoutError("只读查询已达到时间上限")
-        return self.connector.execute_readonly(sql, params, timeout_seconds=timeout_seconds, **kwargs)
+        execution = self.connector.execute_readonly(sql, params, timeout_seconds=timeout_seconds, **kwargs)
+        self.last_execution = execution
+        return execution
 
 
 def execution_verification(error):
@@ -212,23 +215,26 @@ class _LoopBudget:
         self.max_tokens = max(0, min(tokens, _MAX_TOTAL_TOKENS))
         self.call_count = 0
         self.tokens = 0
+        self.last_prompt_tokens = None
+        self.last_msg_chars = 0
 
     def available(self):
         return self.call_count < 8 and self.tokens < self.max_tokens and monotonic() < self.deadline
 
     def call(self, stage, messages, *, max_tokens=2200, **kwargs):
-        # 使用消息体大小估算入参开销，返回后用服务端实际用量记账。
-        prompt_estimate = max(1, (len(dump_json((messages, kwargs.get("tools"))).encode("utf-8")) + 2) // 3)
-        remaining = self.max_tokens - self.tokens - prompt_estimate
-        if not self.available() or remaining <= 0:
+        if not self.available():
             raise TimeoutError("工具循环已达到模型调用预算")
+        msg_chars = len(dump_json((messages, kwargs.get("tools"))))
+        prompt_estimate = (msg_chars // 4 if self.last_prompt_tokens is None else
+                           self.last_prompt_tokens + max(0, msg_chars - self.last_msg_chars) // 2)
+        remaining = max(512, self.max_tokens - self.tokens)
         self.call_count += 1
         response = call_before(self.deadline, self.caller, stage, self.question, deepcopy(messages),
                                config=self.config, max_tokens=min(max_tokens, remaining), **kwargs)
         usage = token_usage(response.get("usage") or {})
-        self.tokens += usage["total_tokens"] or (
-            prompt_estimate + (len(dump_json(response).encode("utf-8")) + 2) // 3
-        )
+        self.last_prompt_tokens = usage["prompt_tokens"] or prompt_estimate
+        self.last_msg_chars = msg_chars
+        self.tokens += usage["total_tokens"] or (prompt_estimate + len(dump_json(response)) // 2)
         return response
 
 
@@ -241,6 +247,8 @@ def _initial_messages(question, checklist, as_of):
             "快照条件（截至观测日/现在）表示取观测日当前全量存量状态，不需要对业务日期列加日期范围过滤。"
             "历史快照必须遵循指标卡配置，仍需保留清单中另行提出的日期区间。"
             "SQL 直接使用目录中查到的真实枚举码值，禁止猜测英文状态码。"
+            "对于跨表存在性条件中标注 needs_schema_verification 或仅给业务原文的筛选，请务必先查看目标表全部字段的完整业务说明"
+            "（特别是快照状态字段与历史累计/天数字段的区别），按业务原意自主选择最准确的字段与条件。"
             "表详情没有给出所需枚举取值时，先调用 lookup_field_values 核实。"
             "拿齐表结构、关联与枚举后，直接编写满足查询要求的完整 SQL，"
             "不要先执行无分组的探测性 COUNT(*)。调用 dry_run_sql 验证，成功后立即调用 submit_answer 提交。"
@@ -258,8 +266,11 @@ def run_tool_loop(
     as_of: str = DEFAULT_AS_OF, scope: str | None = None, config: dict | None = None,
     thinking_mode: str | None = None, context: QueryContext | None = None, llm_caller=None,
     max_main_steps: int = 7, max_verify_retries: int = 2, max_total_tokens: int = _MAX_TOTAL_TOKENS,
-    soft_timeout_sec: float = 25.0,
+    soft_timeout_sec: float = 25.0, verification_checklist: dict | None = None,
 ) -> dict:
+    from .fallback import is_exploratory_probe_sql
+
+    verify_checklist = checklist if verification_checklist is None else verification_checklist
     budget = _LoopBudget(llm_caller or call_llm_audited, question, config, soft_timeout_sec, max_total_tokens)
     toolbox = UnifiedToolbox(catalog, connector, as_of=as_of, context=context, scope=scope)
     catalog = toolbox.catalog
@@ -271,11 +282,12 @@ def run_tool_loop(
         "resolve_time_expr", "search_policy_docs", "dry_run_sql", "submit_answer",
     ])
     parameter_schemas = {tool["function"]["name"]: tool["function"]["parameters"] for tool in schemas}
-    last_sql = last_verification = None
-    executed_sql = executed_result = executed_verification = None
+    last_verification = None
+    verified_trial = None
+    runnable_trials = []
     main_steps = retries = 0
     tool_calls_total = tool_calls_valid = 0
-    reviewing = semantic_review_used = False
+    reviewing = semantic_review_used = submitted = reminded = False
 
     def review(**evidence):
         nonlocal semantic_review_used, tool_calls_total
@@ -299,7 +311,7 @@ def run_tool_loop(
 
     def verify(sql, execution, verifier_db, semantic_reviewer=None):
         verification = verify_before_delivery(
-            checklist, sql, execution, catalog, verifier_db, path_type="tool_loop",
+            verify_checklist, sql, execution, catalog, verifier_db, path_type="tool_loop",
             as_of=as_of, semantic_reviewer=semantic_reviewer,
         )
         source = (checklist.get("requested_source") or {}).get("table")
@@ -308,6 +320,13 @@ def run_tool_loop(
                                           used_fields=verification.get("used_fields", []))
             required.add("V2", f"SQL 未使用指定的数据来源「{source}」，请按该来源重写查询。")
             verification = required.finish()
+        if (verification["passed"] or verification["level"] == "unverified") and is_exploratory_probe_sql(
+            sql, verify_checklist, catalog,
+        ):
+            probe = VerificationResult(used_tables=verification.get("used_tables", []),
+                                       used_fields=verification.get("used_fields", []))
+            probe.add("V7", "当前 SQL 是探查查询，请提交符合查询清单的完整业务 SQL。")
+            verification = probe.finish()
         return verification
 
     def finish_submission(sql, execution, verification, explanation="", policy_citations=()):
@@ -327,7 +346,8 @@ def run_tool_loop(
                           "needs_fallback": False}
 
     def submit(*, sql, explanation="", policy_citations=()):
-        nonlocal executed_sql, executed_result, executed_verification
+        nonlocal verified_trial, submitted
+        submitted = True
         execution = None
         try:
             execution = execution_db.execute_readonly(sql, context=toolbox._query_context())
@@ -337,7 +357,8 @@ def run_tool_loop(
             reviewer = review if not semantic_review_used and budget.available() else None
             verification = verify(sql, execution, execution_db, reviewer)
             if verification["level"] != "security_blocked":
-                executed_sql, executed_result, executed_verification = sql, execution, verification
+                runnable_trials.append((sql, execution))
+                verified_trial = (sql, execution, verification)
         finish_submission(sql, execution, verification, explanation, policy_citations)
         return {"ok": submission is not None and submission["status"] != "rejected",
                 "level": verification["level"], "retry_prompt": verification["retry_prompt"]}
@@ -346,6 +367,14 @@ def run_tool_loop(
     main_limit, retry_limit = max(0, min(7, max_main_steps)), max(0, min(2, max_verify_retries))
     stop_reason = "工具循环已达到轮次、时间或 Token 上限。"
     while budget.available() and (retries < retry_limit if reviewing else main_steps < main_limit):
+        if not submitted and not reminded and (
+            main_steps == main_limit - 1 or budget.tokens > budget.max_tokens * 0.75 or budget.deadline - monotonic() <= 6
+        ):
+            messages.append({"role": "user", "content": (
+                "剩余步数或预算即将耗尽，请立即停止进一步探查或抽样查询，"
+                "直接依据已获取的表结构与口径写出完整业务 SQL 并调用 submit_answer 提交。"
+            )})
+            reminded = True
         if reviewing:
             retries += 1
         else:
@@ -388,8 +417,14 @@ def run_tool_loop(
                 break
             if name == "submit_answer" and valid and last_verification is not previous_verification:
                 submitted_this_turn = True
-            if name == "dry_run_sql" and tool_result["ok"]:
-                last_sql = toolbox.tool_trace[-1]["arguments"]["sql"]
+            if name in {"dry_run_sql", "submit_answer"} and tool_result["ok"] and (
+                name == "dry_run_sql" or last_verification is previous_verification
+            ):
+                sql = toolbox.tool_trace[-1]["arguments"]["sql"]
+                execution = execution_db.last_execution
+                if execution:
+                    sampled = {**execution, "_trial_sample": True} if execution.get("truncated") else execution
+                    runnable_trials.append((sql, sampled))
             if monotonic() >= budget.deadline:
                 break
         else:
@@ -409,27 +444,29 @@ def run_tool_loop(
         elif not calls and not reviewing:
             messages.append({"role": "user", "content": "请使用目录工具并提交一条试跑成功的只读 SQL。"})
 
-    runnable_sql = (submission or {}).get("sql") or last_sql or executed_sql
-    runnable_result = executed_result if runnable_sql == executed_sql else None
-    if submission is None and runnable_sql:
-        verification = executed_verification
-        if runnable_result is None:
+    runnable_sql, runnable_result = runnable_trials[-1] if runnable_trials else (None, None)
+    if submission is None and runnable_sql and not is_exploratory_probe_sql(runnable_sql, verify_checklist, catalog):
+        verification = None
+        if verified_trial and verified_trial[0] == runnable_sql:
+            _, runnable_result, verification = verified_trial
+        if verification is None and runnable_result.get("_trial_sample"):
             # 收口查询仍受数据库行数、超时和访问范围限制。
             final_db = ReadonlyExecution(connector, catalog)
             try:
                 runnable_result = final_db.execute_readonly(runnable_sql, context=toolbox._query_context())
             except SQLExecutionError as error:
                 verification = execution_verification(error)
-                if not verification["is_security_block"] and executed_sql:
-                    runnable_sql, runnable_result, verification = executed_sql, executed_result, executed_verification
             else:
-                verification = verify(runnable_sql, runnable_result, final_db)
+                runnable_trials[-1] = (runnable_sql, runnable_result)
+        if verification is None:
+            verification = verify(runnable_sql, runnable_result, execution_db)
         finish_submission(runnable_sql, runnable_result, verification)
 
     return {
         **(submission or {"status": "error", "needs_fallback": True, "stop_reason": stop_reason}),
         "last_runnable_sql": runnable_sql,
         "last_runnable_result": runnable_result,
+        "runnable_trials": runnable_trials,
         "last_verification": last_verification, "tool_trace": toolbox.tool_trace,
         "llm_calls": budget.call_count, "total_tokens": budget.tokens, "verify_retries": retries,
         "tool_calls_total": tool_calls_total, "tool_calls_valid": tool_calls_valid,

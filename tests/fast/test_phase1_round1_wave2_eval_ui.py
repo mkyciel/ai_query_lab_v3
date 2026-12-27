@@ -88,7 +88,7 @@ class PublicReportTests(unittest.TestCase):
         ) | {"V3": 2})
         self.assertEqual((report["tool_calls_total"], report["tool_calls_valid"]), (3, 2))
         markdown = run_phase1_eval.render_markdown(report)
-        for label in ("66.67%", "核对退回规则分布", "| V3 | 2 |", "未通过题目", q["id"], "工具循环", "未核实"):
+        for label in ("66.67%", "核对退回规则分布", "| V3 | 2 |", "未通过或未核实题目", q["id"], "工具循环", "未核实"):
             self.assertIn(label, markdown)
         report["tool_calls_total"] = 0
         self.assertIn("无工具调用", run_phase1_eval.render_markdown(report))
@@ -98,6 +98,39 @@ class PublicReportTests(unittest.TestCase):
         with patch.object(run_phase1_eval, "PUBLIC_BENCHMARK", Path("external_example.json")):
             with self.assertRaisesRegex(ValueError, "仅接受"):
                 run_phase1_eval.run_phase1_eval()
+
+    def test_markdown_separates_failed_attempts_from_successful_structure_review(self):
+        passed = {
+            "question_id": "结构差异题", "run": 1, "is_sql": True, "numeric_passed": True,
+            "process_compliant": True, "condition_review": True, "stage_diagnostics": {},
+        }
+        failures = {
+            "数值失败题": {"numeric_passed": False},
+            "流程未核实题": {"process_compliant": False},
+            "条件丢失题": {"condition_loss": True},
+            "核对误拦题": {"is_false_block": True},
+        }
+        metadata = {"catalog_revision": "rev_0000_init", "scope": "phase1"}
+        failing_rows = [{**passed, "question_id": identifier, **fields} for identifier, fields in failures.items()]
+        report = run_phase1_eval.summarize_report(
+            [passed, {**passed, "run": 2}, *failing_rows], runs=2, metadata=metadata,
+        )
+        markdown = run_phase1_eval.render_markdown(report)
+        heading = "## 数值与流程均通过，仅 SQL 结构与参考有差异（待复核）"
+        failed_section, review_section = markdown.split("## 未通过或未核实题目\n", 1)[1].split(heading, 1)
+        for identifier in failures:
+            self.assertIn(f"| {identifier} |", failed_section)
+            self.assertNotIn(identifier, review_section)
+        self.assertNotIn(passed["question_id"], failed_section)
+        self.assertEqual(review_section.count("| 结构差异题 |"), 1)
+        self.assertIn("| 结构差异题 | 2 |", review_section)
+        self.assertEqual(report["condition_review_count"], 6)
+
+        clean_report = run_phase1_eval.summarize_report(
+            [{**passed, "condition_review": False}], runs=1, metadata=metadata,
+        )
+        for empty_section in ("## 未通过或未核实题目", heading):
+            self.assertIn(f"{empty_section}\n\n无\n", run_phase1_eval.render_markdown(clean_report))
 
     def test_cli_accepts_numeric_and_both_json_baseline_shapes(self):
         with TemporaryDirectory() as directory:

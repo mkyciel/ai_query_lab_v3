@@ -8,8 +8,9 @@ from unittest.mock import Mock, patch
 from catalog.store import CatalogStore
 from db_connector import SQLiteConnector
 from engine.direct_compiler import compile_direct_metric
-from engine.tool_loop import run_tool_loop
-from intake_router import analyze_and_route, check_checklist_omissions
+from engine import fallback
+from engine.tool_loop import _LoopBudget, run_tool_loop
+from intake_router import analyze_and_route, check_checklist_omissions, dump_json, execution_checklist
 from pipeline import run_query_v3
 from presenter import build_query_conditions_summary, present_result
 from project_paths import EVAL_DIR
@@ -735,6 +736,195 @@ class Wave2EngineTests(unittest.TestCase):
         self.assertIsNone(result["checklist"]["metrics"][0]["expression_hint"])
         self.assertIsNone(result["checklist"]["filters"][0]["raw_text"])
         self.assertEqual(result["checklist"]["time_conditions"][0]["start"], "2026-01-01")
+
+    def test_root_budget_close_still_calls_the_model_below_limit(self):
+        messages = [{"role": "user", "content": "查询条件" * 3000}]
+        caller = Mock(side_effect=[{"usage": {"prompt_tokens": 8600, "total_tokens": 9000}},
+                                   {"usage": {"prompt_tokens": 8900, "total_tokens": 9000}}])
+        budget = _LoopBudget(caller, "试跑后提交", {}, 10, 10000)
+        budget.call("工具循环", messages)
+        messages.append({"role": "user", "content": "立即提交已核对条件的查询"})
+        budget.call("工具循环", messages)
+        self.assertEqual(caller.call_args.kwargs["max_tokens"], 1000)
+        self.assertEqual(budget.last_prompt_tokens, 8900)
+        self.assertEqual(budget.last_msg_chars, len(dump_json((messages, None))))
+        self.assertFalse(budget.available())
+        with self.assertRaises(TimeoutError):
+            budget.call("工具循环", messages)
+        self.assertEqual(caller.call_count, 2)
+
+    def test_root_tool_convergence_and_ordered_trials(self):
+        first_sql = f"SELECT COUNT(*) FROM {USERS}"
+        probe = f"SELECT register_time FROM {USERS} LIMIT 8"
+        reminder = "请立即停止进一步探查或抽样查询"
+        for steps, max_tokens, timeout in ((2, 40000, 25), (5, 10000, 25), (5, 40000, 6)):
+            with self.subTest(steps=steps, max_tokens=max_tokens, timeout=timeout):
+                caller = Mock(side_effect=[
+                    {"tool_calls": [tool("dry_run_sql", {"sql": first_sql})], "usage": {"total_tokens": 8000}},
+                    {"tool_calls": [tool("dry_run_sql", {"sql": probe})], "usage": {"total_tokens": 3000}},
+                    TimeoutError("结束试跑"),
+                ])
+                result = run_tool_loop("注册用户数", {"metrics": [metric("user_reg_cnt", "数量")]},
+                                       self.catalog, self.connector, llm_caller=caller, max_main_steps=steps,
+                                       max_total_tokens=max_tokens, soft_timeout_sec=timeout)
+                trials = result["runnable_trials"]
+                self.assertEqual([sql for sql, _ in trials], [first_sql, probe])
+                self.assertTrue(all(execution["ok"] for _, execution in trials))
+                messages = caller.call_args_list[1].args[2]
+                self.assertEqual(sum(reminder in message.get("content", "") for message in messages), 1)
+                self.assertEqual(result["last_runnable_sql"], probe)
+
+    def test_root_fallback_rejects_probes_and_regenerates_once(self):
+        check = {"metrics": [metric("user_reg_cnt", "数量")], "result_shape": "单值",
+                 "time_conditions": [time_condition(REGISTERED)]}
+        valid = f"""SELECT COUNT(*) FROM {USERS}
+            WHERE register_time >= '2026-01-01' AND register_time < '2027-01-01'"""
+        detail = f"SELECT register_time FROM {USERS}"
+        probes = (valid + " LIMIT 8", detail, f"SELECT COUNT(*) FROM {CREDIT}",
+                  f"SELECT register_time IS NULL, COUNT(*) FROM {USERS} GROUP BY 1")
+        for probe in probes:
+            self.assertTrue(fallback.is_exploratory_probe_sql(probe, check, self.catalog), probe)
+        flag_check = {"metrics": [metric("loan_suc_amt", "合计")]}
+        flag_sql = f"SELECT is_first_loan, {{}} FROM {LOAN} GROUP BY is_first_loan"
+        self.assertTrue(fallback.is_exploratory_probe_sql(flag_sql.format("COUNT(*)"), flag_check, self.catalog))
+        self.assertFalse(fallback.is_exploratory_probe_sql(flag_sql.format("SUM(loan_amount)"), flag_check, self.catalog))
+        self.assertTrue(fallback.is_exploratory_probe_sql(valid, {**check, "group_by": [group(REGISTERED, "month")]},
+                                                         self.catalog))
+        self.assertFalse(fallback.is_exploratory_probe_sql(valid, check, self.catalog))
+        projected = f"WITH totals AS ({valid}) SELECT * FROM totals"
+        self.assertFalse(fallback.is_exploratory_probe_sql(projected, check, self.catalog))
+        self.assertTrue(fallback.is_exploratory_probe_sql(
+            f"WITH totals AS (SELECT register_time, COUNT(*) n FROM {USERS} GROUP BY register_time) "
+            "SELECT register_time FROM totals", check, self.catalog))
+        self.assertFalse(fallback.is_exploratory_probe_sql(detail + " LIMIT 8",
+                                                          {**check, "result_shape": "明细列表", "sort_limit": {"limit": 8}},
+                                                          self.catalog))
+        trials = [(query, self.connector.execute_readonly(query)) for query in probes]
+        options = {"last_runnable_sql": trials[-1][0], "last_runnable_result": trials[-1][1], "last_verification": None}
+        caller = Mock(return_value={"content": valid})
+        answer = fallback.run_fallback("2026年注册用户数", check, self.catalog, self.connector,
+                                       runnable_trials=trials, llm_caller=caller, **options)
+        self.assertEqual(answer["status"], "unverified_fallback")
+        self.assertEqual(answer["sql"], valid)
+        caller.assert_called_once()
+        self.assertEqual(caller.call_args.args[0], "相关表重生成")
+        self.assertLessEqual(caller.call_args.kwargs["config"]["timeout_seconds"], 8)
+        caller.reset_mock()
+        answer = fallback.run_fallback("2026年注册用户数", check, self.catalog, self.connector,
+                                       runnable_trials=[(valid, self.connector.execute_readonly(valid)), *trials],
+                                       llm_caller=caller, **options)
+        self.assertEqual(answer["sql"], valid)
+        caller.assert_not_called()
+        caller = Mock(return_value={"content": trials[0][0]})
+        answer = fallback.run_fallback("2026年注册用户数", check, self.catalog, self.connector,
+                                       runnable_trials=trials, llm_caller=caller, **options)
+        self.assertEqual(answer["status"], "error")
+        self.assertNotIn("sql", answer)
+
+    def test_root_inferred_child_filters_omit_guess_in_the_model_prompt(self):
+        ref = f"{CREDIT}.credit_status"
+        check = {"metrics": [metric("user_reg_cnt", "用户数")], "exists_conditions": [
+            {"target_table": CREDIT, "filters": [
+                {"field": ref, "operator": "=", "value": "approved", "raw_text": "审批通过", "match": "inferred"},
+                {"field": f"{CREDIT}.user_id", "operator": "is_not_null", "raw_text": "有编号", "match": "exact"},
+            ]},
+        ]}
+        copied = execution_checklist(check, self.catalog, "按原文查数", "2027-01-15")
+        self.assertEqual(copied["exists_conditions"][0]["filters"][0],
+                         {"raw_text": "审批通过", "needs_schema_verification": True})
+        self.assertEqual(copied["exists_conditions"][0]["filters"][1], check["exists_conditions"][0]["filters"][1])
+        self.assertEqual(check["exists_conditions"][0]["filters"][0]["field"], ref)
+        caller = Mock(return_value={"content": ""})
+        run_tool_loop("按原文查数", copied, self.catalog, self.connector, llm_caller=caller, max_main_steps=1)
+        messages = caller.call_args.args[2]
+        self.assertIn("needs_schema_verification", messages[0]["content"])
+        self.assertNotIn(ref, messages[1]["content"])
+        mapped = {"metrics": [metric("user_reg_cnt", "注册用户数")], "exists_conditions": [
+            {"target_table": CREDIT, "raw_text": "进过审批", "filters": [
+                {"field": ref, "operator": "=", "value": "approved", "raw_text": "进过审批"},
+            ]},
+        ]}
+        sql = f"""SELECT COUNT(*) FROM {USERS} u WHERE EXISTS (
+            SELECT 1 FROM {CREDIT} c WHERE c.user_id = u.user_id AND c.credit_status = 'approved')"""
+        from engine import tool_loop
+        caller = Mock(side_effect=[intake(**mapped), {"tool_calls": [tool("submit_answer", {"sql": sql})]},
+                                   {"content": "{}"}])
+        with patch.object(tool_loop, "verify_before_delivery", wraps=verify_before_delivery) as verify:
+            answer = run_query_v3("进过审批的注册用户数", catalog=self.catalog, connector=self.connector,
+                                  llm_caller=caller, eval_mode=True)
+        self.assertEqual(verify.call_args.args[0]["exists_conditions"][0]["filters"][0]["field"], ref)
+        self.assertEqual(answer["checklist"]["exists_conditions"][0]["filters"][0]["field"], ref)
+
+    def test_root_point_in_time_prefers_the_registered_history_dimension(self):
+        current = f"{CREDIT}.risk_grade"
+        history = "dwd_user_risk_level_hist.risk_level"
+        item = metric("credit_apply_order_cnt", "授信进件")
+        for point in ("申请当时", None):
+            question = self.public["D18"]["question"]
+            routed = self.route(question, metrics=[item], group_by=[
+                dict(group(current, "raw", "按申请当时客户的风险等级分"), point_in_time=point),
+            ])
+            grouping = routed["checklist"]["group_by"][0]
+            self.assertEqual(grouping["field"], history)
+            self.assertTrue(grouping.get("point_in_time"))
+        routed = self.route("按风险等级分组统计授信进件", metrics=[item],
+                            group_by=[group(current, "raw", "风险等级")])
+        self.assertEqual(routed["checklist"]["group_by"][0]["field"], current)
+
+    def test_root_aggregate_cte_same_table_join_requires_group_key_coverage(self):
+        current = f"""SELECT substr(apply_time,1,7) period, COUNT(*) n FROM {CREDIT}
+            WHERE apply_time >= '2026-01-01' AND apply_time < '2027-01-01' GROUP BY period"""
+        prior = current.replace("2026-01-01", "2025-01-01").replace("2027-01-01", "2026-01-01")
+        sql = f"""WITH a AS ({current}), b AS ({prior})
+              SELECT a.period, a.n, a.n - b.n FROM a LEFT JOIN b ON b.period = '2025-' || substr(a.period,6,2)"""
+        check = {"metrics": [metric("credit_apply_order_cnt", "授信申请量")],
+                 "time_conditions": [time_condition(CREDIT_APPLIED, "2026-01-01", "2027-01-01")],
+                 "group_by": [group(CREDIT_APPLIED, "month")],
+                 "derived_calcs": [{"calc_type": "yoy", "extra_window_needed": "prev_1_year"}]}
+        self.verify(sql, check)
+        self.verify(sql.replace("GROUP BY period", "GROUP BY period, user_id"), check, rule="V6")
+        self.verify(f"SELECT COUNT(*) FROM {CREDIT} a JOIN {CREDIT} b ON a.credit_apply_id = b.credit_apply_id", {},
+                    rule="V6")
+
+    def test_root_projected_conditional_aggregates_require_entity_operator_and_threshold(self):
+        check = {"metrics": [metric("loan_suc_user_cnt", "客户数")],
+                 "aggregate_conditions": [{"entity_key": f"{LOAN}.user_id", "agg_expr": "COUNT(*) >= 2"}]}
+        query = f"""WITH sizes AS (SELECT user_id, COUNT(*) n FROM {LOAN} GROUP BY user_id)
+                    SELECT {{}} FROM sizes"""
+        for expression in ("COUNT(CASE WHEN n >= 2 THEN user_id END)", "COUNT(*) FILTER(WHERE 2 <= n)",
+                           "SUM(CASE WHEN n >= 2 THEN 1 ELSE 0 END)"):
+            self.verify(query.format(expression), check)
+        for expression in ("COUNT(CASE WHEN n < 2 THEN user_id END)", "COUNT(*) FILTER(WHERE n >= 3)",
+                           "COUNT(CASE WHEN n >= 2 THEN user_id ELSE user_id END)"):
+            self.verify(query.format(expression), check, rule="V7")
+        self.verify(query.format("COUNT(CASE WHEN n >= 2 THEN user_id END)").replace("GROUP BY user_id",
+                                                                                    "GROUP BY loan_apply_id"),
+                    check, rule="V7")
+
+    def test_root_reversed_exists_needs_parent_filters_times_and_distinct_key(self):
+        check = {"metrics": [metric("loan_suc_user_cnt", "用户数")],
+                 "filters": [{"field": f"{USERS}.channel", "operator": "=", "value": "h5"}],
+                 "time_conditions": [time_condition(REGISTERED, "2025-01-01", "2026-01-01")],
+                 "exists_conditions": [{"target_table": LOAN, "join_hint": "user_id", "raw_text": "后来成功借款",
+                                        "temporal_relation": "after_main", "filters": [
+                                            {"field": f"{LOAN}.channel", "operator": "=", "value": "app"}
+                                        ]}]}
+        sql = f"""SELECT COUNT(DISTINCT l.user_id) FROM {LOAN} l
+          WHERE l.channel = 'app' AND l.loan_status = 'disbursed' {{}} AND EXISTS (
+            SELECT 1 FROM {USERS} u WHERE u.user_id = l.user_id AND u.channel = 'h5'
+            AND u.register_time >= '2025-01-01' AND u.register_time < '2026-01-01'
+            AND l.disbursement_time >= u.register_time)"""
+        for cutoff in ("", 'AND l.disbursement_time < "2027-01-15"', "AND l.disbursement_time <= '2027-01-15'",
+                       "AND l.disbursement_time < '2027-01-16'", "AND l.disbursement_time < DATE('2027-01-15', '+1 day')"):
+            self.verify(sql.format(cutoff), check)
+        for missing in (" AND u.channel = 'h5'", " AND u.register_time < '2026-01-01'",
+                        "AND l.disbursement_time >= u.register_time", " AND l.loan_status = 'disbursed'"):
+            self.verify(sql.format("").replace(missing, ""), check, rule="V4")
+        self.verify(sql.format("").replace("DISTINCT l.user_id", "l.user_id"), check, rule="V4")
+        self.verify(sql.format("").replace("DISTINCT l.user_id", "DISTINCT l.loan_apply_id"), check, rule="V4")
+        for cutoff in ("AND l.disbursement_time < '2026-06-01'",
+                       "AND l.disbursement_time < '2027-01-15' AND l.disbursement_time >= '2025-06-01'"):
+            self.verify(sql.format(cutoff), check, rule="V3")
 
     def test_10_counts_calls_emitted_after_a_security_rejection_without_running_them(self):
         options = {"tool_calls": [

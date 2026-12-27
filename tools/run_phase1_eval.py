@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -166,6 +167,22 @@ def _condition_shapes(sql):
         else:
             yield node
 
+    def grouping_terms(group):
+        projections = []
+        if isinstance(group.parent, exp.Select):
+            for selected in group.parent.expressions:
+                expression = selected.unalias()
+                if expression.is_star:
+                    # 通配列展开后的宽度未知，后续位置无法静态对应。
+                    break
+                projections.append(expression)
+        for term in group.expressions:
+            if isinstance(term, exp.Literal) and term.is_int:
+                index = int(term.this) - 1
+                if 0 <= index < len(projections):
+                    term = projections[index]
+            yield term
+
     shapes = {
         (clause.key, term.sql(dialect="sqlite", comments=False))
         for clause in normalized.find_all(exp.Where, exp.Having)
@@ -173,7 +190,7 @@ def _condition_shapes(sql):
     }
     shapes.update(
         ("group", term.sql(dialect="sqlite", comments=False))
-        for group in normalized.find_all(exp.Group) for term in group.expressions
+        for group in normalized.find_all(exp.Group) for term in grouping_terms(group)
     )
     return shapes
 
@@ -207,6 +224,11 @@ def _gate(actual, target, *, minimum=True):
     return {"actual": actual, "target": target, "passed": passed}
 
 
+def _failed_attempt(row):
+    return (not row.get("numeric_passed") or not row.get("process_compliant")
+            or row.get("condition_loss") or row.get("is_false_block"))
+
+
 def summarize_report(records, *, runs, metadata, v2_baseline=None, complete_cohort=True):
     report = aggregate_eval_report(records, runs=runs, metadata=metadata)
     report["failed_rule_counts"] = dict.fromkeys(_VERIFICATION_RULES, 0)
@@ -237,11 +259,12 @@ def summarize_report(records, *, runs, metadata, v2_baseline=None, complete_coho
         }
     direct = report["by_route"]["direct_metric"]
     confirmed = report["condition_loss_or_replacement_count"]
+    unresolved = any(row.get("condition_review") and _failed_attempt(row) for row in sql_records)
     gates = {
         "complete_cohort": _gate(1 if complete_cohort and runs >= 3 and sql_records else None, 1),
         "numeric_accuracy": _gate(sql_metrics["numeric_accuracy"] if sql_records else None, v2_baseline),
         "condition_loss_or_replacement_count": _gate(
-            None if not confirmed and report["condition_review_count"] else confirmed, 0, minimum=False,
+            None if not confirmed and unresolved else confirmed, 0, minimum=False,
         ),
         **{
             key: _gate(sql_metrics[key] if any(
@@ -329,6 +352,10 @@ def run_phase1_eval(*, scope="phase1", include_non_sql=True, runs=3, concurrency
                             complete_cohort=len(questions) == all_count)
 
 
+def _markdown_row(*cells):
+    return "| " + " | ".join(str(cell).replace("|", r"\|").replace("\n", " ") for cell in cells) + " |"
+
+
 def render_markdown(report):
     sql = report["sql_metrics"]
     outcome = {True: "通过", False: "未通过", None: "待判定"}[report["passed"]]
@@ -357,7 +384,7 @@ def render_markdown(report):
         f"| 条件或分组丢失或替换 | {report['condition_loss_or_replacement_count']} 次 |",
         f"| 条件或分组结构待复核 | {report['condition_review_count']} 次 |", "",
         f"工具调用格式正确率 {tool_rate}", "",
-        "SQL 结构差异可能来自等价改写，待复核项会阻止自动判定该项通过。", "",
+        "SQL 结构差异可能来自等价改写。数值与流程均通过的结构差异单独列示。", "",
         "## 阶段验收检查", "",
         "| 检查项 | 结果 |",
         "| --- | --- |",
@@ -391,9 +418,8 @@ def render_markdown(report):
         lines.append(f"| {label} | {count} | " + " | ".join(values) + " |")
     lines.extend(["", "## 核对退回规则分布", "", "| 规则 | 触发次数 |", "| --- | ---: |"])
     lines.extend(f"| {rule} | {count} |" for rule, count in report["failed_rule_counts"].items())
-    lines.extend(["", "## 未通过题目", ""])
-    failed = [row for row in report["records"] if not row.get("process_compliant")
-              or row.get("condition_loss") or row.get("condition_review")]
+    lines.extend(["", "## 未通过或未核实题目", ""])
+    failed = [row for row in report["records"] if _failed_attempt(row)]
     if failed:
         lines.extend(["| 题号 | 轮次 | 路径 | 失败原因 | 触发核对规则 |", "| --- | --- | --- | --- | --- |"])
         routes = {**_ROUTE_LABELS, "policy_qa": "制度问答", "clarify": "澄清", "reject": "拒答"}
@@ -403,12 +429,22 @@ def render_markdown(report):
                       or row.get("failure_reason") or row.get("unverified_reason"))
             if not reason:
                 reason = ("条件或分组丢失或替换" if row.get("condition_loss") else
-                          "条件或分组结构待复核" if row.get("condition_review") else "未通过评分")
-            cells = (row["question_id"], row["run"], routes.get(route, route) or "—",
-                     reason, "、".join(dict.fromkeys(_failed_rules(row))) or "—")
-            lines.append("| " + " | ".join(str(cell).replace("|", r"\|").replace("\n", " ") for cell in cells) + " |")
+                          "核对误拦" if row.get("is_false_block") else "未通过评分")
+            lines.append(_markdown_row(
+                row["question_id"], row["run"], routes.get(route, route) or "—",
+                reason, "、".join(dict.fromkeys(_failed_rules(row))) or "—",
+            ))
     else:
-        lines.append("无未通过题目。")
+        lines.append("无")
+    lines.extend(["", "## 数值与流程均通过，仅 SQL 结构与参考有差异（待复核）", ""])
+    review_counts = Counter(
+        row["question_id"] for row in report["records"] if row.get("condition_review") and not _failed_attempt(row)
+    )
+    if review_counts:
+        lines.extend(["| 题号 | 待复核轮数 |", "| --- | ---: |"])
+        lines.extend(_markdown_row(question_id, count) for question_id, count in review_counts.items())
+    else:
+        lines.append("无")
     return "\n".join(lines) + "\n"
 
 

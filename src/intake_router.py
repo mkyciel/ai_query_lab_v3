@@ -691,6 +691,8 @@ def _map_dimensions(checklist, catalog, fields, primary_metric, question):
         and not any(_term(item.get("raw_text"), condition.get("raw_text") or "")
                     for condition in checklist["exists_conditions"])
     ]
+    temporal = catalog._data["policies"].get("temporal_point_policy", {})
+    historical_question = _patterns(temporal, "request_pattern", question)
     for section in ("group_by", "filters"):
         for item in checklist[section]:
             raw = item.get("raw_text") or ""
@@ -699,7 +701,26 @@ def _map_dimensions(checklist, catalog, fields, primary_metric, question):
                 item.update(field=_qualified(month_field), match="alias")
                 continue
             if section == "group_by" and not time_group:
-                field, match = _group_field_match(raw, item.get("field"), fields, catalog, preferred)
+                field = None
+                if item.get("point_in_time") or historical_question:
+                    sources = {_main_table(catalog.get_metric(metric.get("metric_id")) or {})
+                               for metric in checklist["metrics"] if _applies(metric, item)} - {None}
+                    if not sources and main_table:
+                        sources.add(main_table)
+                    relations = [edge for edge in catalog._data["relations"]["relations"]
+                                 if edge["from_table"] in sources and edge.get("relation_kind") == "temporal_scd2"
+                                 and edge.get("time_field") and edge.get("valid_interval")]
+                    history = {edge["to_table"] for edge in relations}
+                    if history:
+                        field, match = _group_field_match(raw, item.get("field"), [
+                            candidate for candidate in fields if candidate["table"] in history
+                        ], catalog, preferred)
+                    if field and not item.get("point_in_time"):
+                        events = {f'{edge["from_table"]}.{edge["time_field"]}' for edge in relations
+                                  if edge["to_table"] == field["table"]}
+                        item["point_in_time"] = next(iter(events)) if len(events) == 1 else "当时"
+                if not field:
+                    field, match = _group_field_match(raw, item.get("field"), fields, catalog, preferred)
             else:
                 field, match = _field_match(raw, item.get("field"), fields, catalog, preferred, time_aliases=time_group)
             if time_group and not field:
@@ -1160,7 +1181,7 @@ def _date_condition(item, bound):
     }
 
 
-def execution_checklist(checklist, catalog, question, as_of, *, direct=False):
+def execution_checklist(checklist, catalog, question, as_of, *, direct=False, for_verification=False):
     """保留原始询问周期，将实际事件跨观测日的可查范围交给执行和核对。"""
     tomorrow = (date.fromisoformat(as_of) + timedelta(days=1)).isoformat()
     forecast = next((rule for rule in _guardrails(catalog).get("security_rules", ())
@@ -1180,7 +1201,16 @@ def execution_checklist(checklist, catalog, question, as_of, *, direct=False):
                 item = {**item, "time_mode": "up_to_as_of", "start": None}
             item["end_exclusive"] = tomorrow
         conditions.append(item)
-    return {**checklist, "time_conditions": conditions}
+    execution = {**checklist, "time_conditions": conditions}
+    if not direct and not for_verification and checklist.get("exists_conditions"):
+        execution["exists_conditions"] = [
+            {**condition, "filters": [
+                {"raw_text": item.get("raw_text"), "needs_schema_verification": True}
+                if item.get("match") == "inferred" else dict(item) for item in condition.get("filters") or ()
+            ]}
+            for condition in checklist["exists_conditions"]
+        ]
+    return execution
 
 
 def _applies(metric, condition):

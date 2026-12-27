@@ -154,7 +154,7 @@ class PipelineTests(unittest.TestCase):
         sql = "SELECT DISTINCT register_time FROM dwd_user_info ORDER BY 1 LIMIT 25"
         expected = self.connector.execute_readonly(sql)["rows"]
         self.assertEqual(len(expected), 25)
-        record = _intake(metrics=[_metric("登记时间", None)])
+        record = _intake(metrics=[_metric("登记时间", None)], result_shape="明细列表")
         for intake, status in ((record, "answered"), (_intake(), "unverified_fallback")):
             with self.subTest(status=status):
                 result, _ = self.run_question("查询登记时间。", intake,
@@ -204,6 +204,30 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(result["status"], "unverified_fallback")
         self.assertEqual(result["rows"], self.connector.execute_readonly(_WITH_TERM)["rows"])
         self.assertEqual([call.args[0] for call in caller.call_args_list].count("相关表重生成"), 1)
+
+    def test_fallback_regenerates_after_round_limit_when_all_trials_are_probes(self):
+        probe = "SELECT term_months FROM dwd_loan_application LIMIT 8"
+        result, caller = self.run_question(
+            "统计12期的借款申请量，只返回一行。", self._term_intake(),
+            _response(calls=[_tool("dry_run_sql", probe)]), *[_response()] * 6, _response(_WITH_TERM),
+        )
+        self.assertEqual(result["status"], "unverified_fallback")
+        self.assertEqual(result["sql"], _WITH_TERM)
+        self.assertEqual(result["rows"], self.connector.execute_readonly(_WITH_TERM)["rows"])
+        self.assertEqual(caller.call_args.args[0], "相关表重生成")
+        self.assertEqual(sum(call.args[0] == "相关表重生成" for call in caller.call_args_list), 1)
+
+    def test_fallback_uses_older_business_trial_when_latest_one_is_a_probe(self):
+        probe = "SELECT term_months FROM dwd_loan_application LIMIT 8"
+        result, caller = self.run_question(
+            "统计12期的借款申请量，只返回一行。", self._term_intake(),
+            _response(calls=[_tool("dry_run_sql", _APPLY_COUNT), _tool("dry_run_sql", probe, "sample")]),
+            *[_response()] * 6,
+        )
+        self.assertEqual(result["status"], "unverified_fallback")
+        self.assertEqual(result["sql"], _APPLY_COUNT)
+        self.assertEqual(caller.call_count, 8)
+        self.assertTrue(all(call.args[0] != "相关表重生成" for call in caller.call_args_list))
 
     def test_security_block_never_falls_back_even_after_a_valid_trial(self):
         sensitive_sql = "SELECT phone_masked FROM dwd_user_info"

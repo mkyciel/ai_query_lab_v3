@@ -5,6 +5,7 @@ from time import monotonic
 
 import sqlglot
 from sqlglot import exp
+from sqlglot.errors import SqlglotError
 
 if __package__ == "src.engine":
     from ..catalog.store import CatalogStore
@@ -16,6 +17,7 @@ if __package__ == "src.engine":
         SQLExecutionError, SecurityViolationError, detect_sql_security_violations, filter_sensitive_ddl,
     )
     from ..toolbox import UnifiedToolbox
+    from ..verifier import _SQLAnalysis, _set_branches, _source_scopes, _time_filter_nodes, _uses_aggregate
 else:
     from catalog.store import CatalogStore
     from db_connector import QueryContext, SQLiteConnector
@@ -26,16 +28,101 @@ else:
         SQLExecutionError, SecurityViolationError, detect_sql_security_violations, filter_sensitive_ddl,
     )
     from toolbox import UnifiedToolbox
+    from verifier import _SQLAnalysis, _set_branches, _source_scopes, _time_filter_nodes, _uses_aggregate
 
 from .tool_loop import (
     SQL_GUIDANCE, ReadonlyExecution, call_before, execution_verification, extract_sql, rejected_result,
 )
 
 
+def _wanted_tables(checklist, catalog, *, include_related=False):
+    names = [(checklist.get("requested_source") or {}).get("table")]
+    for item in checklist.get("metrics") or ():
+        card = catalog.get_metric(item.get("metric_id")) or {}
+        source = card.get("source_table")
+        names.append(source)
+        if include_related or not source:
+            names.extend(card.get("primary_tables", ()))
+    for item in checklist.get("time_conditions") or ():
+        event = item.get("time_event") or ""
+        names.append(event.rpartition(".")[0])
+    return list(dict.fromkeys(name for name in names if name))
+
+
+def _result_expressions(analysis, output):
+    for scope in _set_branches(output) or (output,):
+        for item in scope.expression.selects:
+            if item.is_star:
+                qualifier = item.table if isinstance(item, exp.Column) else None
+                expressions = [exp.column(name, table=qualifier) for name in analysis._star_names(scope, item)]
+            else:
+                expressions = [item.unalias()]
+            for expression in expressions:
+                yield analysis.origin(scope, expression)
+
+
+def _flag_dimension(analysis, scope, expression):
+    scope, expression = analysis.origin(scope, expression)
+    if isinstance(expression, (exp.Predicate, exp.Boolean, exp.Case)):
+        return True
+    refs = analysis.refs(scope, expression)
+    if not isinstance(expression, exp.Column) or len(refs) != 1:
+        return False
+    table, column = next(iter(refs))
+    field = analysis.catalog.get_field(table, column) or {}
+    enums = analysis.catalog.get_enum_and_cleaning(table, column)["enums"]
+    return (field.get("type", "").upper() in {"BOOL", "BOOLEAN"}
+            or set(enums) == {"0", "1"}
+            or column == "flag" or column.startswith(("is_", "has_")) or column.endswith("_flag"))
+
+
+def is_exploratory_probe_sql(sql: str, checklist: dict, catalog: CatalogStore) -> bool:
+    """仅用 SQL 结构和目录判断明显不符合交付形态的试探查询。"""
+    try:
+        tree = sqlglot.parse_one(sql, read="sqlite")
+        analysis = _SQLAnalysis(tree, catalog)
+    except (SqlglotError, TypeError):
+        return True
+    if not analysis.scopes:
+        return True
+    limit = tree.args.get("limit")
+    if not checklist.get("sort_limit") and limit is not None:
+        size = limit.expression
+        if isinstance(size, exp.Literal) and size.is_int and 0 <= int(size.this) <= 20:
+            return True
+    output = analysis.scopes[-1]
+    result_scopes = _source_scopes(analysis, output)
+    groups = [(scope, expr) for scope in result_scopes for expr in analysis.group_expressions(scope)]
+    if checklist.get("group_by") and not groups:
+        return True
+    metrics = checklist.get("metrics") or ()
+    detail = any(word in (checklist.get("result_shape") or "") for word in ("明细", "列表", "逐条"))
+    projections = list(_result_expressions(analysis, output))
+    if metrics and not detail and not analysis.group_expressions(output) and not any(
+        _uses_aggregate(analysis, scope, expression) for scope, expression in projections
+    ):
+        return True
+    wanted = {name.casefold() for name in _wanted_tables(checklist, catalog)}
+    used = {table for scope in analysis.active_scopes for table in analysis.source_tables(scope)}
+    if wanted and not wanted.intersection(used):
+        return True
+    # 布尔分布和条件计数可用于诊断，但在没有请求该维度时不能代替业务聚合。
+    if metrics and not detail and not checklist.get("group_by") and groups and all(
+        _flag_dimension(analysis, scope, expression) for scope, expression in groups
+    ) and all(_flag_dimension(analysis, scope, expression)
+              or isinstance(expression, exp.Count) and isinstance(expression.this, exp.Star)
+              for scope, expression in projections):
+        return not any(next(_time_filter_nodes(analysis, scope, root), None)
+                       for scope, root in analysis.conditions())
+    return False
+
+
 def _related_ddl(question, checklist, toolbox):
     catalog = toolbox.catalog
-    wanted = (checklist.get("requested_source") or {}).get("table")
-    names = [wanted] if wanted in catalog.get_scope_tables() else []
+    allowed = catalog.get_scope_tables()
+    names = [name for name in [*_wanted_tables(checklist, catalog, include_related=True), *(
+        item.get("target_table") for item in checklist.get("exists_conditions") or ()
+    )] if name in allowed]
     matches = catalog.search(question, types=("table", "field", "metric"), top_k=4)
     ranked = [(entry["score"], entry["table"]) for key in ("tables", "fields") for entry in matches[key]]
     ranked.extend((entry["score"], table) for entry in matches["metrics"] for table in entry.get("primary_tables", ()))
@@ -79,6 +166,8 @@ def _regenerate(question, checklist, toolbox, execution_db, as_of, config, calle
             return {"status": "error", "reason": "模型未返回可执行的 SQL。"}
         tables = execution_db.check_scope(sql)
         execution = execution_db.execute_readonly(sql, context=toolbox._query_context())
+        if is_exploratory_probe_sql(sql, checklist, toolbox.catalog):
+            return {"status": "error", "reason": "重生成的 SQL 仍是探查查询，无法作为本次结果交付。"}
     except SecurityViolationError as error:
         return rejected_result(toolbox.catalog, as_of, execution_verification(error))
     except (TimeoutError, RuntimeError, ValueError, OSError):
@@ -97,7 +186,7 @@ def _unverified_reason(verification):
 def _reuse_trial(sql, result, toolbox, execution_db):
     tables = execution_db.check_scope(sql)
     context = toolbox._query_context()
-    if context.row_filters or not result or not result.get("ok"):
+    if context.row_filters or not result or not result.get("ok") or result.get("_trial_sample"):
         result = execution_db.execute_readonly(sql, context=context)
     else:
         denied = set(toolbox._sensitive_columns())
@@ -116,7 +205,7 @@ def run_fallback(
     last_runnable_sql: str | None, last_runnable_result: dict | None, last_verification: dict | None,
     as_of: str = DEFAULT_AS_OF, scope: str | None = None, config: dict | None = None,
     context: QueryContext | None = None, shadow_compare: bool = False, timeout_sec: float = 8.0,
-    llm_caller=None,
+    llm_caller=None, runnable_trials=None,
 ) -> dict:
     if (last_verification or {}).get("level") == "security_blocked":
         return rejected_result(catalog, as_of, last_verification)
@@ -126,9 +215,13 @@ def run_fallback(
     deadline = monotonic() + max(0, min(timeout_sec, 8))
     execution_db = ReadonlyExecution(connector, catalog, deadline=deadline)
     previous = None
-    if last_runnable_sql:
+    trials = runnable_trials if runnable_trials is not None else [(last_runnable_sql, last_runnable_result)]
+    for sql, execution in reversed(trials):
+        if not sql or is_exploratory_probe_sql(sql, checklist, catalog):
+            continue
         try:
-            previous = _reuse_trial(last_runnable_sql, last_runnable_result, toolbox, execution_db)
+            previous = _reuse_trial(sql, execution, toolbox, execution_db)
+            break
         except SecurityViolationError as error:
             return rejected_result(catalog, as_of, execution_verification(error))
         except SQLExecutionError:

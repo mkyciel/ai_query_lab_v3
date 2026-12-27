@@ -7013,7 +7013,7 @@
           "time_aliases": [],
           "clarify_candidate": false,
           "clarify_note": null,
-          "description": "本期快照状态",
+          "description": "观测日当下的本期还款快照状态（已还清的历史逾期期次状态会恢复为 paid；若统计历史上曾经出现过逾期，请结合 overdue_days > 0 判断，不可仅用 repayment_status = 'overdue'）",
           "unit_or_enum": "paid 已还、unpaid 未还、overdue 逾期、settled_early 提前结清、extended 已展期且未到新的应还日"
         },
         "pay_status_v1": {
@@ -7065,7 +7065,7 @@
           "time_aliases": [],
           "clarify_candidate": false,
           "clarify_note": null,
-          "description": "本期相对实际全额还款日或观测日的逾期天数",
+          "description": "本期相对实际全额还款日或观测日的逾期天数；历史曾经发生过逾期的期次（含已结清）均满足 overdue_days > 0",
           "unit_or_enum": "天"
         },
         "delinquency_bucket": {

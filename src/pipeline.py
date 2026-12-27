@@ -143,10 +143,13 @@ def _run_data(state, catalog, connector, context, as_of, config, thinking_mode, 
         state.route_reason = "标准指标直算未能完成编译、执行或核对，已转入工具循环。"
 
     checklist = intake_router.execution_checklist(state.checklist, catalog, state.question, as_of)
+    verification_checklist = intake_router.execution_checklist(
+        state.checklist, catalog, state.question, as_of, for_verification=True,
+    )
     loop = tool_loop.run_tool_loop(
         state.question, checklist, catalog, connector, as_of=as_of, config=config,
         thinking_mode=thinking_mode, context=context, llm_caller=caller,
-        soft_timeout_sec=min(25, max(0, deadline - monotonic())),
+        soft_timeout_sec=min(25, max(0, deadline - monotonic())), verification_checklist=verification_checklist,
     )
     status_labels = {"rejected": "安全拦截", "unverified_fallback": "结果未核实"}
     state.trace("tool_loop", "模型工具循环", "转兜底" if loop["needs_fallback"] else
@@ -158,6 +161,7 @@ def _run_data(state, catalog, connector, context, as_of, config, thinking_mode, 
     result = fallback.run_fallback(
         state.question, checklist, catalog, connector, as_of=as_of, config=config, context=context,
         last_runnable_sql=loop["last_runnable_sql"], last_runnable_result=loop["last_runnable_result"],
+        runnable_trials=loop.get("runnable_trials"),
         last_verification=loop["last_verification"], shadow_compare=shadow_fallback,
         timeout_sec=min(8, max(0, deadline - monotonic())), llm_caller=caller,
     )
@@ -191,7 +195,7 @@ def run_query_v3(
     with capture_llm_calls() as captured, suppress_audit_disk_logging() if eval_mode else nullcontext():
         def caller(stage, request_question, messages, **kwargs):
             nonlocal attempts
-            if stage not in {"入口判定", "制度解读"} and attempts >= data_limit:
+            if stage not in {"入口判定", "制度解读", "相关表重生成"} and attempts >= data_limit:
                 raise TimeoutError("已达到本次查询的模型调用上限")
             attempts += 1
             offset = len(captured)
