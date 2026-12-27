@@ -220,7 +220,7 @@ def _public_reports(runs_dir):
             if sql_ids is not None and not sql_ids <= questions.keys():
                 continue
             context = {}
-            for key in ("model", "scope", "as_of", "catalog_revision"):
+            for key in ("model", "scope", "as_of", "catalog_revision", "benchmark_version"):
                 outer, inner = report.get(key), meta.get(key)
                 context[key] = inner if outer is None else outer if inner in (None, outer) else None
             reports.append({
@@ -252,13 +252,14 @@ def _public_reports(runs_dir):
     return sorted(reports, key=lambda item: (item["updated_at"], item["id"]), reverse=True)
 
 
-def _latest_distractor_baseline(runs_dir, *, scope, as_of, sql_question_ids, model, catalog_revision):
-    if not model or not catalog_revision:
+def _latest_distractor_baseline(runs_dir, *, scope, as_of, sql_question_ids, model, catalog_revision, benchmark_version):
+    if not model or not catalog_revision or not benchmark_version:
         return None
     for report in _public_reports(runs_dir):
         if report["phase"] != 1 or report["format"] != "json" or report["scope"] != scope:
             continue
         if (report["as_of"] != as_of or report["model"] != model or report["catalog_revision"] != catalog_revision
+                or report["benchmark_version"] != benchmark_version
                 or report["sql_question_ids"] is None or set(report["sql_question_ids"]) != sql_question_ids):
             continue
         metrics = report["sql_metrics"]
@@ -434,6 +435,7 @@ class Workbench:
                 baseline = _latest_distractor_baseline(
                     self.runs_dir, scope=scope, as_of=as_of, sql_question_ids={str(item["id"]) for item in questions},
                     model=settings.get("model"), catalog_revision=self.editor.list_revisions(limit=1)[0]["revision_id"],
+                    benchmark_version=benchmark.get("version"),
                 )
 
             def run_query(question, **options):

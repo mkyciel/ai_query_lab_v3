@@ -106,8 +106,8 @@ class PublicReportTests(unittest.TestCase):
             qid = _question()["id"]
             today = date.today().isoformat()
             _write(nested, {"sql_metrics": {"numeric_accuracy": 0.875}, "numeric_accuracy": 1,
-                            "date": today + " 13:38:15", "sql_question_ids": [qid]})
-            _write(flat, {"numeric_accuracy": 0.9, "metadata": {"report_date": today},
+                            "date": today + " 13:38:15", "as_of": DEFAULT_AS_OF, "sql_question_ids": [qid]})
+            _write(flat, {"numeric_accuracy": 0.9, "metadata": {"report_date": today, "as_of": DEFAULT_AS_OF},
                           "records": [{"is_sql": True, "id": qid}, {"is_sql": False, "id": "澄清题"}]})
             for value, accuracy, source in (("0.9667", 0.9667, "手动输入"),
                                              (str(nested), 0.875, str(nested)),
@@ -164,7 +164,10 @@ class PublicReportTests(unittest.TestCase):
                 ({"sql_question_ids": ["另一道 SQL 题"]}, "SQL 题号"),
                 ({"sql_question_ids": None}, "SQL 题号"),
                 ({"records": [{"is_sql": True, "question_id": "不同题"}]}, "SQL 题号"),
+                ({"metadata": {}}, "缺少观测日"),
+                ({"metadata": {"as_of": None}}, "缺少观测日"),
                 ({"metadata": {"as_of": "2000-01-01"}}, "观测日"),
+                ({"as_of": "2000-01-01"}, "观测日"),
                 ({"date": (today - timedelta(days=1)).isoformat()}, "报告日期"),
                 ({"date": None}, "报告日期"),
                 ({"date": "无效日期"}, "报告日期"),
@@ -184,6 +187,13 @@ class PublicReportTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "SQL 题号"):
                         run_phase1_eval.run_phase1_eval(limit=1, v2_baseline=path)
                     runner.assert_not_called()
+
+    def test_saved_v2_baseline_declares_actual_public_benchmark_parameters(self):
+        benchmark = json.loads(run_phase1_eval.PUBLIC_BENCHMARK.read_text(encoding="utf-8"))
+        path = run_phase1_eval.EVAL_RUNS_DIR / "phase1_v2_baseline_39q.json"
+        report = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(report["as_of"], benchmark["as_of"])
+        self.assertEqual(report["benchmark_version"], benchmark["version"])
 
 
 class TemporaryCatalogTests(unittest.TestCase):
@@ -402,6 +412,9 @@ class TemporaryCatalogTests(unittest.TestCase):
             ({"metadata": {**meta, "as_of": "2000-01-01"}}, None),
             ({"metadata": {**meta, "as_of": None}}, None),
             ({"as_of": "2000-01-01"}, None),
+            ({"metadata": {key: value for key, value in meta.items() if key != "benchmark_version"}}, None),
+            ({"metadata": {**meta, "benchmark_version": "旧版"}}, None),
+            ({"benchmark_version": "旧版"}, None),
             ({"model": "另一模型"}, None), ({"model": None}, None),
             ({"catalog_revision": "rev_1234_init"}, None), ({"catalog_revision": None}, None),
             ({"sql_question_ids": [other["id"]]}, None), ({"sql_question_ids": None}, None),

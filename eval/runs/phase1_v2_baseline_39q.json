@@ -2,6 +2,8 @@
   "system": "v2_frozen_baseline_phase1",
   "model": "deepseek-flash",
   "date": "2026-12-27 13:38:15",
+  "as_of": "2027-01-15",
+  "benchmark_version": "v2_dev_r5.1",
   "question_ids": [
     "D01",
     "D02",

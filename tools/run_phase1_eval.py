@@ -88,7 +88,10 @@ def _check_v2_baseline(report, sql_question_ids, as_of, report_date):
     metadata = report.get("metadata") or {}
     if not isinstance(metadata, dict):
         raise ValueError("v2 基线的报告元数据格式无效")
-    if any(value is not None and value != as_of for value in (report.get("as_of"), metadata.get("as_of"))):
+    observation_days = [value for value in (report.get("as_of"), metadata.get("as_of")) if value is not None]
+    if not observation_days:
+        raise ValueError("v2 基线缺少观测日（as_of）")
+    if any(value != as_of for value in observation_days):
         raise ValueError("v2 基线的观测日与本次评测不一致")
     dates = [value for value in (report.get("date"), report.get("report_date"), metadata.get("report_date"))
              if value is not None]

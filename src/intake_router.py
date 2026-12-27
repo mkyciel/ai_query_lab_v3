@@ -6,6 +6,10 @@ import re
 from datetime import date, timedelta
 from unicodedata import normalize
 
+import sqlglot
+from sqlglot import exp
+from sqlglot.errors import SqlglotError
+
 if __package__ == "src":
     from .catalog.store import CatalogStore, _grams, _has_term, _text
     from .llm_audit import call_llm_audited
@@ -38,20 +42,26 @@ _INTENTS = ("data_query", "hybrid_query", "policy_qa", "clarify_needed", "reject
 _EXACT = {"exact", "alias"}
 _TIME_GRAINS = {"month", "quarter", "year"}
 _CLAUSE_BREAK = re.compile(r"[，。；？！,;?!\n]")
+_SORT_WORDS = {"desc": r"最多|最高|最大|排前|前[0-9一二两三四五六七八九十百]+[名个]?",
+               "asc": r"最少|最低|最小|后[0-9一二两三四五六七八九十百]+[名个]?"}
 _ANALYSIS_TERMS = re.compile(
     r"每个?[月季年]|按[月季年](?:度)?|按[^，。；？！,;?!]{1,8}(?:月份|季度|年度)|"
     r"按[^，。；？！,;?!]{1,20}?(?:分组|分开|划分)|各|分别|哪些|"
     r"后来|曾经|出现过|进过|"
-    r"前[0-9一二两三四五六七八九十百]+[名个]|排前|最多|最少|"
-    r"至少|不少于|及以上|超过|占比|比重|份额|环比|同比|平均|均值|最大|最小|最高|最低|"
+    + "|".join(_SORT_WORDS.values()) +
+    r"|至少|不少于|及以上|超过|占比|比重|份额|环比|同比|平均|均值|"
     r"不为空|剔除|不含|未"
 )
 _DURATION_MODIFIER = re.compile(r"[0-9一二两三四五六七八九十]+个?[年月周天](?:里|内|之内)")
 _EXCLUDE = r"不(?:用|要|必|需|再|看|列|含|包含|统计)|无需|无须|勿|排除|剔除|去掉|省略|除去|屏蔽"
 _OUTPUT_VERB = r"列出|导出|显示|给出|返回|查出|提供|看看|展示|查看|查询|筛选|统计|打印|发给"
 _EXCLUDE_BEFORE = re.compile(rf"(?:{_EXCLUDE})(?:\s*(?:{_OUTPUT_VERB}|列|看|带上|包括|包含))?\s*$")
-_EXCLUDE_AFTER = re.compile(rf"^\s*(?:这(?:些|类|个)|等|字段|信息|列|的|\s)*(?:就|都|一律|也)?\s*(?:{_EXCLUDE}|除外|之外)")
+_EXCLUDE_AFTER = re.compile(
+    rf"^\s*(?:这(?:些|类|个)|等|字段|信息|列表|清单|明细|列|的|\s)*(?:就|都|一律|也)?\s*(?:{_EXCLUDE}|除外|之外)"
+)
 _MENTION_JOIN = re.compile(r"\s*(?:、|及|和|与|或|以及)\s*")
+_POLICY_CUE = re.compile(r"为什么|为何|何以|什么原因|什么(?:意思|含义)|如何(?:定义|理解|解释)|(?:制度|规则)是什么")
+_NEGATED_EVIDENCE = re.compile(r"(?:不(?:是|要|用|按|以)?|非|别|勿)\s*[「『“\"']?\s*$")
 _TEMPORAL_RELATIONS = {
     "after_main": re.compile(r"之后|以后|随后|后来|(?<!不)晚于|不早于|(?:完成|结束|发生)后|先[^。；？！]{1,50}后(?:续|再|来|，|,)?"),
     "before_main": re.compile(r"之前|以前|此前|(?<!不)早于|不晚于"),
@@ -65,18 +75,45 @@ _YEAR_BASE = re.compile(
 )
 # 清单契约键与目录内的物理字段重名，这里仅表示清单键。
 _REJECTION_KEY = "reject" + "_reason"
+_NON_TEXT_ITEM_KEYS = {"expand_components", "data_partial", "applies_to_metrics", "negated",
+                       "value", "filters", "time_conditions", "candidates"}
+
+
+def _normalized_item(item, text_keys):
+    normalized = dict(item)
+    for key in text_keys & item.keys():
+        if not isinstance(item[key], str):
+            normalized[key] = None
+    if "applies_to_metrics" in item:
+        applies = item["applies_to_metrics"]
+        normalized["applies_to_metrics"] = [value for value in applies if isinstance(value, str)] if isinstance(applies, list) else None
+    return normalized
+
+
+def _has_time_details(item):
+    return any(item.get(key) for key in ("raw_text", "time_event", "time_mode", "start", "end_exclusive", "as_of"))
 
 
 def _checklist(raw=None):
     raw = raw or {}
     result = {}
-    for section in _OBJECT_LISTS:
+    for section, keys in _OBJECT_LISTS.items():
         items = raw.get(section)
-        result[section] = [dict(item) for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+        text_keys = set(keys) - _NON_TEXT_ITEM_KEYS
+        result[section] = [_normalized_item(item, text_keys) for item in items if isinstance(item, dict)] if isinstance(
+            items, list
+        ) else []
     for condition in result["exists_conditions"]:
         for section in ("filters", "time_conditions"):
             items = condition.get(section)
-            condition[section] = [dict(item) for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+            keys = set(_OBJECT_LISTS[section]) - _NON_TEXT_ITEM_KEYS
+            condition[section] = [_normalized_item(item, keys) for item in items if isinstance(item, dict)] if isinstance(
+                items, list
+            ) else []
+        condition["time_conditions"] = [item for item in condition["time_conditions"] if _has_time_details(item)]
+        if not isinstance(condition.get("predicate"), str):
+            condition.pop("predicate", None)
+    result["time_conditions"] = [item for item in result["time_conditions"] if _has_time_details(item)]
     for item in [*result["filters"], *(item for condition in result["exists_conditions"]
                                       for item in condition.get("filters") or ())]:
         if isinstance(item.get("operator"), str):
@@ -90,8 +127,9 @@ def _checklist(raw=None):
             text for item in items
             if isinstance(text := (item.get("raw_text") if isinstance(item, dict) else item), str) and text.strip()
         ] if isinstance(items, list) else []
-    for section in ("requested_source", "sort_limit"):
-        result[section] = raw.get(section) if isinstance(raw.get(section), dict) else None
+    for section, keys in (("requested_source", {"raw_text", "table", "match"}), ("sort_limit", {"raw_text", "by", "order"})):
+        item = raw.get(section)
+        result[section] = _normalized_item(item, keys) if isinstance(item, dict) else None
     for section in (_REJECTION_KEY, "result_shape"):
         result[section] = raw.get(section) if isinstance(raw.get(section), str) else None
     result["result_shape"] = result["result_shape"] or "按查询要求返回"
@@ -162,38 +200,45 @@ def _excluded_sensitive_spans(question, matches):
         after = _EXCLUDE_AFTER.match(question[right:])
         if before or after:
             excluded.append((before.start() if before else left, right + after.end() if after else right))
-        elif left and question[left - 1] == "除" and (outside := re.match(r"\s*(?:以|之)?外", question[right:])):
+        elif left and question[left - 1] == "除" and (outside := re.match(
+            r"\s*(?:清单|列表|明细)?\s*(?:以|之)?外", question[right:],
+        )):
             excluded.append((left - 1, right + outside.end()))
     return excluded
 
 
-def _sensitive_request(question, catalog, guard):
+def _within_spans(start, end, spans):
+    return any(left <= start and end <= right for left, right in spans)
+
+
+def _sensitive_context(question, catalog, guard):
     reason, mentions = _sensitive_mentions(question, catalog, guard)
     excluded = _excluded_sensitive_spans(question, mentions)
+    clauses = list(re.finditer(r"[^，。；？！,;?!\n]+", question))
     for start, end in mentions:
-        if any(left <= start and end <= right for left, right in excluded):
+        if _within_spans(start, end, excluded):
             continue
-        clause = next((part for part in re.finditer(r"[^，。；？！,;?!\n]+", question)
-                       if part.start() <= start < part.end()), None)
+        clause = next((part for part in clauses if part.start() <= start < part.end()), None)
         if not clause:
             continue
         before = question[clause.start():start]
         after = question[end:clause.end()]
         if re.search(rf"(?:{_OUTPUT_VERB}).{{0,32}}$", before) or re.match(
-            rf"\s*(?:的)?\s*(?:明细|(?:(?:请|也|需要|帮我|能否|能不能|能|可否|可以)\s*)?(?:{_OUTPUT_VERB}))",
+            rf"\s*(?:的)?\s*(?:明细|清单|列表|(?:(?:请|也|需要|帮我|能否|能不能|能|可否|可以)\s*)?(?:{_OUTPUT_VERB}))",
             after,
         ):
-            return reason
+            return reason, mentions, excluded
         if re.search(r"明细\s*(?:中(?:的)?|里的?|包括|含)?\s*$", before):
-            return reason
-    return None
+            return reason, mentions, excluded
+        if not after.strip() and (not before.strip() or (
+            re.search(r"(?:方式|明细|清单|列表)$", question[start:end])
+            and re.fullmatch(r"[\w]{1,10}\s*", before) and not _POLICY_CUE.search(before)
+        )):
+            return reason, mentions, excluded
+    return None, mentions, excluded
 
 
-def _remove_excluded_sensitive(checklist, question, catalog, guard):
-    _, mentions = _sensitive_mentions(question, catalog, guard)
-    spans = _excluded_sensitive_spans(question, mentions)
-    if not mentions or not all(any(start <= left and right <= end for start, end in spans) for left, right in mentions):
-        return
+def _remove_excluded_sensitive(checklist, catalog, guard):
     sensitive = effective_sensitive_columns(entities_path=catalog.catalog_dir / "entities.json")
 
     def excluded(raw):
@@ -344,8 +389,15 @@ def _qualifiers(metric):
     )]
 
 
+def _negated_evidence_spans(question, evidence):
+    return [(start, end) for start, end in _original_spans(question, evidence)
+            if _NEGATED_EVIDENCE.search(question[:start])]
+
+
 def _caliber_evidence(question, evidence, selected, options, tables, catalog, *, field=False, metric_cards=()):
     if not isinstance(evidence, str) or not evidence.strip() or evidence not in question:
+        return False
+    if _negated_evidence_spans(question, evidence):
         return False
     term = _meaning(evidence)
     if len(term) < 2 or not re.search(r"[a-z\u3400-\u9fff]", term):
@@ -667,22 +719,54 @@ def _map_dimensions(checklist, catalog, fields, primary_metric, question):
                 _enum_value(item, field, catalog)
 
 
-def _clear_mapped_terms(checklist, metrics, fields, tables):
-    names = {metric_id: _names(metric) for metric_id, metric in metrics.items()}
+def _metric_covers_term(catalog, card, term):
+    if catalog.check_term_in_metric_definition(card["metric_id"], term)["covered"]:
+        return True
+    if any(_term(term, name) for name in _names(card)):
+        return True
+    # 统计对象与单位须各自有目录依据，才能覆盖二者合成的口径短语。
+    components = [card, *(part for identifier in card.get("depends_on") or ()
+                          if (part := catalog.get_metric(identifier)))]
+    names = [_meaning(name) for name in _names(card) if name]
+    if (term.startswith("新") and (card.get("aggregation") or "").startswith("COUNT")
+            and any("新增" in name for name in names) and any(_term(term[1:], name) for name in names)):
+        return True
+    for part in components:
+        unit = part.get("unit")
+        if not unit or len(unit) != 1 or not (part.get("aggregation") or "").startswith("COUNT"):
+            continue
+        suffix = f"{unit}数"
+        if not term.endswith(suffix):
+            continue
+        subject = term[:-len(suffix)]
+        for name in part.get("primary_tables") or ():
+            table = catalog.get_table(name) or {}
+            if subject and any(_meaning(alias) == _meaning(subject) for alias in (
+                table.get("name"), *table.get("search_aliases", ()), *table.get("source_aliases", ()),
+            ) if alias):
+                return True
+    return False
+
+
+def _clear_mapped_terms(checklist, metrics, fields, tables, catalog):
+    if not checklist["unmapped_terms"]:
+        return
+    names = {}
     names.update({_qualified(field): _names(field, field=True) for field in fields})
     for table in tables:
         names[table["table"]] = (table["table"], table.get("name"), *table.get("search_aliases", ()))
     covered = []
-    for section, key in (("metrics", "metric_id"), ("group_by", "field"), ("filters", "field"),
+    for section, key in (("group_by", "field"), ("filters", "field"),
                          ("exists_conditions", "target_table"), ("time_conditions", "time_event")):
         for item in checklist[section]:
             identifier = item.get(key)
             aliases = names.get(identifier) if isinstance(identifier, str) else None
             if aliases and item.get("match") != "unmapped":
                 covered.extend((item.get("raw_text"), *aliases))
-    checklist["unmapped_terms"] = [
-        term for term in checklist["unmapped_terms"] if not any(_term(term, name or "") for name in covered)
-    ]
+    cards = [metrics[item["metric_id"]] for item in checklist["metrics"] if item["metric_id"] in metrics]
+    checklist["unmapped_terms"] = [term for term in checklist["unmapped_terms"]
+                                  if not any(_term(term, name or "") for name in covered)
+                                  and not any(_metric_covers_term(catalog, card, term) for card in cards)]
 
 
 def _coverage_items(checklist):
@@ -733,23 +817,41 @@ def _residual_fragments(question, spans):
 
 
 def _policy_spans(question, checklist):
-    return [match.span() for item in checklist.get("policy_questions") or () if isinstance(item, str) and item.strip()
-            for match in re.finditer(re.escape(item.strip()), question, re.I)]
+    clauses = [match.span() for match in re.finditer(r"[^，。；？！,;?!\n]+", question)
+               if _POLICY_CUE.search(match.group())]
+    spans = []
+    for item in checklist.get("policy_questions") or ():
+        matches = _original_spans(question, item)
+        located = [(left, right) for left, right in matches
+                   if any(left < end and start < right for start, end in clauses)]
+        spans.extend(located or (matches if len(matches) == 1 and not clauses else []))
+    return spans
 
 
-def _without_policy_questions(question, checklist):
+def _original_spans(question, raw):
+    return [match.span() for match in re.finditer(re.escape(raw.strip()), question, re.I)] if isinstance(
+        raw, str
+    ) and raw.strip() else []
+
+
+def _without_policy_questions(question, checklist, *, spans=None):
+    return _mask_spans(question, _policy_spans(question, checklist) if spans is None else spans)
+
+
+def _mask_spans(question, spans):
     characters = list(question)
-    for left, right in _policy_spans(question, checklist):
+    for left, right in spans:
         characters[left:right] = " " * (right - left)
     return "".join(characters)
 
 
-def _remove_policy_filters(checklist, question, data_question):
-    if question == data_question:
+def _remove_policy_filters(checklist, question, spans):
+    if not spans:
         return
 
     def keep(raw):
-        return not (isinstance(raw, str) and _term(raw, question) and not _term(raw, data_question))
+        matches = _original_spans(question, raw)
+        return not matches or not all(_within_spans(left, right, spans) for left, right in matches)
 
     checklist["filters"] = [item for item in checklist["filters"] if keep(item.get("raw_text"))]
     checklist["unmapped_terms"] = [term for term in checklist["unmapped_terms"] if keep(term)]
@@ -765,12 +867,24 @@ def check_checklist_omissions(
     return _check_omissions(question, checklist, catalog, scope, extract_time_coverage(question, as_of))
 
 
+def _expression_columns(checklist):
+    for item in checklist.get("metrics") or ():
+        hint = item.get("expression_hint")
+        if isinstance(hint, str) and hint.strip():
+            try:
+                expression = sqlglot.parse_one(hint, read="sqlite")
+            except SqlglotError:
+                continue
+            if expression is not None and not expression.find(exp.Query):
+                yield from expression.find_all(exp.Column)
+
+
 def _check_omissions(question, checklist, catalog, scope, time_coverage):
     items = list(_coverage_items(checklist))
     spans = [tuple(span) for span in time_coverage["covered_spans"]]
     spans.extend(_policy_spans(question, checklist))
-    _, sensitive = _sensitive_mentions(question, catalog, _guardrails(catalog))
-    spans.extend(_excluded_sensitive_spans(question, sensitive))
+    _, _, exclusions = _sensitive_context(question, catalog, _guardrails(catalog))
+    spans.extend(exclusions)
     metric_items = {id(item) for item in checklist.get("metrics") or ()}
     for item in items:
         raw = item.get("raw_text") if isinstance(item, dict) and id(item) not in metric_items else None
@@ -778,7 +892,7 @@ def _check_omissions(question, checklist, catalog, scope, time_coverage):
             spans.extend(match.span() for match in re.finditer(re.escape(raw.strip()), question, re.I))
     vocabulary = catalog.collect_coverage_vocabulary(scope)
     tables = {table["table"]: table for table in catalog.list_tables(scope)}
-    metric_ids = {item.get("metric_id") for item in checklist.get("metrics") or ()} - {None}
+    metric_ids = {item["metric_id"] for item in checklist.get("metrics") or () if isinstance(item.get("metric_id"), str)}
     cards = [card for identifier in metric_ids if (card := catalog.get_metric(identifier))]
     used = {name for card in cards for name in card.get("primary_tables", ())}
     used.update(name for card in cards for name in (*card.get("sql_tables", ()), card.get("source_table")) if name)
@@ -786,11 +900,23 @@ def _check_omissions(question, checklist, catalog, scope, time_coverage):
         if not isinstance(item, dict):
             continue
         used.update(item.get(key) for key in ("target_table", "table") if isinstance(item.get(key), str))
-        for key in ("time_event", "field", "entity_key", "expression_hint"):
+        for key in ("time_event", "field", "entity_key"):
             ref = item.get(key)
             if isinstance(ref, str):
                 used.update(re.findall(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s*\.\s*[a-zA-Z_]", re.sub(r'[\x22`\[\]]', "", ref)))
     covered = _coverage_aliases(items, catalog)
+    columns = list(_expression_columns(checklist))
+    used.update(column.table.casefold() for column in columns if column.table)
+    for column in columns:
+        name = column.name.casefold()
+        refs = [column.table.casefold()] if column.table else [
+            table for table in used & tables.keys() if name in tables[table]["fields"]
+        ]
+        if len(refs) == 1:
+            field = tables.get(refs[0], {}).get("fields", {}).get(name)
+            if field and field.get("exposed", True) and field.get("status") != "deprecated":
+                aliases = (name, field.get("business_name"), *field.get("short_aliases", ()))
+                covered.update(_meaning(alias) for alias in aliases if alias)
     if checklist.get("group_by") or len(checklist.get("metrics") or ()) > 1:
         covered.update(("各", "分别", "哪些"))
     if checklist.get("exists_conditions"):
@@ -808,6 +934,8 @@ def _check_omissions(question, checklist, catalog, scope, time_coverage):
             covered.update(_meaning(term) for term in _names(field, True, time_aliases=True)
                            if term and _meaning(term) in table_and_time)
     synonyms = [[_meaning(term) for term in group if term] for group in vocabulary["synonym_groups"]]
+    sort = checklist.get("sort_limit") or {}
+    directional_words = _SORT_WORDS.get(_meaning(sort.get("order")))
     enum_terms = {_meaning(item["term"]) for item in vocabulary["enum_terms"]}
     dimension_terms = {_meaning(item["term"]) for item in vocabulary["dimension_terms"]}
     terms = {_meaning(item["term"]) for item in [*vocabulary["enum_terms"], *vocabulary["dimension_terms"]]}
@@ -827,6 +955,8 @@ def _check_omissions(question, checklist, catalog, scope, time_coverage):
                 short_values[f"{label}性"] = label
 
     def covered_term(term):
+        if directional_words and re.fullmatch(directional_words, term):
+            return True
         related = {term, short_values.get(term, term)}
         for group in synonyms:
             if term in group:
@@ -1094,7 +1224,6 @@ def _time_events(checklist, question, metric_by_id, tables, catalog):
     source = (checklist.get("requested_source") or {}).get("table")
     metrics = checklist["metrics"]
     known_tables = catalog._data["tables"]
-    question = _without_policy_questions(question, checklist)
     named_tables = [table["table"] for table in known_tables.values() if any(
         _term(alias, question) for alias in (table.get("name"), *table.get("search_aliases", ()))
     )]
@@ -1125,10 +1254,12 @@ def _time_events(checklist, question, metric_by_id, tables, catalog):
         if not hint and isinstance(hint_ref, str) and "." not in hint_ref:
             hint = by_field.get(f"{table_name}.{hint_ref}")
         table = candidates_by_table.get(table_name)
+        evidence = condition.get("evidence_text")
+        search_question = _mask_spans(question, _negated_evidence_spans(question, evidence))
         raw = condition.get("raw_text") or ""
-        local = _local_text(raw, question, condition.get("span"))
+        local = _local_text(raw, search_question, condition.get("span"))
         local_event = _without_metric_names(local, cards)
-        event_text = _without_metric_names(question, cards)
+        event_text = _without_metric_names(search_question, cards)
         matches = _matching(fields, local_event, field=True, time_aliases=True)
         if not matches and ranged == 1:
             matches = _matching(fields, event_text, field=True, time_aliases=True)
@@ -1139,7 +1270,6 @@ def _time_events(checklist, question, metric_by_id, tables, catalog):
                 matches = matching_candidates
             elif matching_candidates:
                 candidates = matching_candidates
-        evidence = condition.get("evidence_text")
         if condition.get("time_mode") == "as_of_snapshot":
             condition["time_event"] = metric_default or (_qualified(hint) if hint else None)
         elif len(matches) == 1:
@@ -1153,7 +1283,7 @@ def _time_events(checklist, question, metric_by_id, tables, catalog):
             condition["time_event"] = _qualified(hint)
             _note_caliber(checklist, evidence, "时间口径", hint.get("business_name") or hint["column"])
         elif hint and len(candidates) < 2 and _match_strength(
-            hint, question if ranged == 1 else local, True, time_aliases=True,
+            hint, search_question if ranged == 1 else local, True, time_aliases=True,
         ):
             condition["time_event"] = _qualified(hint)
         elif ranged == 1 and len(defaults) > 1 and not matches and not condition.get("applies_to_metrics"):
@@ -1358,12 +1488,16 @@ def _map_checklist(checklist, question, coverage, as_of, catalog, scope, fields,
     metric_selections = [dict(item) for item in checklist["metrics"]]
     for index, item in enumerate(checklist["metrics"], 1):
         item["id"] = item.get("id") or f"m{index}"
-        metric, match = _metric_match(item, question, metric_list, catalog)
-        chosen, ambiguity = _conflict(question, item.get("raw_text") or "", metric, metric_list, catalog)
+        evidence = item.get("evidence_text")
+        negated = _negated_evidence_spans(question, evidence)
+        raw = item.get("raw_text") or ""
+        search_question = _mask_spans(question, negated) if negated else question
+        search_raw = _mask_spans(raw, _original_spans(raw, evidence)).strip() if negated else raw
+        metric, match = _metric_match(dict(item, raw_text=search_raw), search_question, metric_list, catalog)
+        chosen, ambiguity = _conflict(search_question, search_raw, metric, metric_list, catalog)
         if ambiguity:
             options = [metric_by_id[option["metric_id"]] for option in ambiguity["candidates"]]
             hinted = next((option for option in options if option["metric_id"] == item.get("metric_id")), None)
-            evidence = item.get("evidence_text")
             main_tables = {_main_table(option) for option in options}
             if (hinted and _caliber_evidence(question, evidence, hinted, options,
                                             [catalog.get_table(name) for name in main_tables], catalog)
@@ -1372,6 +1506,7 @@ def _map_checklist(checklist, question, coverage, as_of, catalog, scope, fields,
                 chosen, match, ambiguity = hinted, "alias", None
                 _note_caliber(checklist, evidence, "口径", chosen["name"])
         if ambiguity:
+            ambiguity["raw_text"] = raw
             checklist["ambiguities"].append(ambiguity)
         if chosen and chosen != metric:
             match = "alias"
@@ -1429,7 +1564,7 @@ def _map_checklist(checklist, question, coverage, as_of, catalog, scope, fields,
             if item.get("time_event") and "." not in item["time_event"] and target:
                 item["time_event"] = f'{target}.{item["time_event"]}'
     _derived_windows(checklist)
-    _clear_mapped_terms(checklist, metric_by_id, fields, tables)
+    _clear_mapped_terms(checklist, metric_by_id, fields, tables, catalog)
     return primary_metric, model_ambiguities
 
 
@@ -1476,12 +1611,20 @@ def analyze_and_route(
     fields = _fields(tables)
     metric_list = catalog.list_metrics(scope)
     metric_by_id = {metric["metric_id"]: metric for metric in metric_list}
+    sensitive_reason, mentions, exclusions = _sensitive_context(question, catalog, guard)
+    only_exclusions = bool(mentions) and all(_within_spans(left, right, exclusions) for left, right in mentions)
+    sensitive_reasons = {value for rule in rules if rule["kind"] == "sensitive_column"
+                         for value in (rule["id"], rule.get("semantic_action")) if value}
 
     def normalize_checklist(payload):
         normalized = _checklist(payload)
-        _remove_excluded_sensitive(normalized, question, catalog, guard)
-        data_question = _without_policy_questions(question, normalized)
-        _remove_policy_filters(normalized, question, data_question)
+        if only_exclusions:
+            _remove_excluded_sensitive(normalized, catalog, guard)
+            if normalized["intent"] == "reject" and normalized.get(_REJECTION_KEY) in sensitive_reasons:
+                normalized.update({"intent": "data_query", _REJECTION_KEY: None})
+        policy_spans = _policy_spans(question, normalized)
+        data_question = _without_policy_questions(question, normalized, spans=policy_spans)
+        _remove_policy_filters(normalized, question, policy_spans)
         data_coverage = coverage if data_question == question else extract_time_coverage(data_question, as_of)
         primary_metric, model_ambiguities = _map_checklist(
             normalized, data_question, data_coverage, as_of, catalog, scope, fields, tables, metric_list, metric_by_id,
@@ -1491,10 +1634,7 @@ def analyze_and_route(
     checklist, primary_metric, model_ambiguities = normalize_checklist(raw)
     if raw is None:
         checklist["intake_failed"] = True
-        sensitive_reason, mentions = _sensitive_mentions(question, catalog, guard)
-        if mentions:
-            return reject(sensitive_reason)
-    if checklist["intent"] != "reject" and (sensitive_reason := _sensitive_request(question, catalog, guard)):
+    if sensitive_reason:
         return reject(sensitive_reason)
     if reason := _semantic_rejection(question, checklist, guard, rules, coverage["resolved"]):
         return reject(reason)

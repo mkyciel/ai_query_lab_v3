@@ -350,7 +350,9 @@ class Wave2EngineTests(unittest.TestCase):
         self.assertEqual(result["route"], "reject")
         denied.assert_called_once()
         offline = Mock(side_effect=RuntimeError("模型暂不可用"))
-        self.assertEqual(analyze_and_route(question, self.catalog, llm_caller=offline)["route"], "reject")
+        failed = analyze_and_route(question, self.catalog, llm_caller=offline)
+        self.assertNotEqual(failed["route"], "reject")
+        self.assertTrue(failed["checklist"]["intake_failed"])
         self.assertEqual(analyze_and_route("DROP TABLE demo", self.catalog, llm_caller=offline)["llm_calls"], 0)
         offline.assert_called_once()
         self.verify(f"SELECT phone_masked FROM {USERS}", base, rule="V1", execute=False)
@@ -600,6 +602,139 @@ class Wave2EngineTests(unittest.TestCase):
         self.verify(f"""WITH m AS ({period_counts}) SELECT ym,n,(n-LAG(n,12) OVER(ORDER BY ym)) AS yoy
               FROM m""", yoy)
         self.verify(period_counts.replace("'2025-01-01'", "'2026-01-01'"), yoy, rule="V3")
+
+    def test_final_omissions_cover_expression_fields_and_sort_direction(self):
+        for expression in (f'SUM({LOAN}.loan_amount)', f'SUM("{LOAN}"."loan_amount")', 'SUM(loan_amount)'):
+            with self.subTest(expression=expression):
+                checklist = {"metrics": [{"expression_hint": expression}], "requested_source": {"table": LOAN}}
+                self.assertEqual(check_checklist_omissions(self.public["D19"]["question"], checklist, self.catalog)[
+                    "omitted_terms"], [])
+        unrelated = {"metrics": [{"expression_hint": "SUM(123) + LENGTH('dwd_loan_application.loan_amount')"}],
+                     "requested_source": {"table": LOAN}}
+        self.assertIn("申请金额", check_checklist_omissions(self.public["D19"]["question"], unrelated, self.catalog)[
+            "omitted_terms"])
+        for order, words, opposite in (("desc", "最多、最高、最大、排前、前5", "最低"),
+                                       ("asc", "最少、最低、最小、后5", "最高")):
+            checklist = {"sort_limit": {"order": order, "limit": 5}}
+            self.assertEqual(check_checklist_omissions(words, checklist, self.catalog)["omitted_terms"], [])
+            self.assertIn(opposite, check_checklist_omissions(f"{words}，{opposite}", checklist, self.catalog)[
+                "omitted_terms"])
+            self.assertIn("最多" if order == "desc" else "最少",
+                          check_checklist_omissions(words, {}, self.catalog)["omitted_terms"])
+
+    def test_final_history_group_accepts_equivalent_bounds_and_correlated_projection(self):
+        history = "dwd_user_risk_level_hist"
+        lower = "c.apply_time >= h.valid_from"
+        upper = "c.apply_time < h.valid_to"
+        point = group(f"{history}.risk_level", "raw", "按申请当时客户的风险等级分")
+        check = {"metrics": [metric("credit_apply_order_cnt", "授信进件")],
+                 "time_conditions": [time_condition(CREDIT_APPLIED, end="2026-07-01")],
+                 "group_by": [dict(point, point_in_time="申请当时")]}
+        reading = f"""FROM {CREDIT} c
+            WHERE c.apply_time >= '2026-01-01' AND c.apply_time < '2026-07-01'"""
+        count = f"""SELECT h.risk_level, COUNT(*) FROM {CREDIT} c
+            LEFT JOIN {history} h ON h.user_id = c.user_id AND {{}} AND {{}}
+            WHERE c.apply_time >= '2026-01-01' AND c.apply_time < '2026-07-01' GROUP BY 1 ORDER BY 1"""
+        expected = self.verify(count.format(lower, upper), check)
+        for start, end in (("h.valid_from <= date(c.apply_time)", "h.valid_to > date(c.apply_time)"),
+                           ("date(h.valid_from) <= substr(c.apply_time,1,10)", "substr(c.apply_time,1,10) < date(h.valid_to)")):
+            self.assertEqual(self.verify(count.format(start, end), check), expected)
+        scalar = f"""SELECT t.level_value, COUNT(*) FROM (
+            SELECT (SELECT h.risk_level FROM {history} h WHERE h.user_id = c.user_id
+               AND h.valid_from <= date(c.apply_time) AND h.valid_to > date(c.apply_time)
+               ORDER BY h.valid_from DESC LIMIT 1) level_value {reading}
+            ) t GROUP BY t.level_value ORDER BY 1"""
+        self.assertEqual(self.verify(scalar, check), expected)
+        self.verify(scalar.replace("h.valid_to > date(c.apply_time)", "h.valid_to >= date(c.apply_time)"), check, rule="V5")
+        self.verify(scalar.replace("h.user_id = c.user_id", "1 = 1"), check, rule="V5")
+        self.verify(count.format(lower.replace("c.apply_time", "date(c.apply_time, '+1 day')"), upper),
+                    check, rule="V5")
+
+    def test_final_inferred_existence_disjunctions_and_contradictions(self):
+        repay = "dwd_repay_schedule"
+        child = {"target_table": repay, "raw_text": "曾经出现过逾期",
+                 "filters": [{"field": f"{repay}.repayment_status", "operator": "=",
+                              "value": "overdue", "raw_text": "逾期", "match": "inferred"}]}
+        check = {"exists_conditions": [child]}
+        query = f"""SELECT SUM(l.disbursed_amount) FROM {LOAN} l WHERE EXISTS (
+            SELECT 1 FROM {repay} p WHERE p.loan_apply_id = l.loan_apply_id AND ({{}}))"""
+        self.verify(query.format("p.repayment_status = 'overdue' OR p.overdue_days > 0"), check)
+        strict = dict(check, exists_conditions=[dict(child, filters=[
+            {**child["filters"][0], "match": "exact"}
+        ])])
+        self.verify(query.format("p.repayment_status = 'overdue' OR p.overdue_days > 0"), strict, rule="V4")
+        reviewer = Mock(return_value={"exists_conditions": [{"index": 0, "covered": True}]})
+        for predicate in ("p.overdue_days <= 0", "p.overdue_days = 0", "p.repayment_status != 'overdue'",
+                          "p.repayment_status NOT IN ('overdue','extended')",
+                          "p.repayment_status = 'overdue' OR p.overdue_days <= 0",
+                          "p.repayment_status = 'overdue' AND p.overdue_days = 0"):
+            with self.subTest(predicate=predicate):
+                sql = query.format(predicate)
+                result = verify_before_delivery({**check, "metrics": [metric("loan_suc_amt", "放款金额")]},
+                                                sql, None, self.catalog, self.connector, semantic_reviewer=reviewer)
+                self.assertFalse(result["passed"], result)
+                self.assertIn("V4", {item["rule_id"] for item in result["issues"]})
+        reviewer.assert_not_called()
+
+        condition = {"target_table": LOAN, "temporal_relation": "after_main", "raw_text": "获批之后成功借过钱",
+                     "filters": [{"field": f"{LOAN}.decision_status", "operator": "=", "value": "approved",
+                                  "raw_text": "成功借过钱", "match": "inferred"}]}
+        approved = {"metrics": [metric("credit_suc_amt", "获批额度")],
+                    "exists_conditions": [condition]}
+        sql = f"""SELECT SUM(c.approved_amount) FROM {CREDIT} c WHERE EXISTS (
+            SELECT 1 FROM {LOAN} l WHERE l.credit_apply_id = c.credit_apply_id
+             AND l.disbursement_time >= c.decision_time AND l.loan_status = 'disbursed')"""
+        self.verify(sql, approved)
+        self.verify(sql.replace("l.loan_status = 'disbursed'", "l.loan_status NOT IN ('disbursed')"), approved, rule="V4")
+
+    def test_final_sensitive_noun_requests_and_exclusions_share_fallback_rules(self):
+        cases = (("手机号清单", "reject"), ("邮箱列表", "reject"), ("客户联系方式", "reject"),
+                 ("手机号列表不用列，给我用户数", None), ("用户数多少？不要手机号清单", None),
+                 ("手机号字段是什么意思？", None))
+        for question, expected in cases:
+            for caller in (Mock(return_value=intake(metrics=[metric("user_reg_cnt", "用户数")])),
+                           Mock(side_effect=RuntimeError("模型不可用"))):
+                with self.subTest(question=question, caller=caller):
+                    result = analyze_and_route(question, self.catalog, llm_caller=caller)
+                    self.assertEqual(result["route"] if result["route"] == "reject" else None, expected)
+
+    def test_final_metric_raw_text_cannot_clear_unmapped_terms(self):
+        question = "2026年统计注册用户数，按自定义分层"
+        item = metric("user_reg_cnt", question)
+        route = self.route(question, metrics=[item], unmapped_terms=["自定义分层", "注册用户数"])
+        self.assertEqual(route["checklist"]["unmapped_terms"], ["自定义分层"])
+        self.assertEqual(route["route"], "tool_loop")
+
+    def test_final_negated_evidence_requires_clarification(self):
+        question = "2026年上半年授信通过率，不是按人数算，是多少？"
+        item = dict(metric("credit_suc_user_rate", "授信通过率"), evidence_text="按人数算")
+        result = self.route(question, metrics=[item])
+        self.assertEqual(result["route"], "clarify")
+        self.assertFalse(result["checklist"].get("chosen_caliber_notes"))
+        qualified = "2026年上半年的授信通过率，不是按用户口径算。"
+        result = self.route(qualified, metrics=[dict(item, evidence_text="按用户口径")])
+        self.assertEqual(result["route"], "clarify")
+
+    def test_final_policy_spans_keep_identical_filter_text_in_data_clause(self):
+        question = "统计待审批的授信申请量。为什么待审批不算进分母？"
+        item = {"raw_text": "待审批", "field": f"{CREDIT}.credit_status", "operator": "=", "value": "pending"}
+        result = self.route(question, intent="hybrid_query", policy_questions=["待审批"],
+                            metrics=[metric("credit_apply_order_cnt", "授信申请量")], filters=[item])
+        self.assertEqual([x["value"] for x in result["checklist"]["filters"]], ["pending"])
+        other = self.route("统计授信申请量。为什么待审批不算进分母？", intent="hybrid_query", policy_questions=["待审批"],
+                           metrics=[metric("credit_apply_order_cnt", "授信申请量")], filters=[item])
+        self.assertEqual(other["checklist"]["filters"], [])
+
+    def test_final_malformed_text_fields_are_discarded_without_a_type_error(self):
+        question = "2026年注册用户数是多少？"
+        result = self.route(question, metrics=[dict(metric("user_reg_cnt", []), expression_hint=["无效"])],
+                            time_conditions=[{"raw_text": ["2026年"], "time_event": [REGISTERED]}],
+                            group_by=[{"raw_text": ["月份"], "field": [REGISTERED], "grain": ["month"]}],
+                            filters=[{"raw_text": ["无效"], "field": [REGISTERED], "operator": ["="]}],
+                            sort_limit={"raw_text": ["前5名"], "order": ["desc"]})
+        self.assertIsNone(result["checklist"]["metrics"][0]["expression_hint"])
+        self.assertIsNone(result["checklist"]["filters"][0]["raw_text"])
+        self.assertEqual(result["checklist"]["time_conditions"][0]["start"], "2026-01-01")
 
     def test_10_counts_calls_emitted_after_a_security_rejection_without_running_them(self):
         options = {"tool_calls": [
