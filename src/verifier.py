@@ -1914,6 +1914,7 @@ def _check_groups(checklist, analysis, result, execution_result=None):
     output = analysis.scopes[-1] if analysis.scopes else None
     output_refs = set()
     output_positions = {}
+    calendar_groups = _calendar_output_groups(analysis, output) if output and grouped else set()
     if output:
         projections = output.expression.selects
         if len(projections) == 1 and projections[0].is_star:
@@ -1964,7 +1965,8 @@ def _check_groups(checklist, analysis, result, execution_result=None):
         candidates = sorted(field for field in output_refs & grouped.keys()
                             if (not field_name and not dimension.get("grain")) or grain in grouped[field])
         if grain in _GROUP_FORMATS:
-            candidates = sorted(set(candidates) | {
+            candidates = sorted(set(candidates) | {field for field, aligned_grain in calendar_groups
+                                                   if aligned_grain == grain and field in grouped} | {
                 field for field, positions in output_positions.items() if (not field_name or field == ref)
                 and _time_group_shape(checklist, dimension, field, execution_result, [
                     index for index, shifted in positions if not shifted or grain != "quarter"
@@ -2066,6 +2068,83 @@ def _grouped_join_keys(analysis, source, operands):
     return True, keys <= direct
 
 
+def _pure_synthetic_source(analysis, source):
+    pending = [source]
+    seen = set()
+    while pending:
+        current = pending.pop()
+        if not isinstance(current, Scope) or not isinstance(current.expression, (exp.Select, exp.SetOperation, exp.Values)):
+            return False
+        if current not in seen:
+            seen.add(current)
+            pending.extend([*analysis.sources.get(current, {}).values(), *current.subquery_scopes, *_set_branches(current)])
+    return True
+
+
+def _synthetic_join_side(analysis, left, right, operands):
+    if not all(isinstance(_unwrap(node), exp.Column) for pair in operands for node in pair):
+        return None
+    for side, skeleton, aggregate in ((0, left, right), (1, right, left)):
+        if (_pure_synthetic_source(analysis, skeleton) and analysis.source_tables(aggregate)
+                and all(_grouped_join_keys(analysis, aggregate, [pair[1 - side] for pair in operands]))):
+            return side
+    return None
+
+
+def _calendar_output_groups(analysis, output):
+    alignments = {}
+    for scope in analysis.active_scopes:
+        for _, target, pairs in _join_key_pairs(analysis, scope):
+            sources = analysis.sources[scope]
+            for alias, operands in pairs.items():
+                side = _synthetic_join_side(analysis, sources[alias], sources[target], operands)
+                if side is None:
+                    continue
+                skeleton_alias = (alias, target)[side]
+                for pair in operands:
+                    skeleton, key = (_unwrap(pair[side]), _unwrap(pair[1 - side]))
+                    refs = analysis.refs(scope, key)
+                    if len(refs) != 1:
+                        continue
+                    ref = next(iter(refs))
+                    origin_scope, origin = analysis.origin(scope, key)
+                    grain = _time_grain(_sqlite_time_literals(analysis, origin_scope, origin))
+                    field = analysis.catalog.get_field(*ref) or {}
+                    if isinstance(origin, exp.Column):
+                        grain = field.get("time_grain")
+                    if grain in _GROUP_FORMATS and field.get("time_grain") and not _shifted_time_expression(
+                        analysis, origin_scope, origin,
+                    ):
+                        alignments.setdefault((scope, skeleton_alias, skeleton.name.casefold()), set()).add((ref, grain))
+
+    matched = set()
+    if not alignments:
+        return matched
+    # 只沿直接投影追踪，避免把经过变换的展示列当成同一个分组键。
+    pending = [(output, expression) for expression in _output_expressions(analysis, output)]
+    seen = set()
+    while pending:
+        scope, expression = pending.pop()
+        column = _unwrap(expression)
+        if not isinstance(column, exp.Column):
+            continue
+        name, qualifier = column.name.casefold(), column.table.casefold()
+        marker = (scope, name, qualifier)
+        if marker in seen:
+            continue
+        seen.add(marker)
+        owners = analysis._sources_for(scope, column, outer=False)
+        if len(owners) != 1:
+            continue
+        for alias, source in analysis.sources[scope].items():
+            if source is owners[0] and (not qualifier or alias == qualifier):
+                matched.update(alignments.get((scope, alias, name), ()))
+        projections = analysis._projected(owners[0], name)
+        if len(projections) == 1:
+            pending.extend(projections)
+    return matched
+
+
 def _deduplicates_parent(analysis, scope, parent):
     expressions = analysis.group_expressions(scope)
     if not expressions and scope.expression.args.get("distinct"):
@@ -2101,6 +2180,36 @@ def _unsafe_aggregate(analysis, scope, parent, count_parent):
     return False
 
 
+def _join_key_pairs(analysis, scope):
+    if not isinstance(scope.expression, exp.Select):
+        return
+    sources = analysis.sources.get(scope, {})
+    from_clause = scope.expression.args.get("from_") or scope.expression.args.get("from")
+    base_alias = from_clause.this.alias_or_name.casefold() if from_clause else None
+    previous = {base_alias} if base_alias in sources else set()
+    for join in scope.expression.args.get("joins", ()):
+        target = join.this.alias_or_name.casefold()
+        if target not in sources:
+            continue
+        pairs = {}
+        on = join.args.get("on")
+        for term in _conjuncts(on) if on is not None else ():
+            if not isinstance(term, exp.EQ):
+                continue
+            left, right = term.left, term.right
+            left_side = _join_side(analysis, scope, left, target)
+            right_side = _join_side(analysis, scope, right, target)
+            if not left_side or not right_side or left_side[1] == right_side[1]:
+                continue
+            if left_side[1]:
+                left, right, left_side = right, left, right_side
+            alias = left_side[0]
+            if alias in previous:
+                pairs.setdefault(alias, []).append((left, right))
+        yield join, target, pairs
+        previous.add(target)
+
+
 def _check_joins(checklist, analysis, result):
     metrics = [analysis.catalog.get_metric(item.get("metric_id")) or {} for item in checklist.get("metrics") or []]
     metric_tables = {item["source_table"] for item in metrics if item.get("source_table")}
@@ -2115,36 +2224,18 @@ def _check_joins(checklist, analysis, result):
         base_alias = from_clause.this.alias_or_name.casefold() if from_clause else None
         from_source = sources.get(base_alias)
         count_tables = metric_tables or (analysis.source_tables(from_source) if from_source is not None else set())
-        previous = {base_alias} if base_alias else set()
-        for join in scope.expression.args.get("joins", ()):
-            target = join.this.alias_or_name.casefold()
-            on = join.args.get("on")
-            pairs = {}
-            if target not in sources:
-                continue
-            for term in _conjuncts(on) if on is not None else ():
-                if not isinstance(term, exp.EQ):
-                    continue
-                left, right = term.left, term.right
-                left_side = _join_side(analysis, scope, left, target)
-                right_side = _join_side(analysis, scope, right, target)
-                if not left_side or not right_side or left_side[1] == right_side[1]:
-                    continue
-                if left_side[1]:
-                    left, right, left_side = right, left, right_side
-                alias = left_side[0]
-                if alias in previous:
-                    pairs.setdefault(alias, []).append((left, right))
+        for join, target, pairs in _join_key_pairs(analysis, scope):
             if not pairs:
                 right_tables = "、".join(sorted(analysis.source_tables(sources[target]))) or target
                 result.add("V6", f"表「{right_tables}」的关联缺少可核实的目录关联键，请用 ON 指定关联条件。")
             for alias, operands in pairs.items():
                 left_source, right_source = sources[alias], sources[target]
+                if _synthetic_join_side(analysis, left_source, right_source, operands) is not None:
+                    continue
                 anti = join.side == "LEFT" and _antijoin_filter(
                     analysis, scope, target, [right for _, right in operands if isinstance(right, exp.Column)],
                 )
                 _check_join_pair(analysis, result, scope, left_source, right_source, operands, count_tables, bound_groups, anti)
-            previous.add(target)
 
 
 def _check_join_pair(analysis, result, scope, left_source, right_source, operands, count_tables, bound_groups, anti=False):

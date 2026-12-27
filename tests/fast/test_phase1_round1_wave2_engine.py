@@ -903,6 +903,37 @@ class Wave2EngineTests(unittest.TestCase):
         preserved = good.replace(projected, projected + " WHERE ym >= '2025-12'")
         self.verify(preserved, check)
 
+    def test_synthetic_calendar_aligns_only_with_the_requested_aggregate_key(self):
+        check = {"metrics": [metric("credit_apply_order_cnt", "申请量")],
+                 "time_conditions": [time_condition(CREDIT_APPLIED)], "group_by": [group(CREDIT_APPLIED, "month")],
+                 "derived_calcs": [{"calc_type": "yoy", "extra_window_needed": "prev_1_year"}]}
+        recursive = """SELECT '2025-01' UNION ALL
+            SELECT strftime('%Y-%m', date(ym || '-01', '+1 month')) FROM months WHERE ym < '2026-12'"""
+        sql = f"""WITH RECURSIVE months(ym) AS ({{}}), agg AS (
+            SELECT strftime('%Y-%m', apply_time) AS ym, COUNT(*) AS cnt FROM {CREDIT}
+            WHERE apply_time >= '2025-01-01' AND apply_time < '2027-01-01' GROUP BY 1
+        ), filled AS (
+            SELECT m.ym, COALESCE(a.cnt, 0) AS n FROM months m LEFT JOIN agg a ON a.ym = m.ym
+        ), compared AS (
+            SELECT ym, n, LAG(n, 12) OVER (ORDER BY ym) AS prev FROM filled
+        ) SELECT ym, n, n - prev AS delta FROM compared WHERE ym >= '2026-01' ORDER BY ym"""
+        query = sql.format(recursive)
+        rows = self.verify(query, check)
+        self.assertEqual(len(rows), 12)
+        self.assertTrue(all(row[2] is not None for row in rows))
+        values = ",".join(f"('{year}-{month:02d}')" for year in (2025, 2026) for month in range(1, 13))
+        self.assertEqual(self.verify(sql.format(f"VALUES {values}"), check), rows)
+        for incorrect, rule in (
+            (query.replace("strftime('%Y-%m', apply_time)", "strftime('%Y-%m', decision_time)"), "V5"),
+            (query.replace("strftime('%Y-%m', apply_time)", "strftime('%Y', apply_time)"), "V5"),
+            (query.replace(" GROUP BY 1", ""), "V6"),
+            (query.replace("a.ym = m.ym", "a.cnt = m.ym"), "V6"),
+            (query.replace("a.ym = m.ym", "a.ym <= m.ym"), "V6"),
+            (query.replace("SELECT '2025-01' UNION ALL", f"SELECT '2025-01' WHERE EXISTS (SELECT 1 FROM {USERS}) UNION ALL"), "V6"),
+        ):
+            with self.subTest(rule=rule, sql=incorrect):
+                self.verify(incorrect, check, rule=rule)
+
     def test_root_inferred_child_filters_omit_guess_in_the_model_prompt(self):
         ref = f"{CREDIT}.credit_status"
         check = {"metrics": [metric("user_reg_cnt", "用户数")], "exists_conditions": [
