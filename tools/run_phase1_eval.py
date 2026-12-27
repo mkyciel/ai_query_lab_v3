@@ -7,7 +7,6 @@ import json
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-from functools import partial
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -27,6 +26,73 @@ PUBLIC_BENCHMARK = EVAL_DIR / "dev_benchmark_v2.json"
 _NON_SQL_BEHAVIORS = {"doc_rag", "clarify", "reject"}
 _ROUTE_LABELS = {"direct_metric": "直算", "tool_loop": "工具循环"}
 _CONDITION_RULES = {"V3", "V4", "V5"}
+_VERIFICATION_RULES = tuple(f"V{number}" for number in range(1, 8))
+_RESULT_DETAILS = (
+    "sql", "checklist", "route_reason", "unverified_reason",
+    "query_conditions_summary", "chosen_caliber_notice",
+)
+
+
+def _verification_details(verification):
+    if not verification:
+        return None
+    return {
+        **{key: verification.get(key) for key in ("level", "status", "passed", "is_fallback")},
+        "issues": [
+            {key: issue.get(key) for key in ("rule_id", "severity", "message_for_user", "message_for_model")}
+            for issue in verification.get("issues") or []
+        ],
+        "notes": verification.get("notes") or [],
+    }
+
+
+def _failed_rules(record):
+    return [
+        issue["rule_id"] for issue in ((record.get("verification") or {}).get("issues") or [])
+        if issue.get("rule_id") in _VERIFICATION_RULES and issue.get("severity") == "failed"
+    ]
+
+
+def _tool_counts(result):
+    calls = result.get("tool_trace") or []
+    return {
+        "tool_calls_total": result.get("tool_calls_total", len(calls)),
+        # 执行失败或安全拒绝仍可能来自格式正确的工具调用。
+        "tool_calls_valid": result.get("tool_calls_valid", sum(
+            call.get("error_code") != "INVALID_PARAM" for call in calls
+        )),
+    }
+
+
+def _load_v2_baseline(value):
+    if value is None:
+        return None, None
+    if type(value) not in (int, float, str) and not isinstance(value, Path):
+        raise ValueError("同日 v2 基线须为正确率或 JSON 汇总路径")
+    try:
+        accuracy = float(value)
+    except (TypeError, ValueError):
+        path = Path(value)
+        if is_blind_benchmark(PUBLIC_BENCHMARK, report_path=path) or is_blind_benchmark(
+            PUBLIC_BENCHMARK, report_path=path.resolve()
+        ):
+            raise ValueError("请提供非盲测的 v2 基线汇总文件")
+        try:
+            report = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raise ValueError("无法读取 v2 基线，请提供数值或有效的 JSON 汇总文件") from None
+        if not isinstance(report, dict) or is_blind_benchmark(PUBLIC_BENCHMARK, report=report):
+            raise ValueError("请提供非盲测的 v2 基线汇总文件")
+        metrics = report.get("sql_metrics")
+        accuracy = metrics.get("numeric_accuracy") if isinstance(metrics, dict) else None
+        if accuracy is None:
+            accuracy = report.get("numeric_accuracy")
+        source = str(path)
+    else:
+        source = "手动输入"
+    if type(accuracy) not in (int, float) or not 0 <= accuracy <= 1:
+        raise ValueError("同日 v2 基线正确率须介于 0 和 1 之间")
+    return accuracy, source
 
 
 def select_questions(benchmark, *, scope="phase1", include_non_sql=True, catalog=None):
@@ -106,6 +172,12 @@ def _gate(actual, target, *, minimum=True):
 
 def summarize_report(records, *, runs, metadata, v2_baseline=None, complete_cohort=True):
     report = aggregate_eval_report(records, runs=runs, metadata=metadata)
+    report["failed_rule_counts"] = dict.fromkeys(_VERIFICATION_RULES, 0)
+    for row in records:
+        for rule in _failed_rules(row):
+            report["failed_rule_counts"][rule] += 1
+    for key in ("tool_calls_total", "tool_calls_valid"):
+        report[key] = sum(row.get(key, 0) for row in records)
     sql_records = [row for row in records if row["is_sql"]]
     sql_metrics = aggregate_eval_report(sql_records, runs=runs)
     report["total_questions"] = len({row["question_id"] for row in records})
@@ -162,8 +234,7 @@ def run_phase1_eval(*, scope="phase1", include_non_sql=True, runs=3, concurrency
     _validate_options(runs, scope, concurrency)
     if limit is not None and (type(limit) is not int or limit < 1):
         raise ValueError("调试题量必须为正整数")
-    if v2_baseline is not None and not 0 <= v2_baseline <= 1:
-        raise ValueError("同日 v2 基线正确率须介于 0 和 1 之间")
+    v2_baseline, baseline_source = _load_v2_baseline(v2_baseline)
     if is_blind_benchmark(benchmark_path=PUBLIC_BENCHMARK):
         raise ValueError("公开开发集脚本仅接受仓库指定的公开题集")
     benchmark = json.loads(PUBLIC_BENCHMARK.read_text(encoding="utf-8"))
@@ -183,21 +254,26 @@ def run_phase1_eval(*, scope="phase1", include_non_sql=True, runs=3, concurrency
         "thinking_mode": thinking,
         "shadow_fallback": shadow_fallback, "report_date": datetime.now().astimezone().date().isoformat(),
         "same_day_v2_baseline": v2_baseline,
+        "v2_baseline_source": baseline_source,
     }
     records = []
     runner = query_runner if query_runner is not None else _load_query_runner()
     with ThreadPoolExecutor(max_workers=min(len(questions), concurrency)) as executor:
         for run in range(1, runs + 1):
-            attempt = partial(
-                _run_scored_attempt, runner=runner, run=run, scope=scope, as_of=as_of,
-                thinking_mode=thinking, shadow_fallback=shadow_fallback,
-            )
+            def attempt(question):
+                return _run_scored_attempt(
+                    question, runner=runner, run=run, scope=scope, as_of=as_of,
+                    thinking_mode=thinking, shadow_fallback=shadow_fallback,
+                )
+
             for detail in executor.map(attempt, questions):
                 result = detail["result"]
                 question = detail["question"]
                 loss, review = _condition_diagnostic(question, result)
                 records.append({
                     **detail["score"], "run": run, "is_sql": bool(question.get("ground_truth_sql")),
+                    **{key: result.get(key) for key in _RESULT_DETAILS}, **_tool_counts(result),
+                    "verification": _verification_details(result.get("verification")),
                     "route": result.get("route"), "condition_loss": loss, "condition_review": review,
                     "catalog_revision": result.get("catalog_revision", metadata["catalog_revision"]),
                     **({"shadow_comparison": result.get("shadow_comparison")} if shadow_fallback else {}),
@@ -228,9 +304,12 @@ def render_markdown(report):
         if key == "unverified_fallback_accuracy" and not sql["unverified_fallback_rate"]:
             value = "无兜底样本"
         lines.append(f"| {label} | {value} |")
+    total, valid = report["tool_calls_total"], report["tool_calls_valid"]
+    tool_rate = f"{valid / total:.2%}（{valid}/{total}）" if total else "无工具调用"
     lines.extend([
         f"| 条件或分组丢失或替换 | {report['condition_loss_or_replacement_count']} 次 |",
         f"| 条件或分组结构待复核 | {report['condition_review_count']} 次 |", "",
+        f"工具调用格式正确率 {tool_rate}", "",
         "SQL 结构差异可能来自等价改写，待复核项会阻止自动判定该项通过。", "",
         "## 阶段验收检查", "",
         "| 检查项 | 结果 |",
@@ -263,6 +342,26 @@ def render_markdown(report):
             "p50_latency_ms", "p90_latency_ms", "avg_llm_calls", "avg_tokens",
         )]
         lines.append(f"| {label} | {count} | " + " | ".join(values) + " |")
+    lines.extend(["", "## 核对退回规则分布", "", "| 规则 | 触发次数 |", "| --- | ---: |"])
+    lines.extend(f"| {rule} | {count} |" for rule, count in report["failed_rule_counts"].items())
+    lines.extend(["", "## 未通过题目", ""])
+    failed = [row for row in report["records"] if not row.get("process_compliant")
+              or row.get("condition_loss") or row.get("condition_review")]
+    if failed:
+        lines.extend(["| 题号 | 轮次 | 路径 | 失败原因 | 触发核对规则 |", "| --- | --- | --- | --- | --- |"])
+        routes = {**_ROUTE_LABELS, "policy_qa": "制度问答", "clarify": "澄清", "reject": "拒答"}
+        for row in failed:
+            route = row.get("route")
+            reason = (row.get("business_failure_reason") or row.get("numeric_failure_reason")
+                      or row.get("failure_reason") or row.get("unverified_reason"))
+            if not reason:
+                reason = ("条件或分组丢失或替换" if row.get("condition_loss") else
+                          "条件或分组结构待复核" if row.get("condition_review") else "未通过评分")
+            cells = (row["question_id"], row["run"], routes.get(route, route) or "—",
+                     reason, "、".join(dict.fromkeys(_failed_rules(row))) or "—")
+            lines.append("| " + " | ".join(str(cell).replace("|", r"\|").replace("\n", " ") for cell in cells) + " |")
+    else:
+        lines.append("无未通过题目。")
     return "\n".join(lines) + "\n"
 
 
@@ -281,7 +380,7 @@ def main(argv=None):
     parser.add_argument("--thinking", choices=("disabled", "enabled"), help="覆盖思考模式")
     parser.add_argument("--shadow-fallback", action="store_true", help="记录影子兜底对照")
     parser.add_argument("--limit", type=int, help="仅运行前若干题，用于调试")
-    parser.add_argument("--v2-baseline", type=float, help="同日同题 SQL 题 v2 数值正确率，取 0 至 1")
+    parser.add_argument("--v2-baseline", help="同日同题 SQL 题 v2 数值正确率（0 至 1）或 JSON 汇总路径")
     parser.add_argument("--out", type=Path, help="JSON 报告路径")
     parser.add_argument("--md-out", type=Path, help="Markdown 报告路径")
     args = parser.parse_args(argv)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import operator
 import re
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta
@@ -314,28 +315,31 @@ def _conjuncts(node):
 def _literal_value(node):
     node = _unwrap(node)
     if isinstance(node, (exp.Literal, exp.Boolean, exp.Neg)):
-        value = node.to_py()
+        try:
+            value = node.to_py()
+        except ValueError:
+            return None
         return float(value) if isinstance(value, Decimal) else value
     return None
 
 
-def _predicate(node):
+def _predicate(node, literal=_literal_value):
     node = _unwrap(node)
     op = _OPERATORS.get(type(node))
     if op:
         left, right = _unwrap(node.left), _unwrap(node.right)
-        value = _literal_value(right)
+        value = literal(right)
         if value is not None:
             return left, op, (value,)
-        value = _literal_value(left)
+        value = literal(left)
         if value is not None:
             return right, _REVERSE[op], (value,)
     if isinstance(node, exp.Not) and isinstance(_unwrap(node.this), (exp.In, exp.Is)):
-        term = _predicate(node.this)
+        term = _predicate(node.this, literal)
         if term:
             return term[0], {"in": "not_in", "is_null": "is_not_null"}[term[1]], term[2]
     if isinstance(node, exp.In) and node.expressions and not node.args.get("query"):
-        values = tuple(_literal_value(item) for item in node.expressions)
+        values = tuple(literal(item) for item in node.expressions)
         if None not in values:
             return _unwrap(node.this), "in", values
     if isinstance(node, exp.Is) and isinstance(node.expression, exp.Null):
@@ -386,13 +390,13 @@ def _options(analysis, scope, node):
     return None
 
 
-def _filter_evidence(analysis, ref, operator, value, *, scopes=None, aggregate_filters=True):
+def _filter_evidence(analysis, ref, operator, value, *, scopes=None, aggregate_filters=True, extra=()):
     info = _enum_info(analysis.catalog, ref)
     if operator in {"in", "not_in"} and not isinstance(value, (list, tuple)):
         return []
     values = tuple(value) if operator in {"in", "not_in"} else (value,)
     matches = []
-    for scope, root in analysis.conditions(filters=aggregate_filters, scopes=scopes):
+    for scope, root in (*analysis.conditions(filters=aggregate_filters, scopes=scopes), *extra):
         for term in _conjuncts(root):
             predicate = _options(analysis, scope, term)
             if predicate:
@@ -426,20 +430,127 @@ def _midnight_boundary(value):
     return None
 
 
+_TIME_LITERAL = re.compile(r"(?:[0-9]{1,4}(?:-[0-9]{2}(?:-[0-9]{2})?)?|%[Ymd][%YmdQq0-9 -]*|-[Qq]|-01)")
+
+
+def _sqlite_time_literals(analysis, scope, expression):
+    """按 SQLite 的解释处理未解析为列的双引号日期、月份和格式串。"""
+    def resolve(node):
+        if (isinstance(node, exp.Column) and not node.table and node.this.args.get("quoted")
+                and _TIME_LITERAL.fullmatch(node.name) and not analysis._sources_for(scope, node)
+                and not any(item.alias.casefold() == node.name.casefold() for item in scope.expression.selects)):
+            return exp.Literal.string(node.name)
+        return node
+
+    if any(column.this.args.get("quoted") for column in expression.find_all(exp.Column)):
+        return expression.transform(resolve)
+    return expression
+
+
+def _strftime_format(node):
+    if isinstance(node, exp.TimeToStr):
+        return _literal_value(node.args.get("format"))
+    if isinstance(node, exp.Anonymous) and node.name.casefold() == "strftime" and node.expressions:
+        return _literal_value(node.expressions[0])
+    return None
+
+
+_QUARTER_MATH = {exp.Add: operator.add, exp.Sub: operator.sub, exp.Mul: operator.mul}
+_QUARTER_COMPARISON = {
+    exp.EQ: operator.eq, exp.NEQ: operator.ne, exp.GT: operator.gt, exp.GTE: operator.ge,
+    exp.LT: operator.lt, exp.LTE: operator.le,
+}
+
+
+def _month_expression_value(node, month):
+    """仅求值可静态核实的取月、算术及 CASE 分支。"""
+    node = _unwrap(node)
+    literal = _literal_value(node)
+    if literal is not None:
+        return literal
+    if _strftime_format(node) == "%m" or (
+        isinstance(node, exp.Substring) and _literal_value(node.args.get("start")) == 6
+        and _literal_value(node.args.get("length")) == 2
+    ):
+        return f"{month:02d}"
+    if isinstance(node, exp.Cast):
+        data_type = exp.DataType.Type
+        conversion = {data_type.INT: int, data_type.BIGINT: int, data_type.SMALLINT: int,
+                      data_type.TEXT: str}.get(node.to.this)
+        if conversion:
+            return conversion(_month_expression_value(node.this, month))
+    if isinstance(node, exp.Case):
+        operand = _month_expression_value(node.this, month) if node.this is not None else None
+        for branch in node.args["ifs"]:
+            value = _month_expression_value(branch.this, month)
+            if (value == operand if node.this is not None else bool(value)):
+                return _month_expression_value(branch.args["true"], month)
+        return _month_expression_value(node.args.get("default"), month)
+    if isinstance(node, exp.In) and node.expressions:
+        value = _month_expression_value(node.this, month)
+        return any(value == _month_expression_value(item, month) for item in node.expressions)
+    if type(node) in _QUARTER_MATH or isinstance(node, exp.Div):
+        left, right = (int(value) if isinstance(value, str) else value for value in (
+            _month_expression_value(node.this, month), _month_expression_value(node.expression, month),
+        ))
+        if isinstance(node, exp.Div):
+            return int(left / right) if type(left) is int and type(right) is int else left / right
+        return _QUARTER_MATH[type(node)](left, right)
+    if type(node) in _QUARTER_COMPARISON:
+        left = _month_expression_value(node.this, month)
+        right = _month_expression_value(node.expression, month)
+        if isinstance(left, str) != isinstance(right, str):
+            # SQLite 将数值字面量和字符字面量按存储类型排序。
+            left, right = (isinstance(left, str), left), (isinstance(right, str), right)
+        return _QUARTER_COMPARISON[type(node)](left, right)
+    if isinstance(node, (exp.And, exp.Or)):
+        left = bool(_month_expression_value(node.this, month))
+        right = bool(_month_expression_value(node.expression, month))
+        return left and right if isinstance(node, exp.And) else left or right
+    raise ValueError
+
+
+def _quarter_expression(node):
+    node = _unwrap(node)
+    if not isinstance(node, (exp.Case, exp.Div, exp.Add, exp.Sub, exp.Cast)):
+        return False
+    try:
+        periods = [str(_month_expression_value(node, month)) for month in range(1, 13)]
+    except (ValueError, TypeError, ZeroDivisionError, OverflowError):
+        return False
+    return all(re.fullmatch(rf"(?:[Qq第])?{(index // 3) + 1}(?:季度)?", period)
+               for index, period in enumerate(periods))
+
+
+def _concat_parts(node):
+    node = _unwrap(node)
+    if isinstance(node, (exp.DPipe, exp.Concat)):
+        for operand in (node.this, node.expression) if isinstance(node, exp.DPipe) else node.expressions:
+            yield from _concat_parts(operand)
+    else:
+        yield node
+
+
 def _time_grain(node):
     node = _unwrap(node)
     if isinstance(node, exp.Substring):
         if _literal_value(node.args.get("start")) == 1:
             return {4: "year", 7: "month", 10: "day"}.get(_literal_value(node.args.get("length")))
-    if isinstance(node, exp.TimeToStr):
-        return {"%Y": "year", "%Y-%m": "month", "%Y-%m-%d": "day"}.get(_literal_value(node.args.get("format")))
+    if grain := {"%Y": "year", "%Y-%m": "month", "%Y-%m-%d": "day"}.get(_strftime_format(node)):
+        return grain
+    if _quarter_expression(node):
+        return "quarter"
+    if isinstance(node, (exp.DPipe, exp.Concat)):
+        head, *tail = _concat_parts(node)
+        if tail and (_time_grain(head) == "year" or _strftime_format(head) in {"%Y-Q", "%YQ", "%Y-"}) and (
+            _quarter_expression(tail[-1]) and all(isinstance(part, exp.Literal) for part in tail[:-1])
+        ):
+            return "quarter"
     if isinstance(node, exp.Anonymous):
-        if node.name.casefold() == "strftime" and node.expressions:
-            return {"%Y": "year", "%Y-%m": "month", "%Y-%m-%d": "day"}.get(_literal_value(node.expressions[0]))
         if node.name.casefold() == "printf" and len(node.expressions) == 3:
             template, year, quarter = node.expressions
             if (_literal_value(template) in {"%s-Q%d", "%04d-Q%d"} and _time_grain(year) == "year"
-                    and next(quarter.find_all(exp.Div), None) is not None):
+                    and _quarter_expression(quarter)):
                 return "quarter"
     if isinstance(node, (exp.Date, exp.TsOrDsToDate)):
         return "day"
@@ -449,18 +560,19 @@ def _time_grain(node):
 def _time_operand(analysis, scope, node, ref):
     if analysis.refs(scope, node) != {ref}:
         return False
-    _, origin = analysis.origin(scope, node)
+    origin_scope, origin = analysis.origin(scope, node)
+    origin = _sqlite_time_literals(analysis, origin_scope, origin)
     if isinstance(origin, exp.Column) or _time_grain(origin) in {"day", "month", "year"}:
         return True
     return isinstance(origin, exp.DPipe) and isinstance(origin.this, exp.Column) and _literal_value(origin.expression) == "-01"
 
 
-def _check_time_ranges(checklist, analysis, result, as_of, *, scopes=None, aggregate_filters=True):
+def _check_time_ranges(checklist, analysis, result, as_of, *, scopes=None, aggregate_filters=True, extra=()):
     conditions_by_scope = {}
-    for scope, root in analysis.conditions(filters=aggregate_filters, scopes=scopes):
+    for scope, root in (*analysis.conditions(filters=aggregate_filters, scopes=scopes), *extra):
         # WHERE、连接条件与各聚合筛选分别成组，避免拿另一指标的 CASE 边界凑成一组。
         local = conditions_by_scope.setdefault(scope, [])
-        if isinstance(root.parent, (exp.Where, exp.Join)):
+        if isinstance(root.parent, (exp.Where, exp.Join)) and root.parent.parent is scope.expression:
             if not local:
                 local.append([])
             local[0].extend(_conjuncts(root))
@@ -493,20 +605,35 @@ def _check_time_ranges(checklist, analysis, result, as_of, *, scopes=None, aggre
         metric_items = _checklist_metrics(checklist, condition)
         metrics = {item.get(key) for item in metric_items for key in ("id", "metric_id")} - {None}
         starts = {start_day}
+        calculations = [item for item in checklist.get("derived_calcs") or ()
+                        if (not condition.get("applies_to_metrics") or not item.get("base_metric")
+                            or metrics.intersection((item.get("base_metric"), item.get("compare_metric"))))]
         if start_day:
             starts.update(_shift_month(start_day, windows[item["extra_window_needed"]])
-                          for item in checklist.get("derived_calcs") or []
-                          if item.get("extra_window_needed") in windows
-                          and (not condition.get("applies_to_metrics") or not item.get("base_metric")
-                               or metrics.intersection((item.get("base_metric"), item.get("compare_metric")))))
-        wrong_end, accepted = False, False
-        for scope, groups in conditions_by_scope.items():
-            for terms in groups:
+                          for item in calculations if item.get("extra_window_needed") in windows)
+        prior = (_shift_month(start_day, -12), _shift_month(end_day, -12)) if start_day and end_day and any(
+            item.get("calc_type") == "yoy" for item in calculations
+        ) else None
+        wrong_end = False
+        combined_window, current, previous = set(), set(), set()
+        for scope, (base, *conditional) in conditions_by_scope.items():
+            for terms in (base, *([*base, *branch] for branch in conditional)):
                 accepted_here, wrong_end_here = _ranges_in_terms(
-                    analysis, scope, terms, ref, find_time_column, mode, start_day, end_day, starts,
+                    analysis, scope, terms, ref, find_time_column, mode, start_day, end_day,
+                    {prior[0]} if prior else starts,
                 )
-                accepted |= accepted_here
+                if prior:
+                    combined_window |= accepted_here
+                    current |= _ranges_in_terms(
+                        analysis, scope, terms, ref, find_time_column, mode, start_day, end_day, {start_day},
+                    )[0]
+                    previous |= _ranges_in_terms(
+                        analysis, scope, terms, ref, find_time_column, mode, prior[0], prior[1], {prior[0]},
+                    )[0]
+                else:
+                    current |= accepted_here
                 wrong_end |= wrong_end_here
+        accepted = (combined_window or (current & previous)) if prior else current
         if not accepted or wrong_end:
             label = event or ("目录中的时间字段" if find_time_column else "未映射时间字段")
             result.add("V3", f"SQL 中的时间条件与查询清单不一致：清单要求「{label}」范围为 "
@@ -516,11 +643,19 @@ def _check_time_ranges(checklist, analysis, result, as_of, *, scopes=None, aggre
 
 def _ranges_in_terms(analysis, scope, terms, ref, find_time_column, mode, start_day, end_day, starts):
     bounds_by_column = {}
-    accepted = wrong_end = False
+    accepted, wrong_end = set(), False
+    predicates = []
+
+    def literal(node):
+        return _literal_value(_sqlite_time_literals(analysis, scope, node))
+
     for term in terms:
-        predicate = _predicate(term)
-        if not predicate:
-            continue
+        if isinstance(term, exp.Between):
+            predicates.extend((term.this, op, (literal(bound),))
+                              for op, bound in zip((">=", "<="), list(term.iter_expressions())[1:3]))
+        elif predicate := _predicate(term, literal):
+            predicates.append(predicate)
+    for predicate in predicates:
         operand, op, values = predicate
         if len(values) != 1 or op not in {"=", ">=", ">", "<", "<="}:
             continue
@@ -538,35 +673,46 @@ def _ranges_in_terms(analysis, scope, terms, ref, find_time_column, mode, start_
                                  or metadata.get("status") == "deprecated"):
             continue
         value = values[0]
+        origin_scope, origin = analysis.origin(scope, operand)
+        grain = _time_grain(_sqlite_time_literals(analysis, origin_scope, origin))
+        year_operand = grain == "year" and re.fullmatch(r"[0-9]{4}", str(value))
+        if year_operand:
+            value = f"{value}-01-01"
         boundary = _midnight_boundary(value)
         if not boundary:
             continue
-        _, origin = analysis.origin(scope, operand)
-        grain = _time_grain(origin)
         month_operand = grain == "month" or native_grain == "month" and isinstance(origin, exp.Column)
         if month_operand != (len(value) == 7):
             continue
-        if grain == "year" or grain == "month" and boundary.day != 1:
+        if grain == "year" and not year_operand:
             continue
         if (op == "<=" and native_grain in {"timestamp", "datetime"}
                 and isinstance(origin, exp.Column) and len(value) == 10):
             wrong_end = True
+        lower, upper = bounds_by_column.setdefault(column, ([], []))
+        subsequent = None
+        if op == "=" or (op == "<=" and (month_operand or year_operand)):
+            try:
+                subsequent = (_shift_month(boundary, 12 if year_operand else 1) if year_operand or month_operand
+                              else boundary + timedelta(days=1))
+            except (ValueError, OverflowError):
+                continue
         if op == "=":
-            if grain == "day" or native_grain in {"day", "date"} or month_operand:
-                subsequent = _shift_month(boundary, 1) if month_operand else boundary + timedelta(days=1)
-                lower, upper = bounds_by_column.setdefault(column, ([], []))
+            if grain == "day" or native_grain in {"day", "date"} or month_operand or year_operand:
                 lower.append((boundary, ">="))
                 upper.append((subsequent, "<"))
             continue
-        lower, upper = bounds_by_column.setdefault(column, ([], []))
+        if op == "<=" and (month_operand or year_operand):
+            boundary, op = subsequent, "<"
         (lower if op in {">=", ">"} else upper).append((boundary, op))
-    for lower, upper in bounds_by_column.values():
+    for column, (lower, upper) in bounds_by_column.items():
         lower_ok = start_day is None and mode == "up_to_as_of" or (
             bool(lower) and start_day is not None and max(lower) in {(day, ">=") for day in starts}
             and all(op != ">" or boundary < max(lower)[0] for boundary, op in lower)
         )
         upper_ok = bool(upper) and end_day is not None and min(upper) == (end_day, "<")
-        accepted |= lower_ok and upper_ok
+        if lower_ok and upper_ok:
+            accepted.add(column)
     return accepted, wrong_end
 
 
@@ -601,18 +747,19 @@ def _time_filter_nodes(analysis, scope, root):
         if not refs:
             continue
         # 目录关联中的有效期两端通常与另一列比较，不构成用户日期窗口。
-        values = [value for value in term.find_all(exp.Literal) if value.is_string]
+        detected = _sqlite_time_literals(analysis, scope, term)
+        values = [value for value in detected.find_all(exp.Literal) if value.is_string]
         functions = any(
             isinstance(node, (exp.Date, exp.CurrentDate, exp.CurrentTimestamp, exp.TsOrDsToDate))
             or isinstance(node, exp.Anonymous) and node.name.casefold() in {"date", "datetime", "julianday", "unixepoch"}
             for node in walk_in_scope(term)
         )
         transformed_time = any(_time_grain(node) in {"year", "month", "quarter", "day"}
-                               for node in walk_in_scope(term))
+                               for node in walk_in_scope(detected))
         if (any(_day(value.this) or re.match(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}", value.this) for value in values)
                 or functions and (values or len(refs) == 1)
                 or transformed_time and any(re.fullmatch(r"[0-9]{4}(?:-Q[1-4])?", str(value.this))
-                                            for value in term.find_all(exp.Literal))):
+                                            for value in detected.find_all(exp.Literal))):
             yield term, refs
 
 
@@ -807,15 +954,34 @@ def _natural_predicate_matches(catalog, ref, operator, values, predicate):
                  if any(mentioned(term) for term in (code, entry.get("label"), *entry.get("aliases", ())))}
         return (operator in {"=", "in"} and bool(codes)
                 and {_enum_code(value, info) for value in values} == codes)
-    return bool(values) and _shares_term(predicate, _field_texts(catalog, ref)) and all(map(mentioned, values))
+    return (operator in {"=", "in", ">", ">=", "<", "<="} and bool(values)
+            and _shares_term(predicate, _field_texts(catalog, ref)) and all(map(mentioned, values)))
 
 
-def _structured_exists_matches(analysis, checklist, condition, target, local, as_of):
+def _exists_filter_covered(analysis, ref, operator, value, local, extra):
+    if not _filter_evidence(analysis, ref, operator, value, scopes=local, aggregate_filters=False, extra=extra):
+        return False
+    if operator not in {"=", "in"}:
+        return True
+    info = _enum_info(analysis.catalog, ref)
+    required = {_enum_code(item, info) for item in (value if operator == "in" else (value,))}
+    for scope, root in (*analysis.conditions(scopes=local), *extra):
+        for term in _conjuncts(root):
+            spec = _options(analysis, scope, term)
+            if not spec or analysis.refs(scope, spec[0]) != {ref}:
+                continue
+            _, actual_op, values = spec
+            if actual_op in {"!=", "not_in"} and any(_enum_code(item, info) in required for item in values):
+                return False
+    return True
+
+
+def _structured_exists_matches(analysis, checklist, condition, target, local, as_of, extra=()):
     for item in condition.get("filters") or ():
         field = item.get("field") or ""
         ref = _field_ref(analysis, field if "." in field else f"{target}.{field}")
-        if not ref or not item.get("operator") or not _filter_evidence(
-            analysis, ref, item["operator"], item.get("value"), scopes=local, aggregate_filters=False,
+        if not ref or not item.get("operator") or not _exists_filter_covered(
+            analysis, ref, item["operator"], item.get("value"), local, extra,
         ):
             return False
     table = analysis.catalog.get_table(target) or {}
@@ -830,8 +996,8 @@ def _structured_exists_matches(analysis, checklist, condition, target, local, as
             return False
         times.append(dict(item, time_event=event if "." in event else f"{target}.{event}"))
     trial = VerificationResult()
-    _check_time_ranges({**checklist, "time_conditions": times}, analysis, trial, as_of,
-                       scopes=local, aggregate_filters=False)
+    _check_time_ranges({**checklist, "time_conditions": times, "derived_calcs": []}, analysis, trial, as_of,
+                       scopes=local, aggregate_filters=False, extra=extra)
     if trial.issues:
         return False
     relation = condition.get("temporal_relation")
@@ -861,14 +1027,14 @@ def _structured_exists_matches(analysis, checklist, condition, target, local, as
                 bound = {**item, "time_event": _physical_field(ref)}
                 evidence = VerificationResult()
                 _check_time_ranges({"time_conditions": [bound]}, analysis, evidence, as_of,
-                                   scopes=local, aggregate_filters=False)
+                                   scopes=local, aggregate_filters=False, extra=extra)
                 if not evidence.issues:
                     return True
         return False
     expected = {"after_main": ">", "before_main": "<"}.get(relation)
     if expected is None:
         return False
-    for scope, root in analysis.conditions(scopes=local):
+    for scope, root in (*analysis.conditions(scopes=local), *extra):
         for term in _conjuncts(root):
             op = _OPERATORS.get(type(term))
             if op not in {expected, _REVERSE[expected]}:
@@ -878,6 +1044,120 @@ def _structured_exists_matches(analysis, checklist, condition, target, local, as
                     and any(analysis.refs(scope, outer) == {ref} for ref in main_refs)):
                 return True
     return False
+
+
+def _source_scopes(analysis, source):
+    local = set()
+    pending = [source]
+    while pending:
+        current = pending.pop()
+        if not isinstance(current, Scope) or current in local:
+            continue
+        local.add(current)
+        pending.extend(analysis.sources.get(current, {}).values())
+    return local
+
+
+def _subquery_existence_paths(analysis, condition, target):
+    by_expression = {id(scope.expression): scope for scope in analysis.scopes}
+    for outer, root in analysis.conditions(filters=True):
+        for term in _conjuncts(root):
+            negated = isinstance(term, exp.Not)
+            term = _unwrap(term.this) if negated else term
+            if negated != bool(condition.get("negated")):
+                continue
+            if isinstance(term, exp.Exists):
+                query = _unwrap(term.this)
+            elif isinstance(term, exp.In) and term.args.get("query"):
+                query = term.args["query"].this
+            else:
+                continue
+            inner = by_expression.get(id(query))
+            if inner is None or target not in analysis.source_tables(inner):
+                continue
+            local = _source_scopes(analysis, inner)
+            boundary, links = _semijoin_links(analysis, outer, inner, term, local)
+            if _semijoin_key_path(analysis, boundary, links, target, condition.get("join_hint")):
+                yield local, ()
+
+
+def _antijoin_filter(analysis, scope, alias, right_keys):
+    where = scope.expression.args.get("where")
+    if not where:
+        return False
+    found = False
+    for term in _conjuncts(where.this):
+        if (isinstance(term, exp.Is) and isinstance(term.expression, exp.Null)
+                and isinstance(operand := _unwrap(term.this), exp.Column)
+                and any(operand.name.casefold() == key.name.casefold() for key in right_keys)
+                and _join_side(analysis, scope, operand, alias) == (alias, True)):
+            found = True
+        elif any(_join_side(analysis, scope, node, alias) == (alias, True)
+                 for node in walk_in_scope(term) if isinstance(node, exp.Column)):
+            return False
+    return found
+
+
+def _distinct_parent_count(analysis, scope, parent):
+    primary = (analysis.catalog.get_table(parent) or {}).get("primary_key") or ()
+    if len(primary) != 1 or _unsafe_aggregate(analysis, scope, parent, True):
+        return False
+    for node in walk_in_scope(scope.expression):
+        if isinstance(node, exp.Count) and isinstance(node.this, exp.Distinct) and len(node.this.expressions) == 1:
+            operand = node.this.expressions[0]
+            if _key_expression(analysis, scope, operand) and analysis.refs(scope, operand) == {(parent, primary[0])}:
+                return True
+    return False
+
+
+def _joined_existence_paths(analysis, condition, target):
+    negated = bool(condition.get("negated"))
+    for scope in analysis.active_scopes:
+        sources = analysis.sources[scope]
+        aliases = [alias for alias, source in sources.items() if target in analysis.source_tables(source)]
+        if len(aliases) != 1:
+            continue
+        alias = aliases[0]
+        source = sources[alias]
+        local = _source_scopes(analysis, source)
+        _, links = _semijoin_links(analysis, scope, scope, None, local)
+        for join in scope.expression.args.get("joins", ()):
+            on = join.args.get("on")
+            if (join.this.alias_or_name.casefold() != alias or on is None
+                    or (join.side != "LEFT" if negated else join.side not in {"", "INNER"})):
+                continue
+            boundary, keys, refs = {}, [], set()
+            for term in _conjuncts(on):
+                if not isinstance(term, exp.EQ) or not all(
+                    isinstance(operand, exp.Column) and _key_expression(analysis, scope, operand)
+                    for operand in (term.left, term.right)
+                ):
+                    continue
+                left, right = term.left, term.right
+                if _join_side(analysis, scope, left, alias) == (alias, True):
+                    left, right = right, left
+                if (_join_side(analysis, scope, right, alias) != (alias, True)
+                        or _join_side(analysis, scope, left, alias) == (alias, True)):
+                    continue
+                lhs, rhs = analysis.refs(scope, left), analysis.refs(scope, right)
+                if len(lhs) == len(rhs) == 1:
+                    (parent, pk), (child, fk) = next(iter(lhs)), next(iter(rhs))
+                    boundary.setdefault((parent, child), set()).add((pk, fk))
+                    keys.append(right)
+                    refs.update(rhs)
+            if not _semijoin_key_path(analysis, boundary, links, target, condition.get("join_hint")):
+                continue
+            extra = [(scope, on)]
+            if negated:
+                if not _antijoin_filter(analysis, scope, alias, keys):
+                    continue
+            else:
+                if not (_source_unique(analysis, source, keys, refs)
+                        or any(_distinct_parent_count(analysis, scope, parent) for parent, _ in boundary)):
+                    continue
+                if where := scope.expression.args.get("where"):
+                    extra.append((scope, where.this))
+            yield local, extra
 
 
 def _existence_evidence(analysis, condition, checklist, as_of):
@@ -898,64 +1178,48 @@ def _existence_evidence(analysis, condition, checklist, as_of):
     has_structured = bool(condition.get("filters") or condition.get("time_conditions")
                           or condition.get("temporal_relation"))
     reviewable = False
-    by_expression = {id(scope.expression): scope for scope in analysis.scopes}
-    for outer, root in analysis.conditions(filters=True):
-        for term in _conjuncts(root):
-            negated = isinstance(term, exp.Not)
-            term = _unwrap(term.this) if negated else term
-            if negated != bool(condition.get("negated")):
-                continue
-            if isinstance(term, exp.Exists):
-                query = _unwrap(term.this)
-            elif isinstance(term, exp.In) and term.args.get("query"):
-                query = term.args["query"].this
-            else:
-                continue
-            inner = by_expression.get(id(query))
-            if inner is None or target not in analysis.source_tables(inner):
-                continue
-            local = {inner}
-            pending = [inner]
-            while pending:
-                current = pending.pop()
-                for source in analysis.sources.get(current, {}).values():
-                    if isinstance(source, Scope) and source not in local:
-                        local.add(source)
-                        pending.append(source)
-            boundary, links = _semijoin_links(analysis, outer, inner, term, local)
-            if not _semijoin_key_path(analysis, boundary, links, target, condition.get("join_hint")):
-                continue
-            if has_structured:
-                if _structured_exists_matches(analysis, checklist, condition, target, local, as_of):
-                    return True, False
-                continue
-            if not predicate:
+    for local, extra in (*_subquery_existence_paths(analysis, condition, target),
+                         *_joined_existence_paths(analysis, condition, target)):
+        if has_structured:
+            if _structured_exists_matches(analysis, checklist, condition, target, local, as_of, extra):
                 return True, False
-            if natural:
-                for scope, root in analysis.conditions(scopes=local):
-                    if isinstance(root.parent, exp.Join) and root.parent.side in {"LEFT", "RIGHT", "FULL"}:
+            continue
+        if not predicate:
+            return True, False
+        if natural:
+            matched, contradicted, reviewable_path = False, False, False
+            for scope, root in (*analysis.conditions(scopes=local), *extra):
+                if isinstance(root.parent, exp.Join) and root.parent.side in {"LEFT", "RIGHT", "FULL"} and not extra:
+                    continue
+                for part in _conjuncts(root):
+                    spec = _options(analysis, scope, part)
+                    operand = spec[0] if spec else part
+                    refs = analysis.refs(scope, operand)
+                    if not refs or any(table != target for table, _ in refs) or not all(
+                        analysis._sources_for(scope, column, outer=False)
+                        for column in walk_in_scope(operand) if isinstance(column, exp.Column)
+                    ):
                         continue
-                    for part in _conjuncts(root):
-                        spec = _options(analysis, scope, part)
-                        operand = spec[0] if spec else part
-                        refs = analysis.refs(scope, operand)
-                        if not refs or any(table != target for table, _ in refs) or not all(
-                            analysis._sources_for(scope, column, outer=False)
-                            for column in walk_in_scope(operand) if isinstance(column, exp.Column)
-                        ):
-                            continue
-                        reviewable = True
-                        if spec and len(refs) == 1 and _natural_predicate_matches(
-                            analysis.catalog, next(iter(refs)), spec[1], spec[2], predicate
-                        ):
-                            return True, False
-            elif structured:
-                for column, operator, values in specifications:
-                    value = values if operator in {"in", "not_in"} else (values[0] if values else None)
-                    if not _filter_evidence(analysis, (target, column.name.casefold()), operator, value, scopes=local):
-                        break
-                else:
-                    return True, False
+                    if spec and spec[1] in {"!=", "not_in"} and len(refs) == 1:
+                        contradicted |= _natural_predicate_matches(
+                            analysis.catalog, next(iter(refs)), "in", spec[2], predicate,
+                        )
+                        continue
+                    reviewable_path = True
+                    if spec and len(refs) == 1 and _natural_predicate_matches(
+                        analysis.catalog, next(iter(refs)), spec[1], spec[2], predicate
+                    ):
+                        matched = True
+            if matched and not contradicted:
+                return True, False
+            reviewable |= reviewable_path and not contradicted
+        elif structured:
+            for column, operator, values in specifications:
+                value = values if operator in {"in", "not_in"} else (values[0] if values else None)
+                if not _exists_filter_covered(analysis, (target, column.name.casefold()), operator, value, local, extra):
+                    break
+            else:
+                return True, False
     return False, reviewable
 
 
@@ -1039,7 +1303,7 @@ def _check_filters(checklist, sql, analysis, result, semantic_reviewer, unresolv
                 _missing_group(analysis, result, condition, None)
         elif index not in reviewable_exists or candidate.get("covered") is not True:
             result.add("V4", f"SQL 遗漏了查询清单中的存在性条件「{raw}」，"
-                       "请按目录关联键补充相关 EXISTS 或 NOT EXISTS 子查询及子表筛选条件后重试。")
+                       "请按目录关联键补充存在或不存在的判断及子表筛选条件后重试。")
 
 
 def _relation(analysis, left, right):
@@ -1096,25 +1360,79 @@ def _check_group_interval(analysis, result, dimension, ref):
                        f"请用「{point}」按目录登记的边界关联历史版本。")
 
 
-def _check_groups(checklist, analysis, result):
+_GROUP_FORMATS = {
+    "month": re.compile(r"([1-9][0-9]{3})(?:-(0[1-9]|1[0-2])|年(0?[1-9]|1[0-2])月)"),
+    "quarter": re.compile(r"(?:([1-9][0-9]{3})(?:-|年)?)?(?:[Qq]([1-4])|第([1-4])季度)"),
+    "year": re.compile(r"([1-9][0-9]{3})年?"),
+}
+
+
+def _time_group_shape(checklist, dimension, ref, execution, positions):
+    grain = dimension["grain"]
+    rows = (execution or {}).get("rows") or ()
+    if not rows or execution.get("ok") is False:
+        return False
+    step = {"month": 1, "quarter": 3, "year": 12}[grain]
+    periods = set()
+    for condition in checklist.get("time_conditions") or ():
+        if condition.get("time_event") not in {None, _physical_field(ref)}:
+            continue
+        start, end = _day(condition.get("start")), _day(condition.get("end_exclusive"))
+        if start and end and start < end:
+            last = end - timedelta(days=1)
+            periods.update(range(start.year * 12 // step + (start.month - 1) // step,
+                                 last.year * 12 // step + (last.month - 1) // step + 1))
+    single = len(periods) == 1 or str((checklist.get("sort_limit") or {}).get("limit")) == "1"
+    for index in positions:
+        values = [_GROUP_FORMATS[grain].fullmatch(str(row[index]).strip()) if index < len(row) else None
+                  for row in rows]
+        if not all(values):
+            continue
+        keys = {(int(match[1]) if match[1] else None, next((int(part) for part in match.groups()[1:] if part), 1))
+                for match in values}
+        if len(keys) < (1 if single else 2):
+            continue
+        if len(checklist["group_by"]) == 1 and len(keys) != len(rows):
+            continue
+        if len({year is None for year, _ in keys}) > 1:
+            continue
+        if periods and (len(keys) > len(periods) or any(
+            year is not None and year * 12 // step + period - 1 not in periods for year, period in keys
+        )):
+            continue
+        return True
+    return False
+
+
+def _check_groups(checklist, analysis, result, execution_result=None):
     grouped = {}
+    unknown = {}
     for scope in analysis.active_scopes:
         for expression in analysis.group_expressions(scope):
             refs = analysis.refs(scope, expression)
             if len(refs) != 1:
                 continue
             ref = next(iter(refs))
-            _, origin = analysis.origin(scope, expression)
-            grain = _time_grain(origin)
+            origin_scope, origin = analysis.origin(scope, expression)
+            grain = _time_grain(_sqlite_time_literals(analysis, origin_scope, origin))
             grains = grouped.setdefault(ref, set())
             grains.add(grain or "raw")
             if isinstance(origin, exp.Column) and (analysis.catalog.get_field(*ref) or {}).get("time_grain") == "month":
                 grains.add("month")
+            elif grain is None:
+                unknown.setdefault(ref, set()).add(_canonical_expression(analysis, scope, expression))
 
     output = analysis.scopes[-1] if analysis.scopes else None
     output_refs = set()
+    output_positions = {}
     if output:
-        for item in output.expression.selects:
+        projections = output.expression.selects
+        if len(projections) == 1 and projections[0].is_star:
+            qualifier = projections[0].table if isinstance(projections[0], exp.Column) else None
+            columns = (execution_result or {}).get("columns") or ()
+            if columns and len(set(columns)) == len(columns):
+                projections = [exp.column(column, table=qualifier) for column in columns]
+        for index, item in enumerate(projections):
             if item.is_star:
                 qualifier = item.table if isinstance(item, exp.Column) else None
                 for name in analysis._star_names(output, item):
@@ -1122,7 +1440,13 @@ def _check_groups(checklist, analysis, result):
             else:
                 _, origin = analysis.origin(output, item.unalias())
                 if not next(origin.find_all(exp.AggFunc), None):
-                    output_refs.update(analysis.refs(output, item))
+                    refs = analysis.refs(output, item)
+                    output_refs.update(refs)
+                    if len(refs) == 1 and not any(projection.is_star for projection in projections):
+                        ref = next(iter(refs))
+                        signature = _canonical_expression(analysis, output, item.unalias())
+                        if signature in unknown.get(ref, ()):
+                            output_positions.setdefault(ref, []).append(index)
     aligned = set()
     # 独立分组的指标可以在外层按同粒度分组键对齐，并共同展示其中一列。
     for scope, root in analysis.conditions():
@@ -1144,6 +1468,11 @@ def _check_groups(checklist, analysis, result):
         grain = dimension.get("grain") or "raw"
         candidates = sorted(field for field in output_refs & grouped.keys()
                             if (not field_name and not dimension.get("grain")) or grain in grouped[field])
+        if grain in _GROUP_FORMATS:
+            candidates = sorted(set(candidates) | {
+                field for field, positions in output_positions.items() if (not field_name or field == ref)
+                and _time_group_shape(checklist, dimension, field, execution_result, positions)
+            })
         if field_name:
             if ref in candidates or dimension.get("applies_to_metrics") and (ref, grain) in aligned:
                 _check_group_interval(analysis, result, dimension, ref)
@@ -1152,6 +1481,10 @@ def _check_groups(checklist, analysis, result):
         elif candidates:
             raw = dimension.get("raw_text") or ""
             match = next((field for field in candidates if _shares_term(raw, _field_texts(analysis.catalog, field))), None)
+            if match is None and grain in _GROUP_FORMATS and len(candidates) == 1:
+                metadata = analysis.catalog.get_field(*candidates[0]) or {}
+                if metadata.get("time_grain") and metadata.get("time_role") != "technical":
+                    match = candidates[0]
             if match:
                 _check_group_interval(analysis, result, dimension, match)
             else:
@@ -1281,11 +1614,14 @@ def _check_joins(checklist, analysis, result):
                 result.add("V6", f"表「{right_tables}」的关联缺少可核实的目录关联键，请用 ON 指定关联条件。")
             for alias, operands in pairs.items():
                 left_source, right_source = sources[alias], sources[target]
-                _check_join_pair(analysis, result, scope, left_source, right_source, operands, count_tables, bound_groups)
+                anti = join.side == "LEFT" and _antijoin_filter(
+                    analysis, scope, target, [right for _, right in operands if isinstance(right, exp.Column)],
+                )
+                _check_join_pair(analysis, result, scope, left_source, right_source, operands, count_tables, bound_groups, anti)
             previous.add(target)
 
 
-def _check_join_pair(analysis, result, scope, left_source, right_source, operands, count_tables, bound_groups):
+def _check_join_pair(analysis, result, scope, left_source, right_source, operands, count_tables, bound_groups, anti=False):
     table_pairs = {}
     for left, right in operands:
         left_refs, right_refs = analysis.refs(scope, left), analysis.refs(scope, right)
@@ -1298,8 +1634,15 @@ def _check_join_pair(analysis, result, scope, left_source, right_source, operand
     for (left, right), pairs in table_pairs.items():
         left_refs, right_refs = {pair[0] for pair in pairs}, {pair[1] for pair in pairs}
         left_unique = _source_unique(analysis, left_source, [pair[2] for pair in pairs], left_refs)
-        right_unique = _source_unique(analysis, right_source, [pair[3] for pair in pairs], right_refs)
+        right_unique = anti or _source_unique(analysis, right_source, [pair[3] for pair in pairs], right_refs)
         if left == right and left_source is right_source and (left_unique or right_unique):
+            continue
+        if left_unique and right_unique and any(
+            left_ref == right_ref and grain in {"month", "quarter", "year"}
+            and _time_grain(analysis.origin(scope, right_expr)[1]) == grain
+            for left_ref, right_ref, left_expr, right_expr in pairs
+            if (grain := _time_grain(analysis.origin(scope, left_expr)[1]))
+        ):
             continue
         if left_unique and right_unique and any(
             (left_ref, grain) in bound_groups and (right_ref, grain) in bound_groups
@@ -1553,17 +1896,42 @@ def _uses_aggregate(analysis, scope, expression, seen=frozenset()):
 
 
 def _check_shape(checklist, analysis, execution, result):
-    if checklist.get("aggregate_conditions") and not any(
-        clause is not None and _uses_aggregate(analysis, scope, clause.this)
-        for scope in analysis.active_scopes for clause in (
-            scope.expression.args.get("having"), scope.expression.args.get("where"),
-        )
-    ):
-        result.add("V7", "查询清单要求按聚合值筛选，请添加 HAVING 或在外层查询中筛选已计算的聚合值。")
+    for condition in checklist.get("aggregate_conditions") or ():
+        expression = condition.get("agg_expr")
+        try:
+            expected = sqlglot.parse_one(expression, read="sqlite") if expression else None
+        except SqlglotError:
+            expected = None
+        specifications = [_predicate(term) for term in _conjuncts(expected)] if expected is not None else []
+        actual = [(scope, term) for scope in analysis.active_scopes
+                  for key in ("having", "where") if (clause := scope.expression.args.get(key)) is not None
+                  for term in _conjuncts(clause.this) if _uses_aggregate(analysis, scope, term)]
+        if specifications and all(spec is not None for spec in specifications):
+            def matches(scope, term, spec):
+                candidate = _predicate(term)
+                if not candidate or candidate[1:] != spec[1:]:
+                    return False
+                expected_aggregate = spec[0].find(exp.AggFunc)
+                if expected_aggregate is None:
+                    return True
+                _, origin = analysis.origin(scope, candidate[0])
+                return type(origin.find(exp.AggFunc)) is type(expected_aggregate)
+
+            covered = all(any(matches(scope, term, spec) for scope, term in actual) for spec in specifications)
+        else:
+            covered = bool(actual) and not expression
+        if not covered:
+            requirement = f"（{condition.get('raw_text') or expression}）" if expression else ""
+            result.add("V7", f"查询清单要求按聚合值筛选{requirement}，请核对 HAVING 或外层筛选的比较运算符和阈值。")
     sort = checklist.get("sort_limit")
     if sort:
-        if not analysis.tree.args.get("order"):
+        order = analysis.tree.args.get("order")
+        if not order:
             result.add("V7", "查询清单要求排序，请在交付查询中添加 ORDER BY。")
+        elif (direction := str(sort.get("order") or "").casefold()) in {"asc", "desc"} and (
+            not order.expressions or bool(order.expressions[0].args.get("desc")) != (direction == "desc")
+        ):
+            result.add("V7", f"查询清单要求按{'降序' if direction == 'desc' else '升序'}排序，请修正 ORDER BY 方向。")
         expected = sort.get("limit")
         if expected is not None:
             limit = analysis.tree.args.get("limit")
@@ -1670,7 +2038,7 @@ def verify_before_delivery(
         _check_direct(checklist, analysis, catalog, result, as_of)
     else:
         _check_times(checklist, analysis, result, as_of)
-        unresolved_groups = _check_groups(checklist, analysis, result) if checklist.get("group_by") else []
+        unresolved_groups = _check_groups(checklist, analysis, result, execution_result) if checklist.get("group_by") else []
         _check_filters(checklist, sql, analysis, result, semantic_reviewer, unresolved_groups, as_of)
         _check_joins(checklist, analysis, result)
         _check_cleaning(analysis, result)

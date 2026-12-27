@@ -207,12 +207,14 @@ window.MetadataEditor = (() => {
     }
 
     function impactButton(type, id, outlet = message) {
-      return action("查看影响范围", event => task(event.currentTarget, async () => {
+      const button = action("影响范围", event => task(event.currentTarget, async () => {
         const target = typeof id === "function" ? id() : id;
         const impact = await impactType(type, target);
         outlet("");
         showDialog("影响范围", impactBody(impact));
       }, outlet));
+      button.setAttribute("aria-label", "查看影响范围");
+      return button;
     }
 
     function confirmChange(title, body, label) {

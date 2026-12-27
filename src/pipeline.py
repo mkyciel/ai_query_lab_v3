@@ -168,6 +168,8 @@ def _run_data(state, catalog, connector, context, as_of, config, thinking_mode, 
                 "已返回试跑结果" if result["status"] == "unverified_fallback" else "无可用结果",
                 reason=result.get("unverified_reason"))
     result["tool_trace"] = loop.get("tool_trace") or []
+    for key in ("tool_calls_total", "tool_calls_valid"):
+        result[key] = loop.get(key, 0)
     return result
 
 
@@ -251,6 +253,8 @@ def run_query_v3(
 
     usage_rows = [tool_loop.token_usage(entry.get("usage") or {}) for entry in captured]
     usage = {key: sum(item[key] for item in usage_rows) for key in tool_loop.token_usage({})}
+    for key in ("tool_calls_total", "tool_calls_valid"):
+        state.result.setdefault(key, 0)
     state.result.update(
         llm_call_count=attempts, total_tokens=usage["total_tokens"], token_usage=usage,
         latency_ms=round((monotonic() - started) * 1000, 2), verified_qa_cache_disabled=eval_mode,

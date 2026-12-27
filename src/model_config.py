@@ -196,12 +196,12 @@ def _secret_overrides(payload: dict, config: dict) -> dict[str, str]:
     overrides = {}
     for field in ("api_key", "embedding_api_key"):
         value = payload.get(field)
-        if value is None or value == "" or value == mask_api_key(True):
+        if value is None:
             continue
         if not isinstance(value, str) or any(ord(character) < 32 for character in value):
             raise ValueError("API 密钥必须是单行文本")
         value = value.strip()
-        if not value:
+        if not value or value == mask_api_key(True):
             continue
         name = config[field + "_env"]
         if not name:
@@ -214,10 +214,21 @@ def _secret_overrides(payload: dict, config: dict) -> dict[str, str]:
 
 def save_model_config(payload) -> dict:
     with _CONFIG_LOCK:
-        config = _normalize_config(payload, load_config())
+        current = load_config()
+        config = _normalize_config(payload, current)
         if not config["base_url"] or not config["model"]:
             raise ValueError("请填写模型名称和接口地址")
         overrides = _secret_overrides(payload, config)
+        key_env = config["api_key_env"]
+        origin = _base_origin(config["base_url"])
+        preset = MODEL_PROVIDER_PRESETS[config["provider"]]
+        known_origin = (preset["base_url"] and key_env == preset["api_key_env"]
+                        and origin == _base_origin(preset["base_url"]))
+        if (origin != _base_origin(current["base_url"]) and not known_origin
+                and key_env == current["api_key_env"]
+                and key_env not in _secret_overrides({"api_key": payload.get("api_key")}, config)
+                and read_api_key_env(key_env)):
+            raise ValueError("更改模型接口地址时，请填写对应的新 API Key 或改用该地址专用的密钥环境变量。")
         serialized = json.dumps(config, ensure_ascii=False, indent=2) + "\n"
         if any(
             secret == value or (len(secret) >= 8 and secret in value)

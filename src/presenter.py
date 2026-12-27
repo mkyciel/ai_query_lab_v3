@@ -12,12 +12,14 @@ from sqlglot.errors import SqlglotError
 if __package__ == "src":
     from .intake_router import checklist_verification_notices
     from .catalog.store import CatalogStore, _text
+    from .engine.direct_compiler import _enum_code
     from .project_paths import DEFAULT_AS_OF
     from .security_policy import SQLExecutionError
     from .verifier import _SQLAnalysis, _uses_aggregate
 else:
     from intake_router import checklist_verification_notices
     from catalog.store import CatalogStore, _text
+    from engine.direct_compiler import _enum_code
     from project_paths import DEFAULT_AS_OF
     from security_policy import SQLExecutionError
     from verifier import _SQLAnalysis, _uses_aggregate
@@ -138,6 +140,108 @@ def _date(value):
         return None
 
 
+def build_query_conditions_summary(checklist, catalog) -> str | None:
+    if not checklist or checklist.get("intent") in {"reject", "clarify_needed", "policy_qa"}:
+        return None
+    metric_names = {}
+    for item in checklist.get("metrics") or ():
+        card = catalog.get_metric(item.get("metric_id")) or {}
+        name = card.get("name") or item.get("raw_text")
+        metric_names.update((key, name) for key in (item.get("id"), item.get("metric_id")) if key and name)
+
+    def qualified_label(item, label):
+        names = list(dict.fromkeys(metric_names[key] for key in item.get("applies_to_metrics") or () if key in metric_names))
+        return f"{'、'.join(names)}：{label}" if names else label
+
+    def dates(item):
+        mode = item.get("time_mode")
+        start, end = _date(item.get("start")), _date(item.get("end_exclusive"))
+        if mode == "as_of_snapshot":
+            period = f"截至观测日（{item.get('as_of') or DEFAULT_AS_OF}）"
+        elif end:
+            last_day = end - timedelta(days=1)
+            period = f"{start} 至 {last_day}" if start else f"截至 {last_day}"
+        else:
+            period = f"自 {start} 起" if start else item.get("raw_text") or "待确认"
+        field = _field(catalog, item.get("time_event")) or {}
+        label = field.get("business_name")
+        return qualified_label(item, f"{period}（{label}）" if label else period)
+
+    def filter_label(item, target=None):
+        ref = item.get("field") or ""
+        if ref and "." not in ref and target:
+            ref = f"{target}.{ref}"
+        field = _field(catalog, ref) or {}
+        label = field.get("business_name")
+        operator = item.get("operator")
+        if not label or not operator:
+            return item.get("raw_text") or label or "待确认"
+        if operator in {"is_null", "is_not_null"}:
+            return f"{label}{'为空' if operator == 'is_null' else '不为空'}"
+        table, _, column = ref.rpartition(".")
+        enum_info = catalog.get_enum_and_cleaning(table, column)
+        value = item.get("value")
+        values = value if isinstance(value, (list, tuple)) else [value]
+
+        def display(value):
+            code = _enum_code(value, enum_info)
+            enum = enum_info["enums"].get(str(code), {})
+            return enum.get("label") or (str(value) if value is not None else "空")
+
+        operator = {"in": "属于", "not_in": "不属于", "!=": "≠", ">=": "≥", "<=": "≤"}.get(operator, operator)
+        return qualified_label(item, f"{label}{operator}{'、'.join(map(display, values))}")
+
+    clauses = []
+    for key, heading, formatter in (("time_conditions", "时间", dates), ("filters", "筛选", filter_label)):
+        entries = [formatter(item) for item in checklist.get(key) or ()]
+        if entries:
+            clauses.append(f"{heading} {'、'.join(entries)}")
+    groups = []
+    for item in checklist.get("group_by") or ():
+        field = _field(catalog, item.get("field")) or {}
+        grain = _GRAIN_LABEL.get(item.get("grain"))
+        label = field.get("business_name")
+        if grain and label and field.get("time_grain") != item["grain"]:
+            label += f"（按{grain}）"
+        groups.append(qualified_label(item, label or grain or item.get("raw_text") or "待确认"))
+    clauses.append("分组 " + ("、".join(groups) if groups else "无"))
+    for item in checklist.get("exists_conditions") or ():
+        target = item.get("target_table")
+        table = catalog.get_table(target) or {}
+        parts = [filter_label(condition, target) for condition in item.get("filters") or ()]
+        parts.extend(dates(condition) for condition in item.get("time_conditions") or ())
+        relation = {"after_main": "晚于主事件", "before_main": "早于主事件", "during_main": "与主事件同周期"}
+        if item.get("temporal_relation") in relation:
+            parts.append(relation[item["temporal_relation"]])
+        raw = item.get("raw_text")
+        if raw and not parts:
+            label = raw
+        else:
+            label = ("不存在" if item.get("negated") else "存在") + (table.get("name") or raw or "关联记录")
+            if parts:
+                label += f"（{'、'.join(parts)}）"
+        clauses.append(f"存在性条件 {qualified_label(item, label)}")
+    for key, heading in (("aggregate_conditions", "聚合条件"), ("derived_calcs", "派生计算")):
+        labels = [item.get("raw_text") or _CALC_LABEL.get(item.get("calc_type")) or item.get("agg_expr")
+                  for item in checklist.get(key) or ()]
+        if any(labels):
+            clauses.append(f"{heading} {'、'.join(filter(None, labels))}")
+    if sort := checklist.get("sort_limit"):
+        limit, direction = sort.get("limit"), str(sort.get("order") or "").lower()
+        label = f"前{limit}名" if limit is not None else sort.get("raw_text")
+        order = {"asc": "升序", "desc": "降序"}.get(direction)
+        key = sort.get("by")
+        by = None
+        if isinstance(key, str):
+            by = metric_names.get(key) or (_field(catalog, key) or {}).get("business_name")
+        if order or by:
+            detail = " ".join(filter(None, [by, order]))
+            label = f"{label}（{detail}）" if label else detail
+        if label:
+            clauses.append(f"排序 {label}")
+    return "本次查询条件：" + "；".join(clauses)
+
+
 def _cutoff(checklist, catalog, used_tables, as_of, execution, verification):
     if not execution or not used_tables or not checklist.get("time_conditions"):
         return None, None
@@ -226,6 +330,9 @@ def present_result(query_state: dict, catalog: CatalogStore, *, as_of: str = DEF
     badge = ("答案未核实" if fallback else "安全拦截" if status == "rejected" else
              "待确认" if status == "clarified" else "已核实" if verification.get("status") == "passed" and sql else None)
     unverified_reason = query_state.get("unverified_reason")
+    summary = build_query_conditions_summary(checklist, catalog) if sql and status != "rejected" else None
+    notes = list(dict.fromkeys(checklist.get("chosen_caliber_notes") or ()))
+    caliber = "；".join(notes) + "。" if notes else None
     if fallback:
         shown_reason = unverified_reason
         missing_notices = [notice for notice in notices if notice not in (shown_reason or "")]
@@ -247,6 +354,7 @@ def present_result(query_state: dict, catalog: CatalogStore, *, as_of: str = DEF
     return {
         "status": status, "verification_badge": badge, "unverified_reason": unverified_reason,
         "answer_text": answer, "sql": sql, "columns": columns, "raw_columns": columns,
+        "query_conditions_summary": summary, "chosen_caliber_notice": caliber,
         "display_columns": [label for label, _ in meta], "rows": rows, "formatted_rows": formatted,
         "truncated": bool(execution.get("truncated")),
         "data_cutoff_notice": notice, "metric_summary": metrics, "citations": citations,
@@ -256,6 +364,7 @@ def present_result(query_state: dict, catalog: CatalogStore, *, as_of: str = DEF
         "trace_steps": query_state.get("trace_steps") or [], "clarification": query_state.get("clarification"),
         "rejection": query_state.get("rejection"), "llm_call_count": query_state.get("llm_call_count", 0),
         "total_tokens": query_state.get("total_tokens", 0), "token_usage": query_state.get("token_usage") or {},
+        "tool_calls_total": query_state.get("tool_calls_total", 0), "tool_calls_valid": query_state.get("tool_calls_valid", 0),
         "latency_ms": query_state.get("latency_ms", 0), "catalog_revision": _catalog_revision(catalog),
         "shadow_comparison": query_state.get("shadow_comparison"),
         "verified_qa_cache_disabled": query_state.get("verified_qa_cache_disabled", False),

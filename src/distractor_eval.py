@@ -1,21 +1,78 @@
-"""在独立目录视图中比较添加干扰表前后的检索召回率。"""
+"""在独立目录视图与临时库中评估干扰表的影响。"""
 
 from __future__ import annotations
 
 import json
+import re
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import closing
+from contextvars import ContextVar
+from copy import deepcopy
 from pathlib import Path
 from statistics import mean
+from tempfile import TemporaryDirectory
+from threading import Event, Lock, Thread
+from uuid import uuid4
 
 from sqlglot import exp, parse
 from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.scope import traverse_scope
 
 if __package__:
+    from .blind_eval_runner import _load_query_runner, _validate_options
     from .catalog import CatalogStore
-    from .project_paths import CATALOG_DIR
+    from .db_connector import SQLiteConnector
+    from .eval_scoring import score_v3_item
+    from .llm_audit import cancel_chat_requests_on, suppress_audit_disk_logging
+    from .project_paths import CATALOG_DIR, DB_PATH, DEFAULT_AS_OF
 else:
+    from blind_eval_runner import _load_query_runner, _validate_options
     from catalog import CatalogStore
-    from project_paths import CATALOG_DIR
+    from db_connector import SQLiteConnector
+    from eval_scoring import score_v3_item
+    from llm_audit import cancel_chat_requests_on, suppress_audit_disk_logging
+    from project_paths import CATALOG_DIR, DB_PATH, DEFAULT_AS_OF
+
+
+_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_TYPE_DECLARATION = re.compile(r"([A-Z]+(?: [A-Z]+)*)(?:\s*\(\s*\d+(?:\s*,\s*\d+)?\s*\))?")
+_SQLITE_TYPES = {
+    "INTEGER": {"INT", "INTEGER", "TINYINT", "SMALLINT", "MEDIUMINT", "BIGINT",
+                "UNSIGNED BIG INT", "INT2", "INT8", "BOOL", "BOOLEAN"},
+    "REAL": {"REAL", "FLOAT", "DOUBLE", "DOUBLE PRECISION"},
+    "NUMERIC": {"NUMERIC", "DECIMAL"},
+    "BLOB": {"BLOB", "BINARY", "VARBINARY"},
+}
+_STATUS_LABELS = {
+    "idle": "暂无任务", "running": "测试中", "cancelling": "正在取消",
+    "cancelled": "已取消", "finished": "已完成", "failed": "测试失败",
+}
+_ACTIVE = {"running", "cancelling"}
+_VALIDATING_OFFICIAL_SCHEMA = ContextVar("validating_official_schema", default=False)
+
+
+class _DistractorConnector(SQLiteConnector):
+    def __init__(self, path, distractor_names):
+        super().__init__(path)
+        self._distractor_names = distractor_names
+
+    def get_physical_schema(self):
+        schema = super().get_physical_schema()
+        if _VALIDATING_OFFICIAL_SCHEMA.get():
+            # CatalogStore 校验磁盘目录与物理库严格相等，随后在内存合并干扰表。
+            return {name: columns for name, columns in schema.items()
+                    if name.casefold() not in self._distractor_names}
+        return schema
+
+
+class _DistractorCatalog(CatalogStore):
+    def reload_if_changed(self):
+        token = _VALIDATING_OFFICIAL_SCHEMA.set(True)
+        try:
+            return super().reload_if_changed()
+        finally:
+            _VALIDATING_OFFICIAL_SCHEMA.reset(token)
 
 
 def _validate_tables(tables):
@@ -37,6 +94,8 @@ def _validate_tables(tables):
         for column, field in fields.items():
             if not isinstance(column, str) or not column.strip() or not isinstance(field, dict):
                 raise ValueError(f"干扰字段须使用非空字段名和对象结构（{name}）")
+            if "type" in field and not isinstance(field["type"], str):
+                raise ValueError(f"干扰字段的物理类型必须为文本（{name}.{column}）")
         for metadata, keys in [
             (entry, ("source_aliases", "search_aliases")),
             *((field, ("short_aliases", "time_aliases")) for field in fields.values()),
@@ -52,7 +111,7 @@ def _validate_tables(tables):
             "fields": {
                 column: {key: field[key] for key in (
                     "business_name", "description", "short_aliases", "time_aliases", "status",
-                    "exposed", "sensitive",
+                    "exposed", "sensitive", "type",
                 ) if key in field}
                 for column, field in fields.items()
             },
@@ -94,16 +153,21 @@ def physical_tables(sql):
         raise ValueError("参考 SQL 无法解析为 SQLite 查询") from None
 
 
-def _candidates(catalog, question, top_k):
+def _search_candidates(catalog, question, top_k):
     hits = catalog.search(question, types=("table", "field", "metric"), top_k=top_k)
-    return {
-        name.casefold()
-        for name in (
-            *(row["table"] for row in hits["tables"]),
-            *(row["table"] for row in hits["fields"]),
-            *(name for row in hits["metrics"] for name in row.get("primary_tables", [])),
-        )
+    tables = [row["table"].casefold() for row in hits["tables"]]
+    channels = {
+        "table": set(tables),
+        "field": {row["table"].casefold() for row in hits["fields"]},
+        "metric": {name.casefold() for row in hits["metrics"] for name in row.get("primary_tables", [])},
     }
+    return channels, tables[0] if tables else None
+
+
+def _require_distinct_tables(catalog, distractors):
+    official_names = {name.casefold() for name in catalog.get_scope_tables("all")}
+    if official_names.intersection(name.casefold() for name in distractors):
+        raise ValueError("干扰表名与正式目录中的表名冲突")
 
 
 def evaluate_table_retrieval_robustness(
@@ -114,10 +178,9 @@ def evaluate_table_retrieval_robustness(
         raise ValueError("检索条数必须为正整数")
     distractors = _validate_tables(distractor_tables)
     baseline = CatalogStore(catalog_dir, scope=scope)
-    official_names = {name.casefold() for name in baseline.get_scope_tables("all")}
-    if official_names.intersection(name.casefold() for name in distractors):
-        raise ValueError("干扰表名与正式目录中的表名冲突")
+    _require_distinct_tables(baseline, distractors)
     merged = CatalogStore(catalog_dir, scope=scope, distractor_tables=distractors)
+    distractor_names = {name.casefold() for name in distractors}
     summaries = []
     for question in questions:
         if not question.get("ground_truth_sql"):
@@ -125,8 +188,10 @@ def evaluate_table_retrieval_robustness(
         required = physical_tables(question["ground_truth_sql"])
         if not required:
             continue
-        clean = _candidates(baseline, question["question"], top_k)
-        noisy = _candidates(merged, question["question"], top_k)
+        clean_channels, _ = _search_candidates(baseline, question["question"], top_k)
+        noisy_channels, top_table = _search_candidates(merged, question["question"], top_k)
+        clean = set().union(*clean_channels.values())
+        noisy = set().union(*noisy_channels.values())
         summaries.append({
             "question_id": question.get("id", question.get("question_id")),
             "required_tables": sorted(required),
@@ -134,17 +199,271 @@ def evaluate_table_retrieval_robustness(
             "distractor_candidates": sorted(noisy),
             "baseline_table_recall": len(required & clean) / len(required),
             "distractor_table_recall": len(required & noisy) / len(required),
+            "table_only_top1_distractor": top_table in distractor_names,
+            "by_search_channel": {
+                channel: {
+                    "baseline_table_recall": len(required & clean_channels[channel]) / len(required),
+                    "distractor_table_recall": len(required & noisy_channels[channel]) / len(required),
+                }
+                for channel in clean_channels
+            },
         })
     if not summaries:
         raise ValueError("没有包含真实物理表的参考查询，无法计算选表召回率")
     clean_recall = mean(row["baseline_table_recall"] for row in summaries)
     noisy_recall = mean(row["distractor_table_recall"] for row in summaries)
     drop = round((clean_recall - noisy_recall) * 100, 10)
+    top1_count = sum(row["table_only_top1_distractor"] for row in summaries)
     return {
         "baseline_table_recall": clean_recall,
         "distractor_table_recall": noisy_recall,
         "drop_pp": drop,
         "passed": drop <= 5.0,
         "distractor_count": len(distractors),
+        "table_only_top1_distractor_count": top1_count,
+        "table_only_top1_distractor_rate": top1_count / len(summaries),
+        "by_search_channel": {
+            channel: {
+                key: mean(row["by_search_channel"][channel][key] for row in summaries)
+                for key in ("baseline_table_recall", "distractor_table_recall")
+            }
+            for channel in summaries[0]["by_search_channel"]
+        },
         "per_question_summary": summaries,
     }
+
+
+def _e2e_tables(tables):
+    distractors = _validate_tables(tables)
+    if not distractors:
+        raise ValueError("端到端测试至少需要一张干扰表")
+    for name, entry in distractors.items():
+        if not _IDENTIFIER.fullmatch(name) or name.casefold().startswith("sqlite_"):
+            raise ValueError(f"干扰表名不是可用的 SQLite 标识符（{name}）")
+        fields = entry["fields"]
+        if not fields:
+            raise ValueError(f"干扰表至少需要一列（{name}）")
+        if any(not _IDENTIFIER.fullmatch(column) for column in fields):
+            raise ValueError(f"干扰表的列名不是安全标识符（{name}）")
+        if len({column.casefold() for column in fields}) != len(fields):
+            raise ValueError(f"干扰表内的列名重复（{name}）")
+    return distractors
+
+
+def _column_type(declaration):
+    match = _TYPE_DECLARATION.fullmatch(" ".join(declaration.upper().split()))
+    if match:
+        for affinity, names in _SQLITE_TYPES.items():
+            if match[1] in names:
+                return affinity
+    return "TEXT"
+
+
+def _create_test_db(source_path, destination, distractors):
+    try:
+        uri = Path(source_path).resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as source, closing(sqlite3.connect(destination)) as test_db:
+            source.backup(test_db)
+            with test_db:
+                for name, entry in distractors.items():
+                    columns = ", ".join(
+                        f'"{column}" {_column_type(field.get("type", ""))}'
+                        for column, field in entry["fields"].items()
+                    )
+                    test_db.execute(f'CREATE TABLE "{name}" ({columns})')
+    except sqlite3.Error as error:
+        raise ValueError(f"无法准备端到端测试副本库（{error}）") from error
+
+
+def _sql_questions(questions):
+    items = [item for item in questions if item.get("ground_truth_sql")]
+    if not items:
+        raise ValueError("当前范围没有可用于端到端测试的 SQL 题")
+    return items
+
+
+def _validate_e2e_options(scope, concurrency, baseline_accuracy, query_runner):
+    _validate_options(1, scope, concurrency)
+    if baseline_accuracy is not None and (
+        type(baseline_accuracy) not in (int, float) or not 0 <= baseline_accuracy <= 1
+    ):
+        raise ValueError("基准正确率须介于 0 和 1 之间")
+    if query_runner is not None and not callable(query_runner):
+        raise ValueError("查询运行器必须可调用")
+
+
+def _score_e2e_question(question, runner, catalog, as_of, cancel, distractor_names):
+    if cancel.is_set():
+        return None
+    connector = catalog.db_connector
+    with suppress_audit_disk_logging(), cancel_chat_requests_on(cancel):
+        try:
+            result = dict(runner(question["question"], scope=catalog.scope, as_of=as_of, eval_mode=True,
+                                 catalog=catalog, connector=connector))
+        except Exception:
+            result = {"status": "error"}
+        if cancel.is_set():
+            return None
+        numeric_passed = score_v3_item(question, result, connector=connector)["numeric_passed"]
+    used = set()
+    if distractor_names and result.get("sql"):
+        try:
+            used = physical_tables(result["sql"]) & distractor_names
+        except ValueError:
+            pass
+    return {
+        "question_id": question.get("id", question.get("question_id")),
+        "numeric_passed": numeric_passed,
+        "status": result.get("status"),
+        "verification_badge": result.get("verification_badge"),
+        "used_distractor_tables": sorted(used),
+    }
+
+
+def evaluate_distractor_end_to_end(
+    questions, *, scope="phase1", distractor_tables, db_path=DB_PATH, catalog_dir=CATALOG_DIR,
+    as_of=DEFAULT_AS_OF, concurrency=4, query_runner=None, baseline_accuracy=None,
+    cancel_event=None, progress_callback=None,
+) -> dict:
+    """仅在临时副本库建空表，返回公开题集的数值评分与用表诊断。"""
+    _validate_e2e_options(scope, concurrency, baseline_accuracy, query_runner)
+    distractors = _e2e_tables(distractor_tables)
+    questions = _sql_questions(questions)
+    baseline = CatalogStore(catalog_dir, db_connector=SQLiteConnector(db_path), scope=scope)
+    _require_distinct_tables(baseline, distractors)
+    runner = query_runner if query_runner is not None else _load_query_runner()
+    cancel = cancel_event if cancel_event is not None else Event()
+    total = len(questions) * (2 if baseline_accuracy is None else 1)
+    done = 0
+
+    def run_round(catalog, distractor_names=frozenset()):
+        nonlocal done
+        rows = [None] * len(questions)
+        with ThreadPoolExecutor(max_workers=min(concurrency, len(questions))) as executor:
+            futures = {
+                executor.submit(_score_e2e_question, question, runner, catalog, as_of,
+                                cancel, distractor_names): index
+                for index, question in enumerate(questions)
+            }
+            for future in as_completed(futures):
+                if cancel.is_set():
+                    for pending in futures:
+                        pending.cancel()
+                    break
+                row = future.result()
+                if row is not None:
+                    rows[futures[future]] = row
+                    done += 1
+                    if progress_callback:
+                        progress_callback(done, total)
+        return rows
+
+    if progress_callback:
+        progress_callback(done, total)
+    if baseline_accuracy is None and not cancel.is_set():
+        baseline_rows = run_round(baseline)
+        if not cancel.is_set():
+            baseline_accuracy = mean(row["numeric_passed"] for row in baseline_rows)
+    if cancel.is_set():
+        return {"cancelled": True}
+    with TemporaryDirectory() as directory:
+        test_db = Path(directory) / "temp.db"
+        _create_test_db(db_path, test_db, distractors)
+        names = {name.casefold() for name in distractors}
+        merged = _DistractorCatalog(catalog_dir, db_connector=_DistractorConnector(test_db, names),
+                                    scope=scope, distractor_tables=distractors)
+        rows = run_round(merged, names)
+    if cancel.is_set():
+        return {"cancelled": True}
+    accuracy = mean(row["numeric_passed"] for row in rows)
+    drop = round((baseline_accuracy - accuracy) * 100, 10)
+    used_rows = [row for row in rows if row["used_distractor_tables"]]
+    verified = sum(row["status"] == "answered" and row["verification_badge"] == "已核实" for row in used_rows)
+    return {
+        "baseline_accuracy": baseline_accuracy, "distractor_accuracy": accuracy, "accuracy_drop_pp": drop,
+        "verified_distractor_used_count": verified, "any_distractor_used_count": len(used_rows),
+        "passed": drop <= 5.0 and verified == 0, "per_question_summary": rows,
+    }
+
+
+class DistractorE2EManager:
+    """跟踪一个端到端任务，任务状态与逐题诊断保留在进程中。"""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._job = self._cancel = None
+
+    def start_job(self, questions, *, distractor_tables, scope="phase1", concurrency=4,
+                  baseline_accuracy=None, query_runner=None, **options):
+        _validate_e2e_options(scope, concurrency, baseline_accuracy, query_runner)
+        distractors = _e2e_tables(distractor_tables)
+        items = deepcopy(_sql_questions(questions))
+        with self._lock:
+            self._require_inactive()
+            job_id = uuid4().hex
+            self._job = {
+                "job_id": job_id, "status": "running", "completed_attempts": 0, "scope": scope,
+                "total_attempts": len(items) * (2 if baseline_accuracy is None else 1), "summary": None,
+                "baseline_rerun": baseline_accuracy is None,
+            }
+            self._cancel = Event()
+            worker = Thread(target=self._run, args=(items, self._cancel), kwargs={
+                **options, "distractor_tables": distractors, "scope": scope, "concurrency": concurrency,
+                "baseline_accuracy": baseline_accuracy, "query_runner": query_runner,
+            }, daemon=True)
+            try:
+                worker.start()
+            except RuntimeError:
+                self._job.update(status="failed", error="无法启动端到端干扰测试")
+                raise RuntimeError("无法启动端到端干扰测试") from None
+            return job_id
+
+    def _run(self, questions, cancel, **options):
+        def progress(done, total):
+            with self._lock:
+                self._job.update(completed_attempts=done, total_attempts=total)
+
+        try:
+            summary = evaluate_distractor_end_to_end(
+                questions, cancel_event=cancel, progress_callback=progress, **options,
+            )
+            with self._lock:
+                if cancel.is_set():
+                    self._job.update(status="cancelled")
+                else:
+                    self._job.update(status="finished", summary=summary)
+        except Exception as error:
+            with self._lock:
+                if cancel.is_set():
+                    self._job.update(status="cancelled")
+                else:
+                    message = str(error) if isinstance(error, ValueError) else "端到端干扰测试失败，请检查本地运行环境"
+                    self._job.update(status="failed", error=message)
+
+    def _require_inactive(self):
+        if self._job and self._job["status"] in _ACTIVE:
+            raise RuntimeError("当前端到端干扰测试尚未结束")
+
+    def _status(self, job_id=None):
+        if job_id is not None and (self._job is None or job_id != self._job["job_id"]):
+            raise ValueError("未找到指定的端到端干扰测试")
+        state = deepcopy(self._job) if self._job else {"job_id": None, "status": "idle"}
+        return {**state, "status_label": _STATUS_LABELS[state["status"]]}
+
+    def get_status(self, job_id=None):
+        with self._lock:
+            return self._status(job_id)
+
+    def cancel_job(self, job_id=None):
+        with self._lock:
+            state = self._status(job_id)
+            if state["status"] == "running":
+                self._cancel.set()
+                self._job.update(status="cancelling")
+            return self._status(job_id)
+
+    def clear_job(self):
+        with self._lock:
+            self._require_inactive()
+            self._job = self._cancel = None
+            return self._status()

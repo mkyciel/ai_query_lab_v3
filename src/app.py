@@ -68,6 +68,7 @@ REPORT_DETAIL = {
     "route", "actual_route", "route_reason", "checklist", "verification", "tool_trace",
     "trace_steps", "sql", "rows", "columns", "display_columns", "formatted_rows", "answer_text",
     "verification_badge", "unverified_reason", "data_cutoff_notice", "metric_summary", "citations",
+    "query_conditions_summary", "chosen_caliber_notice", "tool_calls_total", "tool_calls_valid",
     "latency_ms", "llm_call_count", "total_tokens", "token_usage", "catalog_revision", "stage_diagnostics",
 }
 
@@ -217,6 +218,7 @@ def _public_reports(runs_dir):
             meta = report.get("metadata") or {}
             reports.append({
                 "id": path.name, "phase": phase, "format": "json", "model": report.get("model"),
+                "scope": meta.get("scope"), "as_of": meta.get("as_of"),
                 "thinking_mode": report.get("thinking_mode", meta.get("thinking_mode")),
                 "date": report.get("date", meta.get("report_date")), "updated_at": path.stat().st_mtime,
                 "summary": {key: value for key, value in report.items() if type(value) in (bool, int, float)},
@@ -243,11 +245,29 @@ def _public_reports(runs_dir):
     return sorted(reports, key=lambda item: (item["updated_at"], item["id"]), reverse=True)
 
 
+def _latest_distractor_baseline(runs_dir, scope, as_of, question_count):
+    for report in _public_reports(runs_dir):
+        if report["phase"] != 1 or report["format"] != "json" or report["scope"] != scope:
+            continue
+        if report["as_of"] not in (None, as_of) or report["summary"].get(
+            "sql_questions", question_count
+        ) != question_count:
+            continue
+        metrics = report["sql_metrics"]
+        if not isinstance(metrics, dict):
+            continue
+        accuracy = metrics.get("numeric_accuracy")
+        if type(accuracy) in (int, float) and 0 <= accuracy <= 1:
+            return accuracy
+    return None
+
+
 class Workbench:
     def __init__(self, editor, runs_dir):
         self.editor = editor
         self.runs_dir = Path(runs_dir)
         self.blind = blind_eval_runner.BlindEvalManager(runs_dir=runs_dir)
+        self.distractor_e2e = distractor_eval.DistractorE2EManager()
         self.config_lock = Lock()
         self.audit_details = deque(maxlen=100)
         self.audit_lock = Lock()
@@ -325,6 +345,8 @@ class Workbench:
             return self.blind.get_status(param("job_id"))
         if path == "/api/v3/blind-eval/details":
             return {"details": self.blind.get_details()}
+        if path == "/api/v3/distractor-e2e/status":
+            return self.distractor_e2e.get_status(param("job_id"))
         if path == "/api/v3/llm-logs":
             try:
                 limit = int(param("limit", "100"))
@@ -350,7 +372,7 @@ class Workbench:
                 secret = payload.get("api_key")
                 env_key = status["api_key_env"]
                 # 启动时注入的环境变量优先于配置文件。显式换密钥后同步本进程的值。
-                if isinstance(secret, str) and secret.strip() and secret != model_config.mask_api_key(True):
+                if isinstance(secret, str) and secret.strip() and secret.strip() != model_config.mask_api_key(True):
                     if env_key in os.environ:
                         os.environ[env_key] = secret.strip()
                 return status
@@ -387,6 +409,28 @@ class Workbench:
                 _public_questions(_public_benchmark(), catalog), scope=scope,
                 distractor_tables=payload.get("tables"), catalog_dir=self.editor.catalog_dir,
             )
+        if path == "/api/v3/distractor-e2e/start":
+            scope = _scope(payload.get("scope", "phase1"))
+            concurrency = _positive(payload.get("concurrency", 4), "并发数", 32)
+            rerun = payload.get("rerun_baseline", False)
+            if type(rerun) is not bool:
+                raise RequestError("同步重跑基准选项必须为布尔值")
+            benchmark = _public_benchmark()
+            as_of = _observation_day(benchmark.get("as_of", DEFAULT_AS_OF))
+            catalog = CatalogStore(self.editor.catalog_dir, self.editor.connector, scope=scope)
+            questions = [item for item in _public_questions(benchmark, catalog)
+                         if item.get("ground_truth_sql") and distractor_eval.physical_tables(item["ground_truth_sql"])]
+            baseline = None if rerun else _latest_distractor_baseline(self.runs_dir, scope, as_of, len(questions))
+            job_id = self.distractor_e2e.start_job(
+                questions, scope=scope, distractor_tables=payload.get("tables"), concurrency=concurrency,
+                db_path=self.editor.connector.db_path, catalog_dir=self.editor.catalog_dir,
+                as_of=as_of, baseline_accuracy=baseline,
+            )
+            return self.distractor_e2e.get_status(job_id)
+        if path == "/api/v3/distractor-e2e/cancel":
+            return self.distractor_e2e.cancel_job(payload.get("job_id"))
+        if path == "/api/v3/distractor-e2e/clear":
+            return self.distractor_e2e.clear_job()
         prefix = "/api/v3/metadata/"
         if path.startswith(prefix):
             operation = path.removeprefix(prefix)
@@ -494,7 +538,8 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             self._json({"ok": False, "error": str(error)}, error.status)
         except ValueError as error:
             message = str(error)
-            if message.startswith(("找不到可恢复的目录版本", "未找到指定的盲测任务", "目录中没有登记")):
+            if message.startswith(("找不到可恢复的目录版本", "未找到指定的盲测任务",
+                                   "未找到指定的端到端干扰测试", "目录中没有登记")):
                 status = 404
             elif "冲突" in message or "被复合指标" in message or "已有默认指标" in message:
                 status = 409
@@ -505,7 +550,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             self._json({"ok": False, "error": message}, status)
         except RuntimeError as error:
             message = str(error)
-            if message.startswith(("当前盲测任务", "当前没有可导出的盲测汇总")):
+            if message.startswith(("当前盲测任务", "当前没有可导出的盲测汇总", "当前端到端干扰测试")):
                 self._json({"ok": False, "error": message}, 409)
             else:
                 self._json({"ok": False, "error": "请求执行失败，请检查本地配置与运行环境"}, 500)

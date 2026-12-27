@@ -69,8 +69,16 @@ window.TraceInspector = (() => {
   const issuesTone = {
     note: ["提示", "warn"], failed: ["退回修改", "warn"], security_blocked: ["安全拦截", "bad"]
   };
+  const relationLabels = {
+    after_main: "晚于主事件", before_main: "早于主事件", during_main: "与主事件同周期"
+  };
+  const windowLabels = {prev_1_month: "前一月", prev_1_quarter: "前一季度", prev_1_year: "前一年"};
+  const lineList = lines => lines?.length ? el("ul", {class: "trace-items"},
+    lines.map(line => el("li", {}, line))) : null;
   const checklistSections = [
-    ["metrics", "指标", ["原始表述", "指标编号", "匹配方式"], item => [item.raw_text, item.metric_id, item.match]],
+    ["metrics", "指标", ["原始表述", "指标编号", "匹配方式", "分项"], item => [
+      item.raw_text, item.metric_id, item.match, item.expand_components ? "展开分项" : null
+    ]],
     ["time_conditions", "时间半开区间", ["时间表述", "时间字段", "区间", "观测日"], item => [
       item.raw_text, item.time_event, item.start || item.end_exclusive ?
         `[${item.start || "起点未定"}, ${item.end_exclusive || "终点未定"})` : null, item.as_of
@@ -81,14 +89,21 @@ window.TraceInspector = (() => {
     ["group_by", "分组维度", ["原始表述", "字段", "粒度", "历史时点"], item => [
       item.raw_text, item.field, item.grain, item.point_in_time
     ]],
-    ["exists_conditions", "存在性条件", ["原始表述", "目标表", "谓词", "取反"], item => [
-      item.raw_text, item.target_table, item.predicate, item.negated
+    ["exists_conditions", "存在性条件", ["原始表述", "目标表", "谓词", "子表筛选", "子表时间", "与主事件关系", "取反"], item => [
+      item.raw_text, item.target_table, item.predicate,
+      lineList(item.filters?.map(filter => [filter.field, filter.operator, filter.value].filter(value => value != null)
+        .map(show).join(" ") || filter.raw_text)),
+      lineList(item.time_conditions?.map(time => time.start || time.end_exclusive ?
+        `${time.time_event || time.raw_text || ""} [${time.start || "起点未定"}, ${time.end_exclusive || "终点未定"})` :
+        [time.time_event, time.raw_text, time.as_of].filter(Boolean).join(" "))),
+      relationLabels[item.temporal_relation] || item.temporal_relation, item.negated
     ]],
     ["aggregate_conditions", "聚合条件", ["原始表述", "分组键", "表达式"], item => [
       item.raw_text, item.entity_key, item.agg_expr
     ]],
-    ["derived_calcs", "派生计算", ["原始表述", "计算类型", "基础指标", "额外时间窗"], item => [
-      item.raw_text, item.calc_type, item.base_metric, item.extra_window_needed
+    ["derived_calcs", "派生计算", ["原始表述", "计算类型", "基础指标", "对比指标", "程序推导的额外时间窗"], item => [
+      item.raw_text, item.calc_type, item.base_metric, item.compare_metric,
+      windowLabels[item.extra_window_needed] || item.extra_window_needed
     ]]
   ];
 

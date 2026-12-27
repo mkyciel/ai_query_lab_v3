@@ -1,6 +1,7 @@
 """有预算约束的模型工具循环与交付核对。"""
 from __future__ import annotations
 
+import json
 import re
 from copy import deepcopy
 from contextvars import copy_context
@@ -22,7 +23,7 @@ if __package__ == "src.engine":
     from ..project_paths import DEFAULT_AS_OF
     from ..security_policy import SQLExecutionError, SecurityViolationError, _validate_readonly_sql
     from ..time_resolver import resolve_time_expression
-    from ..toolbox import UnifiedToolbox
+    from ..toolbox import UnifiedToolbox, _matches_type, _reject_constant, _strict_json_object
     from ..verifier import VerificationResult, verify_before_delivery
 else:
     from catalog.store import CatalogStore
@@ -33,7 +34,7 @@ else:
     from project_paths import DEFAULT_AS_OF
     from security_policy import SQLExecutionError, SecurityViolationError, _validate_readonly_sql
     from time_resolver import resolve_time_expression
-    from toolbox import UnifiedToolbox
+    from toolbox import UnifiedToolbox, _matches_type, _reject_constant, _strict_json_object
     from verifier import VerificationResult, verify_before_delivery
 
 
@@ -159,14 +160,16 @@ def rejected_result(catalog, as_of, verification):
 
 def _calls(response):
     raw_calls = (response.get("raw_message") or {}).get("tool_calls")
-    supplied = raw_calls if isinstance(raw_calls, list) else response.get("tool_calls") or []
+    supplied = raw_calls if isinstance(raw_calls, list) else response.get("tool_calls")
+    supplied = supplied if isinstance(supplied, list) else []
     result = []
     seen = set()
     for index, call in enumerate(supplied):
         if not isinstance(call, dict):
             continue
         function = call.get("function")
-        if not isinstance(function, dict) or not isinstance(function.get("name"), str):
+        if (call.get("type", "function") != "function" or not isinstance(function, dict)
+                or not isinstance(function.get("name"), str)):
             continue
         call_id = call.get("id")
         if not isinstance(call_id, str) or not call_id or call_id in seen:
@@ -174,11 +177,26 @@ def _calls(response):
             while call_id in seen:
                 call_id += "_"
         seen.add(call_id)
-        arguments = function.get("arguments", "{}")
+        arguments = function.get("arguments")
         result.append({"id": call_id, "type": "function", "function": {
             "name": function["name"], "arguments": arguments if isinstance(arguments, str) else dump_json(arguments),
         }})
-    return result
+    return result, len(supplied)
+
+
+def _unexecuted_call_is_valid(function, schemas):
+    """循环提前结束时，继续统计已发出的调用格式，无需实际执行工具。"""
+    schema = schemas.get(function["name"])
+    if not schema:
+        return False
+    try:
+        arguments = json.loads(function["arguments"], object_pairs_hook=_strict_json_object,
+                               parse_constant=_reject_constant)
+    except (ValueError, RecursionError):
+        return False
+    properties = schema["properties"]
+    return (isinstance(arguments, dict) and set(schema["required"]) <= arguments.keys()
+            and all(key in properties and _matches_type(value, properties[key]) for key, value in arguments.items()))
 
 
 _MAX_TOTAL_TOKENS = 40000
@@ -251,13 +269,15 @@ def run_tool_loop(
         "search_catalog", "get_table_detail", "get_metric_detail", "lookup_field_values", "find_join_paths",
         "resolve_time_expr", "search_policy_docs", "dry_run_sql", "submit_answer",
     ])
+    parameter_schemas = {tool["function"]["name"]: tool["function"]["parameters"] for tool in schemas}
     last_sql = last_verification = None
     executed_sql = executed_result = executed_verification = None
     main_steps = retries = 0
+    tool_calls_total = tool_calls_valid = 0
     reviewing = semantic_review_used = False
 
     def review(**evidence):
-        nonlocal semantic_review_used
+        nonlocal semantic_review_used, tool_calls_total
         if semantic_review_used or not budget.available():
             return {}
         semantic_review_used = True
@@ -269,6 +289,8 @@ def run_tool_loop(
             )},
             {"role": "user", "content": dump_json(evidence)},
         ], max_tokens=450, thinking_mode="disabled", response_format={"type": "json_object"})
+        _, supplied = _calls(response)
+        tool_calls_total += supplied
         return parse_json(response.get("content"))
 
     submission = None
@@ -335,7 +357,8 @@ def run_tool_loop(
             break
 
         content = response.get("content") or ""
-        calls = _calls(response)
+        calls, supplied = _calls(response)
+        tool_calls_total += supplied
         assistant = {"role": "assistant", "content": content}
         if calls:
             assistant["tool_calls"] = calls
@@ -344,7 +367,7 @@ def run_tool_loop(
             assistant["reasoning_content"] = reasoning
         messages.append(assistant)
         submitted_this_turn = False
-        for call in calls:
+        for index, call in enumerate(calls, 1):
             function = call["function"]
             name = function["name"]
             previous_verification = last_verification
@@ -352,13 +375,13 @@ def run_tool_loop(
             if name == "submit_answer" and submitted_this_turn:
                 toolbox.verifier_callback = None
             tool_result, valid = toolbox.execute_tool_call(name, function["arguments"])
+            tool_calls_valid += int(valid)
             toolbox.verifier_callback = submit
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": dump_json(tool_result)})
             if tool_result.get("error_code") == "SECURITY_BLOCKED":
                 submission = rejected_result(catalog, as_of, execution_verification(
                     SecurityViolationError(tool_result.get("message") or tool_result.get("error") or "SQL 未通过访问校验")
                 ))
-                break
             if submission and submission["status"] == "rejected":
                 break
             if name == "submit_answer" and valid and last_verification is not previous_verification:
@@ -367,6 +390,10 @@ def run_tool_loop(
                 last_sql = toolbox.tool_trace[-1]["arguments"]["sql"]
             if monotonic() >= budget.deadline:
                 break
+        else:
+            index = len(calls)
+        tool_calls_valid += sum(_unexecuted_call_is_valid(call["function"], parameter_schemas)
+                                for call in calls[index:])
         if not calls and (sql := extract_sql(content)):
             submit(sql=sql)
             submitted_this_turn = True
@@ -403,4 +430,5 @@ def run_tool_loop(
         "last_runnable_result": runnable_result,
         "last_verification": last_verification, "tool_trace": toolbox.tool_trace,
         "llm_calls": budget.call_count, "total_tokens": budget.tokens, "verify_retries": retries,
+        "tool_calls_total": tool_calls_total, "tool_calls_valid": tool_calls_valid,
     }

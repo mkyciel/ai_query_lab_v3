@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>借贷 AI 问数 · v3 业务工作台</title>
+  <title>AI 问数 · v3 业务工作台</title>
   <link rel="stylesheet" href="/app.css">
   <script defer src="/trace_inspector.js"></script>
   <script defer src="/metadata_editor.js"></script>
@@ -15,7 +15,7 @@
       <div class="brand">
         <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
         <div>
-          <h1>借贷 AI 问数 <span>· v3 业务工作台</span></h1>
+          <h1>AI 问数 <span>· v3 业务工作台</span></h1>
           <p>统一语义目录 · 确定性直算 · 交付前核对</p>
         </div>
       </div>
@@ -96,14 +96,26 @@
           <div id="blind-summary"></div><div id="blind-detail-list" class="stack"></div>
         </section>
         <section class="card">
-          <h3>干扰表抗干扰测试</h3>
-          <p class="muted">上传含有 <code>tables</code> 对象的 JSON，对照公开开发集计算选表召回率变化。</p>
+          <div class="section-head"><h3>干扰表抗干扰测试</h3><span id="distractor-e2e-state" class="badge neutral">暂无任务</span></div>
+          <p class="muted">上传含有 <code>tables</code> 对象的 JSON，使用公开开发集比较干扰前后的检索和答题结果。</p>
           <form id="distractor-form" class="toolbar">
             <label>干扰目录<input id="distractor-file" type="file" accept=".json,application/json" required></label>
             <label>范围<select id="distractor-scope"><option value="phase1">阶段 1</option><option value="all">全量目录</option></select></label>
-            <button class="primary" type="submit">测算召回变化</button>
+            <label class="distractor-baseline"><input id="distractor-rerun-baseline" type="checkbox">同步重跑基准</label>
+            <button class="primary" type="submit">快速测算选表召回</button>
+            <button id="distractor-e2e-start" type="button">运行端到端干扰测试（临时库建空表）</button>
           </form>
           <div id="distractor-result" class="stack" aria-live="polite"></div>
+          <div class="progress-line">
+            <progress id="distractor-e2e-progress" max="1" value="0" aria-label="端到端干扰测试进度"></progress>
+            <span id="distractor-e2e-count">0 / 0</span>
+          </div>
+          <div class="actions">
+            <button id="distractor-e2e-cancel" type="button" disabled>取消任务</button>
+            <button id="distractor-e2e-clear" type="button" disabled>清除任务</button>
+          </div>
+          <p id="distractor-e2e-message" class="feedback" role="status"></p>
+          <div id="distractor-e2e-result" class="stack"></div>
         </section>
       </div>
     </section>

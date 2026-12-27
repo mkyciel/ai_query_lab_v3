@@ -563,11 +563,10 @@
           "default": null,
           "business_name": "产品的显示名称",
           "short_aliases": [
-            "显示名称",
-            "名称"
+            "显示名称"
           ],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "name_source": "auto_extracted",
+          "review_status": "pending_review",
           "review_priority": 0.0,
           "semantic_role": "history_attr",
           "status": "active",
@@ -722,11 +721,10 @@
           "default": null,
           "business_name": "配置的最低借款金额",
           "short_aliases": [
-            "最低借款金额",
-            "金额"
+            "最低借款金额"
           ],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "name_source": "auto_extracted",
+          "review_status": "pending_review",
           "review_priority": 0.0,
           "semantic_role": "measure",
           "status": "active",
@@ -750,11 +748,10 @@
           "default": null,
           "business_name": "配置的最高借款金额",
           "short_aliases": [
-            "最高借款金额",
-            "金额"
+            "最高借款金额"
           ],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "name_source": "auto_extracted",
+          "review_status": "pending_review",
           "review_priority": 0.0,
           "semantic_role": "measure",
           "status": "active",
@@ -931,9 +928,11 @@
           "primary_key": 0,
           "default": null,
           "business_name": "产品币种",
-          "short_aliases": [],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "short_aliases": [
+            "产品币种"
+          ],
+          "name_source": "auto_extracted",
+          "review_status": "pending_review",
           "review_priority": 0.0,
           "semantic_role": "history_attr",
           "status": "active",
@@ -982,11 +981,10 @@
           "default": null,
           "business_name": "服务费中先行从放款扣除的比例",
           "short_aliases": [
-            "服务费中先行从放款扣除的比例",
-            "比例"
+            "服务费中先行从放款扣除的比例"
           ],
           "name_source": "auto_extracted",
-          "review_status": "approved",
+          "review_status": "pending_review",
           "review_priority": 18.0,
           "semantic_role": "measure",
           "status": "active",
@@ -2103,11 +2101,10 @@
           "short_aliases": [
             "进入催收队列的日期",
             "正式进入催收队列的日期",
-            "进入催收队列",
-            "日期"
+            "进入催收队列"
           ],
           "name_source": "auto_extracted",
-          "review_status": "approved",
+          "review_status": "pending_review",
           "review_priority": 12.0,
           "semantic_role": "time",
           "status": "active",
@@ -2270,9 +2267,11 @@
           "primary_key": 0,
           "default": null,
           "business_name": "催收方式",
-          "short_aliases": [],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "short_aliases": [
+            "催收方式"
+          ],
+          "name_source": "auto_extracted",
+          "review_status": "pending_review",
           "review_priority": 0.0,
           "semantic_role": "dimension",
           "status": "active",
@@ -2433,10 +2432,10 @@
           "default": null,
           "business_name": "该案截至观测日实收本金",
           "short_aliases": [
-            "该案截至观测日实收本金"
+            "实收本金"
           ],
           "name_source": "auto_extracted",
-          "review_status": "approved",
+          "review_status": "pending_review",
           "review_priority": 12.0,
           "semantic_role": "measure",
           "status": "active",
@@ -2487,10 +2486,11 @@
           "default": null,
           "business_name": "发生实际催回的日期",
           "short_aliases": [
-            "日期"
+            "催回的日期",
+            "催回日期"
           ],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "name_source": "auto_extracted",
+          "review_status": "pending_review",
           "review_priority": 0.0,
           "semantic_role": "time",
           "status": "active",
@@ -3104,11 +3104,10 @@
           "default": null,
           "business_name": "申请的产品类别",
           "short_aliases": [
-            "产品类别",
-            "类别"
+            "产品类别"
           ],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "name_source": "auto_extracted",
+          "review_status": "pending_review",
           "review_priority": 0.0,
           "semantic_role": "dimension",
           "status": "active",
@@ -3593,9 +3592,11 @@
           "primary_key": 0,
           "default": null,
           "business_name": "审批方式",
-          "short_aliases": [],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "short_aliases": [
+            "审批方式"
+          ],
+          "name_source": "auto_extracted",
+          "review_status": "pending_review",
           "review_priority": 0.0,
           "semantic_role": "dimension",
           "status": "active",
@@ -4420,11 +4421,10 @@
           "short_aliases": [
             "该笔借款采用的定价配置编号",
             "该笔借款采用的定价配置",
-            "定价配置编号",
-            "编号"
+            "定价配置编号"
           ],
           "name_source": "auto_extracted",
-          "review_status": "approved",
+          "review_status": "pending_review",
           "review_priority": 16.0,
           "semantic_role": "dimension",
           "status": "active",
@@ -4449,12 +4449,10 @@
           "business_name": "提交借款申请的业务时间",
           "short_aliases": [
             "提交借款申请的业务时间",
-            "提交借款申请的业务",
-            "业务时间",
-            "时间"
+            "提交借款申请的业务"
           ],
           "name_source": "auto_extracted",
-          "review_status": "approved",
+          "review_status": "pending_review",
           "review_priority": 12.0,
           "semantic_role": "time",
           "status": "active",
@@ -4649,11 +4647,10 @@
           "default": null,
           "business_name": "成功放款的业务时间",
           "short_aliases": [
-            "业务时间",
-            "时间"
+            "成功放款业务时间"
           ],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "name_source": "auto_extracted",
+          "review_status": "pending_review",
           "review_priority": 0.0,
           "semantic_role": "time",
           "status": "active",
@@ -4796,11 +4793,10 @@
           "business_name": "划款交易的实际净到账金额",
           "short_aliases": [
             "划款交易的实际净到账金额",
-            "实际净到账金额",
-            "金额"
+            "实际净到账金额"
           ],
           "name_source": "auto_extracted",
-          "review_status": "approved",
+          "review_status": "pending_review",
           "review_priority": 14.0,
           "semantic_role": "measure",
           "status": "active",
@@ -5103,11 +5099,10 @@
           "business_name": "账务登记进入数仓的时间",
           "short_aliases": [
             "账务登记进入数仓的时间",
-            "账务登记进入数仓",
-            "时间"
+            "账务登记进入数仓"
           ],
           "name_source": "auto_extracted",
-          "review_status": "approved",
+          "review_status": "pending_review",
           "review_priority": 12.0,
           "semantic_role": "time",
           "status": "active",
@@ -5133,11 +5128,10 @@
           "default": null,
           "business_name": "登记的放款或暂记金额",
           "short_aliases": [
-            "放款或暂记金额",
-            "金额"
+            "放款或暂记金额"
           ],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "name_source": "auto_extracted",
+          "review_status": "pending_review",
           "review_priority": 0.0,
           "semantic_role": "measure",
           "status": "active",
@@ -5162,12 +5156,10 @@
           "business_name": "借款取消的业务发生时间",
           "short_aliases": [
             "借款取消的业务发生时间",
-            "借款取消的业务发生",
-            "业务发生时间",
-            "时间"
+            "借款取消的业务发生"
           ],
           "name_source": "auto_extracted",
-          "review_status": "approved",
+          "review_status": "pending_review",
           "review_priority": 12.0,
           "semantic_role": "time",
           "status": "active",
@@ -7142,10 +7134,11 @@
           "default": null,
           "business_name": "发生部分还款的日期",
           "short_aliases": [
-            "日期"
+            "部分还款的日期",
+            "部分还款日期"
           ],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "name_source": "auto_extracted",
+          "review_status": "pending_review",
           "review_priority": 0.0,
           "semantic_role": "time",
           "status": "active",
@@ -7698,9 +7691,11 @@
           "primary_key": 0,
           "default": null,
           "business_name": "正式注册时间",
-          "short_aliases": [],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "short_aliases": [
+            "注册时间"
+          ],
+          "name_source": "auto_extracted",
+          "review_status": "pending_review",
           "review_priority": 0.0,
           "semantic_role": "time",
           "status": "active",
@@ -7753,9 +7748,11 @@
           "primary_key": 0,
           "default": null,
           "business_name": "用户年龄",
-          "short_aliases": [],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "short_aliases": [
+            "用户年龄"
+          ],
+          "name_source": "auto_extracted",
+          "review_status": "pending_review",
           "review_priority": 0.0,
           "semantic_role": "measure",
           "status": "active",
@@ -7778,9 +7775,11 @@
           "primary_key": 0,
           "default": null,
           "business_name": "当前城市级别",
-          "short_aliases": [],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "short_aliases": [
+            "城市级别"
+          ],
+          "name_source": "auto_extracted",
+          "review_status": "pending_review",
           "review_priority": 0.0,
           "semantic_role": "dimension",
           "status": "active",
@@ -7803,9 +7802,11 @@
           "primary_key": 0,
           "default": null,
           "business_name": "当前所属大区",
-          "short_aliases": [],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "short_aliases": [
+            "大区"
+          ],
+          "name_source": "auto_extracted",
+          "review_status": "pending_review",
           "review_priority": 0.0,
           "semantic_role": "dimension",
           "status": "active",
@@ -7853,9 +7854,11 @@
           "primary_key": 0,
           "default": null,
           "business_name": "当前用户风险级别",
-          "short_aliases": [],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "short_aliases": [
+            "用户风险级别"
+          ],
+          "name_source": "auto_extracted",
+          "review_status": "pending_review",
           "review_priority": 0.0,
           "semantic_role": "dimension",
           "status": "active",
@@ -8119,11 +8122,10 @@
           "default": null,
           "business_name": "注册时的城市编码",
           "short_aliases": [
-            "城市编码",
-            "编码"
+            "城市编码"
           ],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "name_source": "auto_extracted",
+          "review_status": "pending_review",
           "review_priority": 0.0,
           "semantic_role": "dimension",
           "status": "active",
@@ -8148,11 +8150,10 @@
           "business_name": "首次提交授信申请的时间",
           "short_aliases": [
             "首次提交授信申请的时间",
-            "首次提交授信申请",
-            "时间"
+            "首次提交授信申请"
           ],
           "name_source": "auto_extracted",
-          "review_status": "approved",
+          "review_status": "pending_review",
           "review_priority": 12.0,
           "semantic_role": "time",
           "status": "active",
@@ -8178,10 +8179,10 @@
           "default": null,
           "business_name": "首次成功放款的时间",
           "short_aliases": [
-            "时间"
+            "首次成功放款时间"
           ],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "name_source": "auto_extracted",
+          "review_status": "pending_review",
           "review_priority": 0.0,
           "semantic_role": "time",
           "status": "active",
@@ -8353,9 +8354,11 @@
           "primary_key": 0,
           "default": null,
           "business_name": "是否为最新有效版本",
-          "short_aliases": [],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "short_aliases": [
+            "为最新有效版本"
+          ],
+          "name_source": "auto_extracted",
+          "review_status": "pending_review",
           "review_priority": 0.0,
           "semantic_role": "history_attr",
           "status": "active",

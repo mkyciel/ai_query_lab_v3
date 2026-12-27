@@ -176,6 +176,17 @@
       if (data.unverified_reason && lines[0]?.trim() === data.unverified_reason.trim()) lines.shift();
       answer = lines.join("\n");
     }
+    const summary = data.query_conditions_summary;
+    const caliber = data.chosen_caliber_notice;
+    for (const prefix of [summary, caliber]) {
+      if (prefix && (answer === prefix || answer?.startsWith(prefix + "\n"))) {
+        answer = answer.slice(prefix.length).trimStart();
+      }
+    }
+    const conditions = summary || caliber ? el("div", {class: "query-conditions"},
+      el("p", {}, el("strong", {}, "本次查询条件"),
+        summary ? el("span", {}, summary.replace(/^本次查询条件[：:]\s*/, "")) : null),
+      caliber ? el("p", {class: "muted"}, caliber) : null) : null;
     const metrics = (data.metric_summary || []).map(item => el("section", {},
       el("h4", {}, item.name),
       pairs([["定义", item.business_definition], ["单位", item.unit],
@@ -189,6 +200,7 @@
         fallback ? el("div", {class: "notice warn", role: "alert"},
           `答案未核实 · ${data.unverified_reason || "交付前核对未通过，请查看下方核对明细。"}`) : null,
         data.data_cutoff_notice ? el("p", {class: "notice blue"}, data.data_cutoff_notice) : null,
+        conditions,
         answer ? el("p", {class: "answer-text"}, answer) : null,
         choices.length ? el("ul", {}, choices) : null,
         trace.results(data, true),
@@ -459,22 +471,120 @@
 
   $("distractor-form").addEventListener("submit", event => {
     event.preventDefault();
-    busy(event.submitter || $("distractor-form").querySelector("button"), async () => {
+    busy(event.submitter || $("distractor-form").querySelector('button[type="submit"]'), async () => {
       const target = $("distractor-result");
       target.replaceChildren(empty("正在比较干扰前后的选表召回率…"));
       try {
         const catalog = await upload("distractor-file");
         const data = await api("/api/v3/distractor-eval", {tables: catalog?.tables, scope: $("distractor-scope").value});
+        const channels = [["table", "按表检索"], ["field", "按字段检索"], ["metric", "按指标检索"]];
         target.replaceChildren(
           el("div", {class: "actions"}, badge(data.passed ? "达到目标" : "未达到目标", data.passed ? "good" : "warn"),
             el("span", {}, `加入 ${data.distractor_count} 张干扰表 · 召回率下降 ${data.drop_pp.toFixed(2)} 个百分点`)),
-          pairs([["基准召回率", percent(data.baseline_table_recall)], ["加入干扰表后", percent(data.distractor_table_recall)]]),
-          fold("逐题选表对照", table(["题号", "参考表", "基准召回率", "干扰后召回率"],
+          pairs([["基准召回率", percent(data.baseline_table_recall)], ["加入干扰表后", percent(data.distractor_table_recall)],
+            ["单表检索第 1 名为干扰表", `${percent(data.table_only_top1_distractor_rate)}（${data.table_only_top1_distractor_count} 题）`]]),
+          table(["检索方式", "基准召回率", "干扰后召回率"], channels.map(([key, label]) => {
+            const item = data.by_search_channel[key];
+            return [label, percent(item.baseline_table_recall), percent(item.distractor_table_recall)];
+          })),
+          fold("逐题选表对照", table(["题号", "参考表", "基准召回率", "干扰后召回率", "单表检索第 1 名为干扰表"],
             data.per_question_summary.map(item => [item.question_id, item.required_tables.join("、"),
-              percent(item.baseline_table_recall), percent(item.distractor_table_recall)]))));
+              percent(item.baseline_table_recall), percent(item.distractor_table_recall), item.table_only_top1_distractor]))));
       } catch (error) { target.replaceChildren(el("p", {class: "notice bad"}, error.message)); }
     });
   });
+
+  const distractorEndpoint = "/api/v3/distractor-e2e";
+  let distractorState = {};
+  let distractorTimer;
+  let distractorRequest = 0;
+  let distractorPending = false;
+
+  function distractorActive() {
+    return ["running", "cancelling"].includes(distractorState.status);
+  }
+
+  function renderDistractorState(state) {
+    clearTimeout(distractorTimer);
+    distractorState = state;
+    const total = state.total_attempts || 0;
+    const done = state.completed_attempts || 0;
+    const active = distractorActive();
+    const tone = state.status === "failed" ? "bad" : active ? "blue" : "neutral";
+    $("distractor-e2e-state").textContent = state.status_label || "暂无任务";
+    $("distractor-e2e-state").className = `badge ${tone}`;
+    $("distractor-e2e-progress").max = Math.max(1, total);
+    $("distractor-e2e-progress").value = done;
+    $("distractor-e2e-count").textContent = `${done} / ${total}`;
+    $("distractor-e2e-start").disabled = active || distractorPending;
+    $("distractor-e2e-cancel").disabled = state.status !== "running" || distractorPending;
+    $("distractor-e2e-clear").disabled = active || !state.job_id || distractorPending;
+    feedback($("distractor-e2e-message"), state.error || (state.job_id ?
+      (state.baseline_rerun ? "基准使用本次重新测算的结果。" : "基准使用同范围公开报告的结果。") : ""),
+      state.error ? "error" : "");
+    const summary = state.summary;
+    const labels = {
+      answered: "已回答", no_data: "暂无数据", unverified_fallback: "未核实兜底",
+      rejected: "已拒答", clarified: "已澄清", error: "查询失败"
+    };
+    $("distractor-e2e-result").replaceChildren(...(summary ? [
+      el("div", {class: "actions"}, badge(summary.passed ? "通过端到端验收" : "未通过端到端验收",
+        summary.passed ? "good" : "warn")),
+      pairs([["基准数值正确率", percent(summary.baseline_accuracy)],
+        ["干扰后数值正确率", percent(summary.distractor_accuracy)],
+        ["正确率下降（至多 5 个百分点）", `${summary.accuracy_drop_pp.toFixed(2)} 个百分点`],
+        ["已核实答案使用干扰表次数（要求为 0）", summary.verified_distractor_used_count],
+        ["最终 SQL 使用干扰表次数", summary.any_distractor_used_count]]),
+      fold("逐题端到端对照", table(["题号", "数值通过", "状态", "核对徽章", "用到的干扰表"],
+        summary.per_question_summary.map(item => [item.question_id, item.numeric_passed,
+          labels[item.status] || "未记录", item.verification_badge, item.used_distractor_tables.join("、")])), true)
+    ] : []));
+    if (active && !distractorPending) distractorTimer = setTimeout(pollDistractor, 900);
+  }
+
+  async function pollDistractor() {
+    if (distractorPending) return;
+    const request = ++distractorRequest;
+    clearTimeout(distractorTimer);
+    try {
+      const state = await api(`${distractorEndpoint}/status`);
+      if (request === distractorRequest) renderDistractorState(state);
+    } catch (error) {
+      if (request !== distractorRequest) return;
+      feedback($("distractor-e2e-message"), error.message, "error");
+      if (distractorActive()) distractorTimer = setTimeout(pollDistractor, 2500);
+    }
+  }
+
+  async function distractorAction(action, payload) {
+    if (distractorPending) return;
+    distractorPending = true;
+    ++distractorRequest;
+    clearTimeout(distractorTimer);
+    let state = distractorState;
+    let error = null;
+    for (const control of ["start", "cancel", "clear"]) $(`distractor-e2e-${control}`).disabled = true;
+    try {
+      state = await api(`${distractorEndpoint}/${action}`, await payload());
+    } catch (failure) { error = failure; }
+    finally {
+      distractorPending = false;
+      renderDistractorState(state);
+      if (error) feedback($("distractor-e2e-message"), error.message, "error");
+    }
+  }
+
+  $("distractor-e2e-start").addEventListener("click", () => {
+    if (!$("distractor-form").reportValidity()) return;
+    const scope = $("distractor-scope").value;
+    const rerun_baseline = $("distractor-rerun-baseline").checked;
+    distractorAction("start", async () => ({
+      tables: (await upload("distractor-file"))?.tables, scope, rerun_baseline
+    }));
+  });
+  $("distractor-e2e-cancel").addEventListener("click",
+    () => distractorAction("cancel", () => ({job_id: distractorState.job_id})));
+  $("distractor-e2e-clear").addEventListener("click", () => distractorAction("clear", () => ({})));
 
   const stages = new Set();
   let auditRequest = 0;
@@ -517,7 +627,7 @@
   const governance = window.MetadataEditor.mount($("metadata-root"), {api, busy, showDialog});
 
   const tabs = Array.from(document.querySelectorAll("[role=tab]"));
-  const entries = [null, () => { loadReports(); pollBlind(); }, () => governance.open(), loadAudit];
+  const entries = [null, () => { loadReports(); pollBlind(); pollDistractor(); }, () => governance.open(), loadAudit];
 
   function selectTab(index, focus = false) {
     for (const [position, tab] of tabs.entries()) {

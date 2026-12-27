@@ -1,6 +1,7 @@
 """统一语义目录的编辑、只读验证与版本管理。"""
 from __future__ import annotations
 
+import errno
 import fcntl
 import json
 import math
@@ -172,9 +173,18 @@ def _decode(files):
 
 
 @contextmanager
-def catalog_file_lock(catalog_dir):
-    with (catalog_dir / ".catalog_write.lock").open("a+b") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+def catalog_file_lock(catalog_dir, *, read_only=False):
+    path = catalog_dir / ".catalog_write.lock"
+    try:
+        lock = path.open("rb" if read_only and path.exists() else "a+b")
+    except OSError as error:
+        if not read_only or error.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+            raise
+        # _transaction 仍持有进程内同目录共享锁。
+        yield
+        return
+    with lock:
+        fcntl.flock(lock, fcntl.LOCK_SH if read_only else fcntl.LOCK_EX)
         yield
 
 
@@ -187,8 +197,8 @@ class CatalogEditor:
             self._lock = _LOCKS.setdefault(self.catalog_dir, RLock())
 
     @contextmanager
-    def _transaction(self):
-        with self._lock, catalog_file_lock(self.catalog_dir):
+    def _transaction(self, *, read_only=False):
+        with self._lock, catalog_file_lock(self.catalog_dir, read_only=read_only):
             yield
 
     @staticmethod
@@ -329,7 +339,7 @@ class CatalogEditor:
         return files, data
 
     def get_governance_snapshot(self, scope: str | None = None) -> dict:
-        with self._transaction():
+        with self._transaction(read_only=True):
             _, data = self._load()
             _, history = self._history()
             revision = max(history, key=lambda row: row["revision"])
@@ -378,14 +388,19 @@ class CatalogEditor:
             "table": table, "column": column, "patch": patch, "mark_reviewed": mark_reviewed,
         }], single=True)
 
-    def batch_update_fields(self, updates: list[dict]) -> dict:
-        return self._update_fields(updates, single=False)
+    def batch_update_fields(self, updates: list[dict], *, preserve_auto_source=False, expected_revision=None) -> dict:
+        return self._update_fields(updates, single=False, preserve_auto_source=preserve_auto_source,
+                                   expected_revision=expected_revision)
 
-    def _update_fields(self, updates, *, single):
+    def _update_fields(self, updates, *, single, preserve_auto_source=False, expected_revision=None):
         if not isinstance(updates, list) or not updates:
             raise ValueError("字段批量保存至少需要一条修改")
         with self._transaction():
             files, data = self._load()
+            if expected_revision is not None:
+                _, history = self._history()
+                if max(history, key=lambda row: row["revision"])["revision_id"] != expected_revision:
+                    raise ValueError("目录版本已变化，请重新预览短别名修改")
             before, after, name_changes = {}, {}, set()
             for index, update in enumerate(updates, 1):
                 _patch_keys(update, {"table", "column", "patch", "mark_reviewed"}, f"第 {index} 条字段修改")
@@ -396,13 +411,18 @@ class CatalogEditor:
                     raise ValueError(f"批量修改重复指定字段 {qualified}")
                 before[qualified] = _field_view(field)
                 patch = _object(update.get("patch", {}), f"字段 {qualified} 的修改")
-                changes_name = self._apply_field_patch(data, table, column, field, patch, update.get("mark_reviewed", False))
+                changes_name = self._apply_field_patch(
+                    data, table, column, field, patch, update.get("mark_reviewed", False),
+                    preserve_auto_source=preserve_auto_source,
+                )
                 if changes_name:
                     name_changes.add((table, column))
                 after[qualified] = _field_view(field)
             for table, column in sorted(name_changes):
                 fields = _table(data, table)["fields"]
                 terms = _terms(fields[column], "business_name", "short_aliases")
+                if preserve_auto_source:
+                    terms -= _terms(before[f"{table}.{column}"], "business_name", "short_aliases")
                 for other, entry in fields.items():
                     shared = terms & _terms(entry, "business_name", "short_aliases")
                     if other != column and shared:
@@ -410,15 +430,18 @@ class CatalogEditor:
             if single:
                 key = next(iter(before))
                 return self._save(files, data, "entities", "field", key, f"更新字段 {key}", before[key], after[key])
-            return self._save(files, data, "entities", "field_batch", list(before),
-                              f"批量更新 {len(before)} 个字段", before, after)
+            summary = f"清理 {len(before)} 个字段的短别名并提交待审" if preserve_auto_source else f"批量更新 {len(before)} 个字段"
+            return self._save(files, data, "entities", "field_batch", list(before), summary, before, after)
 
     @staticmethod
-    def _apply_field_patch(data, table, column, field, patch, mark_reviewed):
+    def _apply_field_patch(data, table, column, field, patch, mark_reviewed, *, preserve_auto_source: bool = False):
         location = f"字段 {table}.{column}"
         _patch_keys(patch, _FIELD_EDITABLE, location)
         if type(mark_reviewed) is not bool:
             raise ValueError(f"{location}的审核通过标记必须是布尔值")
+        if preserve_auto_source and (field.get("name_source") == "man" "ual" or
+                                     patch.keys() != {"short_aliases"} or mark_reviewed):
+            raise ValueError(f"{location}不可通过自动短别名流程修改")
         updated = {**field, **deepcopy(patch)}
         if updated.get("status") not in ("active", "sensitive", "deprecated"):
             raise ValueError(f"{location}的状态须为 active、sensitive 或 deprecated")
@@ -453,7 +476,9 @@ class CatalogEditor:
         name_keys = {key for key in ("business_name", "short_aliases") if key in patch and patch[key] != field.get(key)}
         if name_keys:
             # 审核与命名状态属于目录协议，其拼写也可能出现在业务码值中。
-            updated["name_source"] = "man" "ual"
+            updated["name_source"] = "auto_extracted" if preserve_auto_source else "man" "ual"
+            if preserve_auto_source:
+                updated["review_status"] = "pending_review"
         if mark_reviewed:
             updated["review_status"] = "approv" "ed"
         for key in _REFERENCE_KEYS:
@@ -647,7 +672,7 @@ class CatalogEditor:
             return self._save(files, data, "entities", "table", table, f"更新表 {table} 的基础说明", before, after)
 
     def preview_metric_sql(self, metric_payload: dict) -> dict:
-        with self._transaction():
+        with self._transaction(read_only=True):
             _, data = self._load()
             _, candidate = self._metric_payload(data, metric_payload)
             return self._preview_metric(data, candidate)
@@ -766,7 +791,7 @@ class CatalogEditor:
     def list_revisions(self, limit: int = 50) -> list[dict]:
         if type(limit) is not int or limit < 0:
             raise ValueError("版本列表上限必须是非负整数")
-        with self._transaction():
+        with self._transaction(read_only=True):
             _, records = self._history()
             return sorted(records, key=lambda row: row["revision"], reverse=True)[:limit]
 
@@ -795,7 +820,7 @@ class CatalogEditor:
 
     def preview_impact(self, target_type: str, target_id: str) -> dict:
         _nonempty(target_id, "影响分析对象编号")
-        with self._transaction():
+        with self._transaction(read_only=True):
             _, data = self._load()
         metrics = {item["metric_id"]: item for item in data["metrics"]["metrics"]}
         relations = data["relations"]["relations"]
