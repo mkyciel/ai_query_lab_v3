@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 from datetime import date, timedelta
+from unicodedata import normalize
 
 if __package__ == "src":
     from .catalog.store import CatalogStore, _grams, _has_term, _text
@@ -11,29 +12,40 @@ if __package__ == "src":
     from .model_config import parse_json
     from .project_paths import DEFAULT_AS_OF
     from .security_policy import effective_sensitive_columns
-    from .time_resolver import normalize_period_bounds, resolve_time_expression
+    from .time_resolver import extract_time_coverage
 else:
     from catalog.store import CatalogStore, _grams, _has_term, _text
     from llm_audit import call_llm_audited
     from model_config import parse_json
     from project_paths import DEFAULT_AS_OF
     from security_policy import effective_sensitive_columns
-    from time_resolver import normalize_period_bounds, resolve_time_expression
+    from time_resolver import extract_time_coverage
 
 
 _OBJECT_LISTS = {
-    "metrics": ("id", "raw_text", "metric_id", "expression_hint", "match"),
+    "metrics": ("id", "raw_text", "metric_id", "expression_hint", "match", "expand_components"),
     "time_conditions": ("raw_text", "time_event", "time_mode", "start", "end_exclusive", "as_of",
                         "data_partial", "applies_to_metrics"),
-    "group_by": ("raw_text", "field", "grain", "point_in_time", "match"),
+    "group_by": ("raw_text", "field", "grain", "point_in_time", "match", "applies_to_metrics"),
     "filters": ("raw_text", "field", "operator", "value", "match", "applies_to_metrics"),
-    "exists_conditions": ("raw_text", "target_table", "join_hint", "predicate", "negated", "applies_to_metrics"),
+    "exists_conditions": ("raw_text", "target_table", "join_hint", "filters", "time_conditions",
+                          "temporal_relation", "negated", "applies_to_metrics"),
     "aggregate_conditions": ("raw_text", "entity_key", "agg_expr", "applies_to_metrics"),
-    "derived_calcs": ("raw_text", "calc_type", "base_metric", "extra_window_needed"),
+    "derived_calcs": ("raw_text", "calc_type", "base_metric", "compare_metric"),
     "ambiguities": ("raw_text", "ambiguity_type", "conflict_group", "candidates"),
 }
 _INTENTS = ("data_query", "hybrid_query", "policy_qa", "clarify_needed", "reject")
 _EXACT = {"exact", "alias"}
+_TIME_GRAINS = {"month", "quarter", "year"}
+_CLAUSE_BREAK = re.compile(r"[，。；？！,;?!\n]")
+_ANALYSIS_TERMS = re.compile(
+    r"每个?[月季年]|按[月季年](?:度)?|按[^，。；？！,;?!]{1,8}(?:月份|季度|年度)|各|分别|哪些|"
+    r"后来|曾经|出现过|进过|"
+    r"前[0-9一二两三四五六七八九十百]+[名个]|排前|最多|最少|"
+    r"至少|不少于|及以上|超过|占比|比重|份额|环比|同比|平均|均值|最大|最小|最高|最低|"
+    r"不为空|剔除|不含|未"
+)
+_DURATION_MODIFIER = re.compile(r"[0-9一二两三四五六七八九十]+个?[年月周天](?:里|内|之内)")
 # 清单契约键与目录内的物理字段重名，这里仅表示清单键。
 _REJECTION_KEY = "reject" + "_reason"
 
@@ -44,12 +56,20 @@ def _checklist(raw=None):
     for section in _OBJECT_LISTS:
         items = raw.get(section)
         result[section] = [dict(item) for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+    for condition in result["exists_conditions"]:
+        for section in ("filters", "time_conditions"):
+            items = condition.get(section)
+            if isinstance(items, list):
+                condition[section] = [dict(item) for item in items if isinstance(item, dict)]
     for dimension in result["group_by"]:
         if dimension.get("point_in_time") is False:
             dimension["point_in_time"] = None
     for section in ("policy_questions", "unmapped_terms"):
         items = raw.get(section)
-        result[section] = [item for item in items if isinstance(item, str) and item.strip()] if isinstance(items, list) else []
+        result[section] = [
+            text for item in items
+            if isinstance(text := (item.get("raw_text") if isinstance(item, dict) else item), str) and text.strip()
+        ] if isinstance(items, list) else []
     for section in ("requested_source", "sort_limit"):
         result[section] = raw.get(section) if isinstance(raw.get(section), dict) else None
     for section in (_REJECTION_KEY, "result_shape"):
@@ -68,7 +88,10 @@ def _term(term, text):
 
 
 def _patterns(rule, key, text):
-    return any(re.search(pattern, text, re.I) for pattern in rule.get(key, ()))
+    patterns = rule.get(key) or ()
+    if isinstance(patterns, str):
+        patterns = (patterns,)
+    return any(re.search(pattern, text, re.I) for pattern in patterns)
 
 
 def _guardrails(catalog):
@@ -165,9 +188,15 @@ def _intake_messages(question, as_of, catalog, scope, guard):
                   policy_questions="制度子问字符串数组", unmapped_terms="未映射实义词字符串数组")
     return [
         {"role": "system", "content": (
-            "你负责从问句提取查询清单。只返回一个 JSON 对象。保留各项原文，未指定的内容用空数组或 null。"
+            "你负责从问句提取查询清单。只返回一个 JSON 对象。每项 raw_text 仅填写对应要求在问句中的连续原文，未指定的内容用空数组或 null。"
             "intent 必须是一个字符串枚举值，从竖线分隔的候选中选择一项，不能用数组。"
-            "物理字段写成表.字段，时间字段仅在问句明确时间事件时填写。同一时间或筛选可用 applies_to_metrics 指向指标 id。"
+            "物理字段写成表.字段。时间字段仅在问句明确时间事件时填写，日期用 YYYY-MM-DD，结束日不含当日。"
+            "同一时间、分组或筛选可用 applies_to_metrics 指向清单内的指标 id。"
+            "条件落在指标主表上填 filters，落在其他表上填 exists_conditions。"
+            "存在性条件用 filters 和 time_conditions 对象数组描述子表筛选与时间，"
+            "与主事件的先后关系用 temporal_relation，取 after_main、before_main、during_main 或 null。"
+            "两个指标之间计算时用 base_metric 和 compare_metric 指向清单指标 id，除法用 ratio，减法用 diff。"
+            "要求分别返回复合指标的分项时将 expand_components 设为 true。"
             "维度粒度用 raw、month、quarter 或 year。point_in_time 在历史时点分组时填写字符串，否则用 null，不能用布尔值。"
             "同一问句包含查数和制度解释时使用 hybrid_query，并将解释子问填入 policy_questions。"
             "区分查询未来已登记计划与预测未来实际结果。制度解释中的概念提及与索取敏感明细属于不同意图。"
@@ -420,37 +449,283 @@ def _clear_mapped_terms(checklist, metrics, fields, tables):
     ]
 
 
-def _dates(checklist, resolved, as_of, question):
-    used = set()
+def _coverage_items(checklist):
+    sections = ("metrics", "time_conditions", "group_by", "filters", "exists_conditions",
+                "aggregate_conditions", "derived_calcs", "sort_limit", "requested_source", "policy_questions")
+    for section in sections:
+        items = checklist.get(section) or []
+        if isinstance(items, dict):
+            items = [items]
+        for item in items:
+            yield item
+            if section == "exists_conditions" and isinstance(item, dict):
+                yield from item.get("filters") or ()
+                yield from item.get("time_conditions") or ()
+
+
+def _coverage_aliases(items, catalog, tables):
+    aliases = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if table_name := item.get("target_table") or item.get("table"):
+            table = tables.get(table_name) or {}
+            aliases.update((table_name, table.get("name"), *table.get("source_aliases", ()),
+                            *table.get("search_aliases", ())))
+        ref = item.get("field") or item.get("time_event") or item.get("entity_key")
+        if not isinstance(ref, str) or "." not in ref:
+            continue
+        table, column = ref.split(".", 1)
+        field = catalog.get_field(table, column)
+        if not field:
+            continue
+        aliases.update(_names(dict(field, table=table), True, time_aliases=True))
+        if item.get("field") and "value" in item:
+            enums = catalog.get_enum_and_cleaning(table, column)["enums"]
+            values = item["value"] if isinstance(item["value"], list) else [item["value"]]
+            for value in values:
+                aliases.add(str(value))
+                entry = enums.get(str(value), {})
+                aliases.update((entry.get("label"), *entry.get("aliases", ())))
+    return {_meaning(alias) for alias in aliases if alias}
+
+
+def _residual_fragments(question, spans):
+    end = 0
+    for left, right in sorted(spans):
+        if end < left:
+            yield question[end:left]
+        end = max(end, right)
+    if end < len(question):
+        yield question[end:]
+
+
+def check_checklist_omissions(
+    question: str, checklist: dict, catalog: CatalogStore, *, scope: str | None = None,
+    as_of: str = DEFAULT_AS_OF,
+) -> dict:
+    """用清单原文区间和可追溯的目录词表识别遗漏的要求。"""
+    return _check_omissions(question, checklist, catalog, scope, extract_time_coverage(question, as_of))
+
+
+def _check_omissions(question, checklist, catalog, scope, time_coverage):
+    items = list(_coverage_items(checklist))
+    spans = [tuple(span) for span in time_coverage["covered_spans"]]
+    for item in items:
+        raw = item.get("raw_text") if isinstance(item, dict) else item
+        if isinstance(raw, str) and raw.strip():
+            spans.extend(match.span() for match in re.finditer(re.escape(raw.strip()), question, re.I))
+    vocabulary = catalog.collect_coverage_vocabulary(scope)
+    tables = {table["table"]: table for table in catalog.list_tables(scope)}
+    metric_ids = {item.get("metric_id") for item in checklist.get("metrics") or ()} - {None}
+    cards = [card for identifier in metric_ids if (card := catalog.get_metric(identifier))]
+    used = {name for card in cards for name in card.get("primary_tables", ())}
+    used.update(item.get("target_table") or item.get("table") for item in items if isinstance(item, dict))
+    covered = _coverage_aliases(items, catalog, tables)
+    if checklist.get("group_by") or len(checklist.get("metrics") or ()) > 1:
+        covered.update(("各", "分别", "哪些"))
+    if any(item.get("temporal_relation") for item in checklist.get("exists_conditions") or ()):
+        covered.add("后来")
+    # 已用来源名称和时间术语交给时间事件识别，避免把动作本身再次当作筛选。
+    table_and_time = {_meaning(term) for term in vocabulary["table_and_time_terms"]}
+    for name in used & tables.keys():
+        table = tables[name]
+        covered.update(_meaning(term) for term in (
+            name, table.get("name"), *table.get("source_aliases", ()),
+        ) if term)
+        for field in _temporal_fields([table]):
+            covered.update(_meaning(term) for term in _names(field, True, time_aliases=True)
+                           if term and _meaning(term) in table_and_time)
+    synonyms = [[_meaning(term) for term in group if term] for group in vocabulary["synonym_groups"]]
+    terms = {_meaning(item["term"]) for item in [*vocabulary["enum_terms"], *vocabulary["dimension_terms"]]}
+    terms.update(term for group in synonyms for term in group)
+    terms = {term for term in terms if len(term) >= 2}
+    # 通用词表会滤掉单字枚举。保留加后缀后出现在问句中的明确取值表达。
+    normalized_question = _meaning(question)
+    short_values = {}
+    for ref, enums in catalog._data["values"]["enums"].items():
+        table, column = ref.split(".", 1)
+        if column not in tables.get(table, {}).get("fields", {}):
+            continue
+        for enum in enums.values():
+            label = enum.get("label") or ""
+            if re.fullmatch(r"[\u4e00-\u9fff]", label) and f"{label}性" in normalized_question:
+                terms.add(f"{label}性")
+                short_values[f"{label}性"] = label
+
+    def covered_term(term):
+        related = {term, short_values.get(term, term)}
+        for group in synonyms:
+            if term in group:
+                related.update(group)
+        return bool(related & covered) or any(
+            catalog.check_term_in_metric_definition(card["metric_id"], word)["covered"]
+            or any(_term(term, name) for name in _names(card))
+            for card in cards for word in related
+        )
+
+    omitted = []
+    for original in _residual_fragments(question, spans):
+        characters = [normalize("NFKC", char).casefold() for char in original]
+        fragment = "".join(characters)
+        offsets = [index for index, chars in enumerate(characters) for _ in chars]
+        matches = [(match.start(), match.end(), match.group()) for match in _ANALYSIS_TERMS.finditer(fragment)]
+        compact = re.sub(r"\s+", "", fragment)
+        # 词表使用目录统一归一方式。保留原文位置供最长命中去重。
+        positions = [index for index, value in enumerate(fragment) if not value.isspace()]
+        for term in terms:
+            pattern = rf"(?<![a-z0-9_]){re.escape(term)}(?![a-z0-9_])" if term.isascii() else re.escape(term)
+            matches.extend((positions[match.start()], positions[match.end() - 1] + 1, term)
+                           for match in re.finditer(pattern, compact))
+        until = -1
+        for left, right, term in sorted(matches, key=lambda hit: (hit[0], -hit[1], hit[2])):
+            if left < until:
+                continue
+            until = right
+            if not covered_term(term):
+                omitted.append(original[offsets[left]:offsets[right - 1] + 1])
+    return {"omitted_terms": list(dict.fromkeys(omitted))}
+
+
+def has_checklist_requirements(checklist):
+    if checklist.get("intake_failed"):
+        return False
+    return any(
+        isinstance(item, dict) and any(isinstance(item.get(key), str) and item[key].strip()
+                                       for key in ("metric_id", "raw_text", "expression_hint"))
+        for item in checklist.get("metrics") or ()
+    ) or any(isinstance(item, str) and item.strip() for item in checklist.get("policy_questions") or ())
+
+
+def checklist_verification_notices(checklist):
+    notices = []
+    if not has_checklist_requirements(checklist):
+        notices.append("入口未生成有效的查询清单，无法核实结果。")
+    if notice := checklist.get("time_conflict_notice"):
+        notices.append(notice)
+    if missing := checklist.get("checklist_incomplete_terms"):
+        notices.append("以下要求没有体现：" + "、".join(missing) + "。")
+    return notices
+
+
+def _iso_day(value):
+    try:
+        day = date.fromisoformat(value)
+    except (ValueError, TypeError):
+        return None
+    return day if day.isoformat() == value else None
+
+
+def _aggregate_duration(raw, aggregates, question):
+    if not _DURATION_MODIFIER.fullmatch(_meaning(raw)):
+        return False
+    candidates = [item for item in aggregates if _term(raw, item.get("raw_text") or "")]
+    if candidates:
+        return True
+    clause = _local_text(raw, question)
+    candidates = [item for item in aggregates if (text := item.get("raw_text")) and text in clause]
+    if len(candidates) != 1 or raw not in clause:
+        return False
+    item = candidates[0]
+    text = item["raw_text"]
+    left = min(clause.index(raw), clause.index(text))
+    right = max(clause.index(raw) + len(raw), clause.index(text) + len(text))
+    item["raw_text"] = clause[left:right]
+    return True
+
+
+def _dates(checklist, coverage, as_of, question=""):
+    resolved, residues = coverage["resolved"], coverage["unrecognized"]
+    nested_times = [time.get("raw_text") or "" for item in checklist.get("exists_conditions") or ()
+                    for time in item.get("time_conditions") or ()]
+    used = {("resolved", index) for index, bound in enumerate(resolved)
+            if any(_term(bound["raw_text"], raw) for raw in nested_times)}
+    used.update(("residue", index) for index, bound in enumerate(residues)
+                if any(_term(bound["raw_text"], raw) for raw in nested_times))
     conditions = []
+    conflicts = []
+    fallback_date = False
+    has_range = any(item["start"] for item in resolved) or any(
+        _iso_day(item.get("start")) and _iso_day(item.get("end_exclusive"))
+        for item in checklist["time_conditions"]
+    )
+    comparison_texts = [item.get("raw_text") or "" for item in checklist["derived_calcs"]
+                        if item.get("calc_type") in {"mom", "yoy"}]
+    comparison_indices = {index for index, bound in enumerate(resolved)
+                          if bound.get("start") and any(_term(bound["raw_text"], text) for text in comparison_texts)}
+    if not any(bound.get("start") for index, bound in enumerate(resolved) if index not in comparison_indices):
+        comparison_indices.clear()
     for item in checklist["time_conditions"]:
         raw = item.get("raw_text") or ""
+        if has_range and _aggregate_duration(raw, checklist["aggregate_conditions"], question):
+            continue
+        start, end = _iso_day(item.get("start")), _iso_day(item.get("end_exclusive"))
+        supplied = bool(item.get("start") or item.get("end_exclusive"))
+        explicit_snapshot = item.get("time_mode") == "as_of_snapshot"
         candidates = [(index, bound) for index, bound in enumerate(resolved)
-                      if _term(bound["raw_text"], raw)]
-        if not candidates and raw:
-            candidates = [(index, bound) for index, bound in enumerate(resolved) if _term(raw, bound["raw_text"])]
+                      if _term(bound["raw_text"], raw) or _term(raw, bound["raw_text"])]
+        residual = [index for index, residue in enumerate(residues)
+                    if _term(raw, residue["raw_text"]) or _term(residue["raw_text"], raw)]
+        if len(candidates) > 1 and len({bound["raw_text"] for _, bound in candidates}) == 1:
+            candidates = [next(((index, bound) for index, bound in candidates
+                                if ("resolved", index) not in used), candidates[0])]
+        # 部分命中时由残留片段接管，避免将半截日期当成完整结果。
+        if residual:
+            candidates = []
+            used.update(("residue", index) for index in residual)
         if not candidates:
-            bounds = normalize_period_bounds(raw, as_of) if _term(raw, question) else None
-            candidates = [(None, bounds)] if bounds else []
-        for index, bounds in candidates:
-            if index is not None:
-                used.add(index)
-            conditions.append({
-                **item, "raw_text": bounds["raw_text"],
-                **{key: bounds[key] for key in ("time_mode", "start", "end_exclusive", "as_of")},
-                "data_partial": bounds["crosses_as_of"],
-            })
-        if not candidates:
-            conditions.append({**item, "time_mode": "range", "start": None, "end_exclusive": None,
-                               "as_of": as_of, "data_partial": False})
+            if explicit_snapshot:
+                observed = _iso_day(item.get("as_of") or as_of)
+                conditions.append({**item, "start": None, "end_exclusive": None,
+                                   "as_of": observed.isoformat() if observed else item.get("as_of")})
+            elif start and end and start < end:
+                fallback_date = True
+                conditions.append({**item, "time_mode": item.get("time_mode") or "range",
+                                   "as_of": as_of, "data_partial": end > date.fromisoformat(as_of) + timedelta(days=1)})
+            else:
+                conditions.append({**item, "time_mode": "range", "start": None, "end_exclusive": None,
+                                   "as_of": as_of, "data_partial": False})
+            continue
+        for index, bound in candidates:
+            used.add(("resolved", index))
+            if index in comparison_indices:
+                continue
+            normalized = _date_condition(item, bound)
+            if bound["time_mode"] == "as_of_snapshot":
+                disagreement = item.get("as_of") and item["as_of"] != as_of
+            elif explicit_snapshot and _iso_day(item.get("as_of")) and bound["start"] == item["as_of"] and (
+                _iso_day(bound["end_exclusive"]) - _iso_day(bound["start"]) == timedelta(days=1)
+            ):
+                normalized.update(time_mode="as_of_snapshot", start=None, end_exclusive=None, as_of=item["as_of"])
+                disagreement = False
+            else:
+                disagreement = supplied and (
+                    (item.get("start"), item.get("end_exclusive")) != (bound["start"], bound["end_exclusive"])
+                )
+                if disagreement:
+                    normalized.update(model_start=item.get("start"), model_end_exclusive=item.get("end_exclusive"))
+            if disagreement:
+                conflicts.append(f"「{bound['raw_text']}」的时间范围存在分歧。")
+            conditions.append(normalized)
     for index, bound in enumerate(resolved):
-        if index not in used:
-            conditions.append({
-                "raw_text": bound["raw_text"], "time_event": None, "applies_to_metrics": None,
-                **{key: bound[key] for key in ("time_mode", "start", "end_exclusive", "as_of")},
-                "data_partial": bound["crosses_as_of"],
-            })
+        if ("resolved", index) not in used and index not in comparison_indices:
+            conditions.append(_date_condition({}, bound))
+    for index, residue in enumerate(residues):
+        if ("residue", index) not in used:
+            conditions.append({"raw_text": residue["raw_text"], "time_mode": "range", "start": None,
+                               "end_exclusive": None, "as_of": as_of, "data_partial": False})
     checklist["time_conditions"] = conditions
+    if fallback_date:
+        checklist["time_from_model"] = True
+    if conflicts:
+        checklist["time_conflict_notice"] = " ".join(dict.fromkeys(conflicts))
+
+
+def _date_condition(item, bound):
+    return {
+        **item, **{key: bound[key] for key in ("raw_text", "span", "time_mode", "start", "end_exclusive", "as_of")},
+        "data_partial": bound["crosses_as_of"],
+    }
 
 
 def execution_checklist(checklist, catalog, question, as_of, *, direct=False):
@@ -476,69 +751,187 @@ def execution_checklist(checklist, catalog, question, as_of, *, direct=False):
     return {**checklist, "time_conditions": conditions}
 
 
+def _applies(metric, condition):
+    applies = condition.get("applies_to_metrics")
+    return not applies or metric.get("id") in applies or metric.get("metric_id") in applies
+
+
+def _temporal_fields(tables):
+    return [field for field in _fields(tables) if field.get("time_role") != "technical"
+            and (field.get("time_role") or field.get("semantic_role") == "time")]
+
+
+def _local_text(raw, question, span=None):
+    if isinstance(span, (list, tuple)) and len(span) == 2:
+        left, right = span
+        start = 0
+        for boundary in _CLAUSE_BREAK.finditer(question):
+            if start <= left <= right <= boundary.start():
+                return question[start:boundary.start()]
+            start = boundary.end()
+        if start <= left <= right:
+            return question[start:]
+    clauses = [part for part in _CLAUSE_BREAK.split(question) if _term(raw, part)]
+    return clauses[0] if len(clauses) == 1 else raw
+
+
+def _without_metric_names(text, metrics):
+    for metric in metrics:
+        for name in sorted(filter(None, _names(metric)), key=len, reverse=True):
+            text = re.sub(re.escape(name), "", text, flags=re.I)
+    return text
+
+
 def _time_events(checklist, question, metric_by_id, tables, catalog):
     available = {table["table"]: table for table in tables}
-    source = checklist.get("requested_source")
+    source = (checklist.get("requested_source") or {}).get("table")
     metrics = checklist["metrics"]
-    for policy_question in checklist["policy_questions"]:
-        question = question.replace(policy_question, "")
     known_tables = catalog._data["tables"]
-    named_tables = [table for table in known_tables.values() if any(
+    question = _without_policy_questions(question, checklist)
+    named_tables = [table["table"] for table in known_tables.values() if any(
         _term(alias, question) for alias in (table.get("name"), *table.get("search_aliases", ()))
     )]
+    involved = {name for metric in metrics if (card := metric_by_id.get(metric["metric_id"]))
+                for name in (*card.get("primary_tables", ()), _main_table(card))}
+    involved.update((item.get("field") or "").rpartition(".")[0]
+                    for section in ("filters", "group_by") for item in checklist[section])
+    involved.update(item.get("target_table") for item in checklist["exists_conditions"])
+    involved.update((item.get("time_event") or "").rpartition(".")[0] for item in checklist["time_conditions"])
+    involved.update([source, *named_tables])
+    candidates_by_table = {name: available.get(name) or known_tables.get(name) for name in involved if name}
+    fields = _temporal_fields([table for table in candidates_by_table.values() if table] or tables)
+    by_field = {_qualified(field): field for field in fields}
     has_metric_conflict = any(item["ambiguity_type"] == "metric_conflict" for item in checklist["ambiguities"])
+    conditions = []
+    ranged = sum(item.get("time_mode") != "as_of_snapshot" for item in checklist["time_conditions"])
     for condition in checklist["time_conditions"]:
-        applies = condition.get("applies_to_metrics")
-        chosen = [metric_by_id[item["metric_id"]] for item in metrics
-                  if item["metric_id"] in metric_by_id and (not applies or item["id"] in applies)]
-        defaults = {metric.get("default_time_field") for metric in chosen} - {None}
+        chosen = [(item, metric_by_id[item["metric_id"]]) for item in metrics
+                  if item["metric_id"] in metric_by_id and _applies(item, condition)]
+        cards = [card for _, card in chosen]
+        defaults = {metric.get("default_time_field") for metric in cards} - {None}
         metric_default = next(iter(defaults)) if len(defaults) == 1 else None
-        hint = condition.get("time_event") or ""
-        table_name = ((source or {}).get("table")
-                      or (metric_default or "").rpartition(".")[0]
-                      or str(hint).rpartition(".")[0])
-        if not table_name and len(named_tables) == 1:
-            table_name = named_tables[0]["table"]
-        table = available.get(table_name) or known_tables.get(table_name)
-        fields = [field for field in _fields([table] if table else tables)
-                  if field.get("time_role") and field["time_role"] != "technical"]
-        # 确定性时间服务负责日期，事件本身仍需与目录和用户原文核对。
+        hint = by_field.get(condition.get("time_event"))
+        table_name = (source or (metric_default or "").rpartition(".")[0]
+                      or (hint or {}).get("table") or (named_tables[0] if len(named_tables) == 1 else None))
+        table = candidates_by_table.get(table_name)
         raw = condition.get("raw_text") or ""
-        local = [part for part in re.split(r"[，。；？！,;?!]", question) if _term(raw, part)]
-        event_text = question if len(checklist["time_conditions"]) == 1 else local[0] if len(local) == 1 else raw
-        for metric in chosen:
-            for name in sorted(_names(metric), key=len, reverse=True):
-                event_text = re.sub(re.escape(name), "", event_text, flags=re.I)
-        matches = _matching(fields, event_text, field=True, time_aliases=True)
-        hinted = next((field for field in fields if _qualified(field) == hint), None)
-        candidates = [field for field in fields if field.get("clarify_candidate")]
-        period_requires_event = (
-            not has_metric_conflict and not matches and _term(raw, question)
-            and condition.get("time_mode") in {"range", "up_to_as_of"}
-            and condition.get("start") and condition.get("end_exclusive")
-        )
-        if len(matches) == 1:
+        local = _local_text(raw, question, condition.get("span")) if not checklist["policy_questions"] else _local_text(raw, question)
+        local_event = _without_metric_names(local, cards)
+        event_text = _without_metric_names(question, cards)
+        matches = _matching(fields, local_event, field=True, time_aliases=True)
+        if not matches and ranged == 1:
+            matches = _matching(fields, event_text, field=True, time_aliases=True)
+        if condition.get("time_mode") == "as_of_snapshot":
+            condition["time_event"] = metric_default or (_qualified(hint) if hint else None)
+        elif hint and (hint in matches or _match_strength(hint, local_event, True, time_aliases=True)
+                       or not matches and _match_strength(hint, local, True, time_aliases=True)):
+            condition["time_event"] = _qualified(hint)
+        elif len(matches) == 1:
             condition["time_event"] = _qualified(matches[0])
-        elif hinted in matches:
-            condition["time_event"] = _qualified(hinted)
-        elif metric_default and not source and not any(field.get("clarify_note") for field in candidates):
-            condition["time_event"] = metric_default
-        elif period_requires_event and table and len(candidates) > 1:
-            checklist["ambiguities"].append({
-                "raw_text": condition.get("raw_text"), "ambiguity_type": "time_field_conflict",
-                "conflict_group": table_name,
-                "candidates": [{"field": _qualified(field), "label": field.get("business_name") or field["column"],
-                                "description": field.get("clarify_note") or field.get("description")}
-                               for field in candidates],
-            })
-            condition["time_event"] = None
-        elif hinted:
-            condition["time_event"] = _qualified(hinted)
-        elif metric_default and metric_default.rpartition(".")[0] == table_name:
-            condition["time_event"] = metric_default
+        elif hint and _match_strength(hint, question, True, time_aliases=True) and not matches:
+            condition["time_event"] = _qualified(hint)
+        elif ranged == 1 and len(defaults) > 1 and not matches and not condition.get("applies_to_metrics"):
+            conditions.extend({**condition, "time_event": card.get("default_time_field"),
+                               "applies_to_metrics": [item["id"]]} for item, card in chosen)
+            continue
         else:
-            default = (table or {}).get("default_time_field")
-            condition["time_event"] = f"{table_name}.{default}" if default else None
+            candidates = [field for field in fields if field["table"] == table_name and field.get("clarify_candidate")]
+            if metric_default and not source and not any(field.get("clarify_note") for field in candidates):
+                condition["time_event"] = metric_default
+            elif (not has_metric_conflict and condition.get("start") and condition.get("end_exclusive")
+                  and len(candidates) > 1):
+                checklist["ambiguities"].append({
+                    "raw_text": raw, "ambiguity_type": "time_field_conflict", "conflict_group": table_name,
+                    "candidates": [{"field": _qualified(field), "label": field.get("business_name") or field["column"],
+                                    "description": field.get("clarify_note") or field.get("description")}
+                                   for field in candidates],
+                })
+                condition["time_event"] = None
+            else:
+                default = (table or {}).get("default_time_field")
+                condition["time_event"] = f"{table_name}.{default}" if default else None
+        conditions.append(condition)
+    checklist["time_conditions"] = conditions
+
+
+def _without_policy_questions(question, checklist):
+    for item in checklist["policy_questions"]:
+        question = question.replace(item, "")
+    return question
+
+
+def _expand_metrics(checklist, metric_by_id):
+    metrics = checklist["metrics"]
+    used_ids = {item["id"] for item in metrics}
+    for item in list(metrics):
+        if item.get("expand_components") is not True:
+            continue
+        card = metric_by_id.get(item.get("metric_id"), {})
+        components = (card.get("numerator_id"), card.get("denominator_id"), *(card.get("depends_on") or ()))
+        added = []
+        for metric_id in dict.fromkeys(components):
+            if metric_id not in metric_by_id or metric_id == item["metric_id"]:
+                continue
+            existing = next((metric for metric in metrics if metric["metric_id"] == metric_id), None)
+            if existing is None:
+                index = len(metrics) + 1
+                while f"m{index}" in used_ids:
+                    index += 1
+                identifier = f"m{index}"
+                used_ids.add(identifier)
+                existing = {"id": identifier, "metric_id": metric_id, "match": "exact"}
+                metrics.append(existing)
+            added.append(existing["id"])
+        for section in ("filters", "group_by", "time_conditions", "exists_conditions", "aggregate_conditions"):
+            for condition in checklist[section]:
+                applies = condition.get("applies_to_metrics")
+                if applies and _applies(item, condition):
+                    condition["applies_to_metrics"] = list(dict.fromkeys([*applies, *added]))
+
+
+def _bind_time_groups(checklist, metric_by_id, fields):
+    groups = []
+    field_by_ref = {_qualified(field): field for field in fields}
+    for item in checklist["group_by"]:
+        if item.get("grain") not in _TIME_GRAINS:
+            groups.append(item)
+            continue
+        field = field_by_ref.get(item.get("field"))
+        if field and _match_strength(field, item.get("raw_text") or "", True, time_aliases=True):
+            groups.append(item)
+            continue
+        bindings = {}
+        for metric in checklist["metrics"]:
+            if not _applies(metric, item):
+                continue
+            default = metric_by_id.get(metric.get("metric_id"), {}).get("default_time_field")
+            events = {condition.get("time_event") for condition in checklist["time_conditions"]
+                      if _applies(metric, condition)} - {None}
+            chosen = next(iter(events)) if len(events) == 1 else default
+            if chosen:
+                bindings.setdefault(chosen, []).append(metric["id"])
+        if len(bindings) > 1:
+            groups.extend({**item, "field": ref, "match": "alias", "applies_to_metrics": ids}
+                          for ref, ids in bindings.items())
+        elif bindings:
+            ref = next(iter(bindings))
+            groups.append({**item, "field": ref, "match": "alias"})
+        else:
+            groups.append(item)
+    checklist["group_by"] = groups
+
+
+def _derived_windows(checklist):
+    for calc in checklist["derived_calcs"]:
+        calc.pop("extra_window_needed", None)
+        kind = calc.get("calc_type")
+        base = calc.get("base_metric")
+        grains = {group.get("grain") for group in checklist["group_by"]
+                  if not group.get("applies_to_metrics") or base in group["applies_to_metrics"]} & _TIME_GRAINS
+        if kind == "yoy":
+            calc["extra_window_needed"] = "prev_1_year"
+        elif kind == "mom" and len(grains) == 1:
+            calc["extra_window_needed"] = "prev_1_" + next(iter(grains))
 
 
 def _semantic_rejection(question, checklist, guard, rules, resolved):
@@ -569,6 +962,12 @@ def _semantic_rejection(question, checklist, guard, rules, resolved):
 
 
 def _route(checklist, metric, fields, catalog, question):
+    if checklist_verification_notices(checklist) or checklist.get("time_from_model"):
+        return "tool_loop", "查询清单或时间范围仍需核对，已转入工具循环。"
+    if any(item.get("time_mode") != "as_of_snapshot"
+           and (not item.get("end_exclusive") or item.get("time_mode") != "up_to_as_of" and not item.get("start"))
+           for item in checklist["time_conditions"]):
+        return "tool_loop", "时间范围缺少可核实的起止日期。"
     if not metric or len(checklist["metrics"]) != 1 or checklist["metrics"][0]["match"] not in _EXACT:
         return "tool_loop", "需要通过目录探索指标口径或组合多个指标。"
     source = checklist["requested_source"]
@@ -588,13 +987,113 @@ def _route(checklist, metric, fields, catalog, question):
     return "direct_metric", "标准指标、数据来源、分组与筛选均符合直算条件。"
 
 
+def _parse_intake(response):
+    raw = parse_json(response.get("content"))
+    if not isinstance(raw, dict):
+        raise ValueError("查询清单必须为 JSON 对象")
+    intent = raw.get("intent")
+    if isinstance(intent, list) and intent:
+        intent = intent[0]
+    if not isinstance(intent, str) or intent not in _INTENTS:
+        raise ValueError("查询清单缺少有效意图")
+    return {**raw, "intent": intent}
+
+
+def _merge_supplement(original, additions):
+    merged = dict(original)
+    for section in (*_OBJECT_LISTS, "policy_questions"):
+        if section == "ambiguities" or not isinstance(additions.get(section), list):
+            continue
+        items = list(original.get(section) or ()) if isinstance(original.get(section), list) else []
+        for item in additions[section]:
+            if isinstance(item, dict):
+                row = next((index for index, existing in enumerate(items) if isinstance(existing, dict)
+                            and item.get("raw_text") and item["raw_text"] == existing.get("raw_text")
+                            and all(not item.get(key) or not existing.get(key) or item[key] == existing[key]
+                                    for key in ("id", "field", "value", "time_event", "applies_to_metrics",
+                                                "target_table", "calc_type"))), None)
+                if row is not None:
+                    items[row] = {**item, **{key: value for key, value in items[row].items() if value is not None}}
+                    continue
+            if item not in items:
+                items.append(item)
+        merged[section] = items
+    for section in ("requested_source", "sort_limit"):
+        if not original.get(section) and isinstance(additions.get(section), dict):
+            merged[section] = additions[section]
+    return merged
+
+
+def _map_checklist(checklist, question, coverage, as_of, catalog, scope, fields, tables, metric_list, metric_by_id):
+    _dates(checklist, coverage, as_of, question)
+    checklist["requested_source"] = _source(question, catalog, scope)
+    model_ambiguities = [item for item in checklist["ambiguities"]
+                         if item.get("ambiguity_type") == "dimension_ambiguous"]
+    checklist["ambiguities"] = []
+    if checklist["intent"] == "policy_qa":
+        return None, model_ambiguities
+    for index, item in enumerate(checklist["metrics"], 1):
+        item["id"] = item.get("id") or f"m{index}"
+        metric, match = _metric_match(item, question, metric_list, catalog)
+        chosen, ambiguity = _conflict(question, item.get("raw_text") or "", metric, metric_list, catalog)
+        if ambiguity:
+            checklist["ambiguities"].append(ambiguity)
+        if chosen and chosen != metric:
+            match = "alias"
+        elif chosen and not ambiguity and match == "inferred" and chosen["metric_id"] == item.get("metric_id"):
+            raw = item.get("raw_text") or ""
+            ranked = catalog.search(raw, types=("metric",), top_k=1, scope=scope)["metrics"]
+            if (ranked and ranked[0]["metric_id"] == chosen["metric_id"]
+                    or len(_shared_bigrams(raw, _names(chosen)[1:])) >= 2):
+                match = "alias"
+        item.update(metric_id=chosen["metric_id"] if chosen else None, match=match)
+    _expand_metrics(checklist, metric_by_id)
+    primary_metric = metric_by_id.get(checklist["metrics"][0]["metric_id"]) if len(checklist["metrics"]) == 1 else None
+    _map_dimensions(checklist, catalog, fields, primary_metric)
+    _time_events(checklist, question, metric_by_id, tables, catalog)
+    _bind_time_groups(checklist, metric_by_id, fields)
+    for condition in checklist["exists_conditions"]:
+        target = condition.get("target_table")
+        subfields = [field for field in fields if field["table"] == target]
+        for item in condition.get("filters") or ():
+            hint = item.get("field")
+            field, match = _field_match(item.get("raw_text") or "", hint, subfields, catalog)
+            if not field:
+                field = next((candidate for candidate in subfields if candidate["column"] == hint), None)
+            if field:
+                item.update(field=_qualified(field), match=match)
+                _enum_value(item, field, catalog)
+        subtable = next((table for table in tables if table["table"] == target), {})
+        for item in condition.get("time_conditions") or ():
+            raw = item.get("raw_text") or ""
+            subcoverage = {key: [bound for bound in coverage[key] if _term(bound["raw_text"], raw)
+                                 or _term(raw, bound["raw_text"])] for key in ("resolved", "unrecognized")}
+            nested = {"time_conditions": [item], "aggregate_conditions": [], "derived_calcs": []}
+            _dates(nested, subcoverage, as_of)
+            for key in ("time_from_model", "time_conflict_notice"):
+                if nested.get(key):
+                    if key == "time_conflict_notice" and checklist.get(key):
+                        checklist[key] += " " + nested[key]
+                    else:
+                        checklist[key] = nested[key]
+            item.update(nested["time_conditions"][0])
+            default = subtable.get("default_time_field")
+            if not item.get("time_event") and default:
+                item["time_event"] = f"{target}.{default}"
+            if item.get("time_event") and "." not in item["time_event"] and target:
+                item["time_event"] = f'{target}.{item["time_event"]}'
+    _derived_windows(checklist)
+    _clear_mapped_terms(checklist, metric_by_id, fields, tables)
+    return primary_metric, model_ambiguities
+
+
 def analyze_and_route(
     question: str, catalog: CatalogStore, *, as_of: str = DEFAULT_AS_OF, scope: str | None = None,
     config: dict | None = None, llm_caller=None,
 ) -> dict:
     guard = _guardrails(catalog)
     rules = guard.get("security_rules", ())
-    resolved = resolve_time_expression(question, as_of)
+    coverage = extract_time_coverage(question, as_of)
     checklist, calls = _checklist(), 0
 
     def result(route, reason, clarification=None, rejection=None):
@@ -606,11 +1105,12 @@ def analyze_and_route(
         return result("reject", "触发目录安全规则。", rejection=security_rejection(catalog, as_of, reason))
 
     if hard_reason := _hard_rejection(question, catalog, guard):
-        _dates(checklist, resolved, as_of, question)
+        _dates(checklist, coverage, as_of, question)
         return reject(hard_reason)
 
     caller = llm_caller or call_llm_audited
     messages = _intake_messages(question, as_of, catalog, scope, guard)
+    raw = None
     for _ in range(2):
         calls += 1
         try:
@@ -619,61 +1119,60 @@ def analyze_and_route(
         except (RuntimeError, OSError, TimeoutError):
             break
         try:
-            raw = parse_json(response.get("content"))
-            if not isinstance(raw, dict):
-                raise ValueError("查询清单必须为 JSON 对象")
-            intent = raw.get("intent")
-            if isinstance(intent, list) and intent:
-                intent = intent[0]
-            if not isinstance(intent, str) or intent not in _INTENTS:
-                raise ValueError("查询清单缺少有效意图")
-            checklist = _checklist({**raw, "intent": intent})
+            raw = _parse_intake(response)
             break
         except (ValueError, TypeError, AttributeError):
             messages.append({"role": "user", "content": "请重新返回一个合法的查询清单 JSON 对象，包含有效意图。"})
 
-    _dates(checklist, resolved, as_of, question)
-    checklist["requested_source"] = _source(question, catalog, scope)
     tables = catalog.list_tables(scope)
     fields = _fields(tables)
     metric_list = catalog.list_metrics(scope)
     metric_by_id = {metric["metric_id"]: metric for metric in metric_list}
-    # 冲突判断只采用可复核的目录证据，避免沿用模型猜测的指标候选。
-    model_ambiguities = [item for item in checklist["ambiguities"]
-                         if item.get("ambiguity_type") == "dimension_ambiguous"]
-    checklist["ambiguities"] = []
-    primary_metric = None
-    if checklist["intent"] != "policy_qa":
-        for index, item in enumerate(checklist["metrics"], 1):
-            item["id"] = item.get("id") or f"m{index}"
-            metric, match = _metric_match(item, question, metric_list, catalog)
-            chosen, ambiguity = _conflict(question, item.get("raw_text") or "", metric, metric_list, catalog)
-            if ambiguity:
-                checklist["ambiguities"].append(ambiguity)
-            if chosen and chosen != metric:
-                match = "alias"
-            elif chosen and not ambiguity and match == "inferred" and chosen["metric_id"] == item.get("metric_id"):
-                raw = item.get("raw_text") or ""
-                ranked = catalog.search(raw, types=("metric",), top_k=1, scope=scope)["metrics"]
-                if (ranked and ranked[0]["metric_id"] == chosen["metric_id"]
-                        or len(_shared_bigrams(raw, _names(chosen)[1:])) >= 2):
-                    match = "alias"
-            item.update(metric_id=chosen["metric_id"] if chosen else None, match=match)
-            if len(checklist["metrics"]) == 1:
-                primary_metric = chosen
-        _time_events(checklist, question, metric_by_id, tables, catalog)
-        _map_dimensions(checklist, catalog, fields, primary_metric)
-        _clear_mapped_terms(checklist, metric_by_id, fields, tables)
 
-    if reason := _semantic_rejection(question, checklist, guard, rules, resolved):
+    def normalize_checklist(payload):
+        normalized = _checklist(payload)
+        primary_metric, model_ambiguities = _map_checklist(
+            normalized, question, coverage, as_of, catalog, scope, fields, tables, metric_list, metric_by_id,
+        )
+        return normalized, primary_metric, model_ambiguities
+
+    checklist, primary_metric, model_ambiguities = normalize_checklist(raw)
+    if raw is None:
+        checklist["intake_failed"] = True
+    if reason := _semantic_rejection(question, checklist, guard, rules, coverage["resolved"]):
+        return reject(reason)
+    if not checklist["ambiguities"] and checklist["intent"] not in {"reject", "clarify_needed", "policy_qa"}:
+        omissions = _check_omissions(question, checklist, catalog, scope, coverage)["omitted_terms"]
+        if omissions and raw is not None:
+            calls += 1
+            supplement = messages + [{"role": "user", "content": dump_json({
+                "操作": "supplement",
+                "要求": "根据问句补充遗漏项。仅返回需要新增或补全的清单字段，保留连续原文和既有指标编号。",
+                "遗漏词": omissions, "现有清单": checklist,
+            })}]
+            try:
+                response = caller("入口判定", question, supplement, config=config, thinking_mode="disabled",
+                                  response_format={"type": "json_object"}, max_tokens=2600)
+                additions = parse_json(response.get("content"))
+                if isinstance(additions, dict):
+                    checklist, primary_metric, model_ambiguities = normalize_checklist(_merge_supplement(raw, additions))
+                    omissions = _check_omissions(question, checklist, catalog, scope, coverage)["omitted_terms"]
+            except (ValueError, TypeError, AttributeError, RuntimeError, OSError, TimeoutError):
+                pass
+        if omissions:
+            checklist["checklist_incomplete_terms"] = omissions
+
+    if reason := _semantic_rejection(question, checklist, guard, rules, coverage["resolved"]):
         return reject(reason)
     if checklist["intent"] == "reject":
         checklist.update({"intent": "data_query", _REJECTION_KEY: None})
+    if checklist["intent"] == "policy_qa" and not checklist["metrics"] and not checklist["policy_questions"]:
+        checklist["policy_questions"] = [question]
     if checklist["intent"] == "policy_qa":
         return result("policy_qa", "问句只涉及制度定义或规则解释。")
     if checklist["intent"] == "clarify_needed" and not checklist["ambiguities"]:
         checklist["ambiguities"] = model_ambiguities
-        if primary_metric and not model_ambiguities:
+        if checklist["metrics"] and not model_ambiguities:
             checklist["intent"] = "data_query"
     if checklist["ambiguities"] or checklist["intent"] == "clarify_needed":
         checklist["intent"] = "clarify_needed"

@@ -23,11 +23,17 @@ class TestCatalogStore(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         directory = Path(temporary.name) / "catalog"
-        shutil.copytree(CATALOG_DIR, directory)
+        revisions = CATALOG_DIR / "revisions"
+        initial = revisions / "rev_0000_init"
+        shutil.copytree(initial, directory)
+        shutil.copytree(initial, directory / "revisions" / initial.name)
+        first = (revisions / "changelog.jsonl").read_bytes().splitlines(keepends=True)[0]
+        (directory / "revisions" / "changelog.jsonl").write_bytes(first)
+        shutil.copy2(CATALOG_DIR / "security_baseline.json", directory)
         return directory
 
     def test_catalog_structure_and_phase1_counts(self):
-        entities = json.loads((CATALOG_DIR / "entities.json").read_text(encoding="utf-8"))
+        entities = json.loads((CATALOG_DIR / "revisions/rev_0000_init/entities.json").read_text(encoding="utf-8"))
         self.assertEqual(entities["revision"], 1)
         self.assertEqual(len(self.store.get_scope_tables()), 7)
         self.assertEqual(len(self.store.get_scope_tables("all")), 20)
@@ -130,7 +136,10 @@ class TestCatalogStore(unittest.TestCase):
             dates = store.get_table_max_dates()
             self.assertEqual(dates["dwd_loan_application"], "2026-12-31")
             self.assertEqual(dates["dwd_repay_schedule"], "2027-01-15")
-            self.assertEqual(dates["dwd_user_risk_level_hist"], "2026-12-31")
+            self.assertIsNone(dates["dwd_user_risk_level_hist"])
+            all_dates = CatalogStore().get_table_max_dates()
+            for table in ("dim_loan_product", "dim_loan_pricing_tier", "dwd_user_city_level_hist"):
+                self.assertIsNone(all_dates[table], table)
             dates["dwd_repay_schedule"] = None
             self.assertEqual(store.get_table_max_dates()["dwd_repay_schedule"], "2027-01-15")
             query.assert_called_once()

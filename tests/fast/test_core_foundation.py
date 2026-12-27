@@ -526,7 +526,7 @@ class TestTimeResolver(unittest.TestCase):
                 self.assert_period(expression, start, end, crosses=crosses)
         for expression in ("截至目前", "截至观测日", "现在"):
             with self.subTest(expression=expression):
-                self.assert_period(expression, "2027-01-15", "2027-01-16", mode="as_of_snapshot")
+                self.assert_period(expression, None, None, mode="as_of_snapshot")
         self.assert_period("今年以来", "2027-01-01", "2027-01-16", mode="up_to_as_of")
 
     def test_future_starts_after_observation_and_custom_as_of(self):

@@ -14,22 +14,54 @@ _DAY = timedelta(days=1)
 _NUMERALS = dict(zip("零一二三四五六七八九", range(10)))
 _NUMERALS.update({"〇": 0, "两": 2})
 _UNITS = {"十": 10, "百": 100, "千": 1000}
-_COUNT = r"[0-9]{1,7}|[零〇一二两三四五六七八九十百千]{1,8}"
-_YEAR = r"(?<![0-9])(?:[0-9]{4}年|今年|去年)"
+_COUNT = r"(?:[0-9]{1,7}|[零〇一二两三四五六七八九十百千]{1,8})"
+_YEAR_OFFSETS = {"今年": 0, "本年": 0, "去年": -1, "前年": -2, "大前年": -3}
+_YEAR = r"(?:[0-9]{4}年|[0-9]{2}年|今年|本年|去年|大前年|前年)"
+_QUARTER = r"(?:Q[0-9]+|(?:第\s*)?[一二三四五六七八九十0-9]+\s*季(?:度)?)"
+# “到期”“到达”“至少”等词中的字不是区间连接符。
+_JOIN = r"(?:到(?!期|达)|至(?!少|多|于|关)|[-~～–—])"
+_WEEK = r"(?:周|星期|礼拜)"
+_RELATIVE_PERIOD = rf"(?:上上?个?月|本月|这个月|上上?个?季度|本季度|这个?季度|上上?个?{_WEEK}|[本这]{_WEEK})"
 _EXPRESSIONS = re.compile(
-    rf"(?P<half>(?P<half_year>{_YEAR})?\s*(?P<half_value>[上下])半年)"
-    rf"|(?P<quarter>(?P<quarter_year>{_YEAR})?\s*(?:Q(?P<quarter_q>[1-4])(?![0-9])"
-    r"|第?\s*(?P<quarter_cn>[一二三四1-4])\s*季(?:度)?))"
-    rf"|(?P<month>(?P<month_year>{_YEAR})\s*(?P<month_number>[0-9]{{1,2}})\s*月"
-    r"|(?<![0-9])(?P<iso_year>[0-9]{4})-(?P<iso_month>[0-9]{2})(?![0-9-]))"
-    r"|(?P<to_date>(?P<to_date_period>今年|本月|这个月|本季度|这季度|本周|这周)"
-    r"\s*(?:以来|截至(?:目前|观测日|现在)))"
-    r"|(?P<year>(?<![0-9])(?P<year_number>[0-9]{4})年\s*(?:全年)?)"
-    rf"|(?P<rolling>(?P<rolling_direction>最近|近|接下来|未来)\s*(?P<count>{_COUNT})\s*(?P<unit>天|个?月))"
+    r"(?P<same_period>去年同期)"
+    rf"|(?P<to_date>(?P<to_date_period>年初|今年|本年|{_RELATIVE_PERIOD})"
+    r"\s*(?:以来|至今|截至(?:目前|观测日|现在)))"
+    r"|(?P<snapshot>(?:截至|截止到)\s*(?:目前|观测日|现在)|到\s*现在|现在|目前)"
+    rf"|(?P<half>(?:(?P<half_year>{_YEAR})\s*)?(?P<half_value>[上下])半年)"
+    rf"|(?P<year_quarter>(?P<quarter_year>{_YEAR}|[0-9]{{4}})\s*(?P<quarter_after>{_QUARTER}))"
+    rf"|(?P<quarter>(?P<quarter_before>{_QUARTER})(?:\s*(?P<quarter_tail>{_YEAR}|[0-9]{{4}})(?![0-9]))?)"
+    rf"|(?P<iso_week>(?P<week_year>{_YEAR})\s*第\s*(?P<week_number>{_COUNT})\s*周)"
+    r"|(?P<iso_date>(?P<iso_year>[0-9]{4})(?P<separator>[-/])[0-9]{1,2}(?![0-9])"
+    r"(?:(?P=separator)[0-9]{1,2}(?![0-9]))?)"
+    rf"|(?P<month>(?:(?P<month_year>{_YEAR})\s*)?(?P<month_number>[0-9]{{1,2}})\s*月(?:份)?"
+    rf"(?:\s*(?:(?P<month_day>[0-9]{{1,2}})\s*(?:[日号]|(?={_JOIN}\s*[0-9]{{1,2}}\s*[日号]))"
+    r"|(?P<month_ten>[上中下])旬))?)"
+    rf"|(?P<short_month>(?:(?P<short_year>{_YEAR})\s*)?(?P<short_number>[0-9]{{1,2}})"
+    rf"(?=\s*{_JOIN}\s*[0-9]{{1,2}}\s*月))"
+    r"|(?P<rolling_year>(?:最近|近|过去)\s*(?P<year_window>半年|一年|1年))"
+    rf"|(?P<rolling>(?P<direction>最近|近|前|过去|接下来|未来)\s*(?P<count>{_COUNT})\s*(?P<unit>天|个?月))"
     r"|(?P<remainder>(?:接下来\s*[/／]\s*剩余|接下来的?|剩余)(?:的)?月份)"
-    r"|(?P<snapshot>截至目前|截至观测日|截至现在|现在)"
-    r"|(?P<relative>上个季度|上季度|本季度|这季度|这个季度|上个月|上月|这个月|本月|上周|本周|这周|去年|今年)",
+    r"|(?P<relative_day>今天|当日|昨天|昨日|前天)"
+    rf"|(?P<relative>{_RELATIVE_PERIOD})"
+    r"|(?P<short_day>[0-9]{1,2})\s*[日号]"
+    rf"|(?P<year>{_YEAR})(?:\s*全年)?",
     re.IGNORECASE,
+)
+_RANGE_JOIN = re.compile(rf"\s*{_JOIN}\s*")
+_SENTENCE_END = re.compile(r"[。！？!?；;\n]")
+_SPACE = re.compile(r"\s*")
+_LEFT_RESIDUE = re.compile(
+    rf"(?:[0-9]+\s*{_JOIN}|[0-9]+|截止到|截至|接下来|未来|过去|最近|去年|明年|后年|同期"
+    r"|[上前近第]|(?<![一看查问算计数列说])下)\s*$"
+)
+_RIGHT_RESIDUE = re.compile(
+    rf"\s*(?:至今|{_JOIN}|[/／]|截至|截止到|同期|以来|之前|之后|"
+    rf"[前后第](?:\s*{_COUNT})?(?:\s*个?(?:工作日|星期|[天周月年日号]))?"
+    rf"|的\s*[前后第]?\s*{_COUNT}\s*个?(?:工作日|星期|[天周月年日号])"
+    rf"|{_COUNT}\s*(?:个?(?:工作日|星期|[天周月年日号季]))|[0-9]+"
+    r"|[上中下]+\s*旬|[明后]年|下个?(?:星期|周)(?:[一二三四五六日天])?"
+    r"|半年|月份|星期|工作日|[日号旬周年月季])"
+    r"|(?:(?<=周)|(?<=星期)|(?<=礼拜))\s*[一二三四五六日天]"
 )
 
 
@@ -55,102 +87,216 @@ def _parse_count(text: str) -> int:
     return total + (digit or 0)
 
 
-def _year(reference: str | None, as_of: date) -> int:
-    if reference in (None, "今年"):
-        return as_of.year
-    if reference == "去年":
-        return as_of.year - 1
-    return int(reference[:-1])
+def _year(reference: str, observed: date) -> int:
+    if reference in _YEAR_OFFSETS:
+        return observed.year + _YEAR_OFFSETS[reference]
+    digits = reference.removesuffix("年")
+    return int(digits) + (2000 if len(digits) == 2 else 0)
 
 
-def _relative_period(phrase: str, as_of: date) -> tuple[date, date]:
-    prior = phrase.startswith(("上", "去"))
-    if phrase.endswith("年"):
-        start = date(as_of.year - int(prior), 1, 1)
+def _relative_period(phrase: str, observed: date) -> tuple[date, date]:
+    prior = len(phrase) - len(phrase.lstrip("上"))
+    if phrase in _YEAR_OFFSETS or phrase == "年初":
+        start = date(observed.year + _YEAR_OFFSETS.get(phrase, 0), 1, 1)
         return start, _shift_month(start, 12)
     if phrase.endswith("季度"):
-        start = date(as_of.year, (as_of.month - 1) // 3 * 3 + 1, 1)
-        if prior:
-            start = _shift_month(start, -3)
+        start = date(observed.year, (observed.month - 1) // 3 * 3 + 1, 1)
+        start = _shift_month(start, -3 * prior)
         return start, _shift_month(start, 3)
     if phrase.endswith("月"):
-        start = _shift_month(as_of.replace(day=1), -int(prior))
+        start = _shift_month(observed.replace(day=1), -prior)
         return start, _shift_month(start, 1)
-    start = as_of - timedelta(days=as_of.weekday() + 7 * int(prior))
+    start = observed - timedelta(days=observed.weekday() + 7 * prior)
     return start, start + timedelta(days=7)
 
 
-def _resolve(match, as_of: date, tomorrow: date) -> tuple[str, date, date]:
+def _calendar_period(match, observed, context_year):
+    """返回公历区间及片段中明确指定的年份。"""
+    reference = (match["half_year"] or match["quarter_year"] or match["quarter_tail"]
+                 or match["week_year"] or match["iso_year"] or match["month_year"]
+                 or match["short_year"] or match["year"])
+    explicit_year = _year(reference, observed) if reference else None
+    year = explicit_year if explicit_year is not None else context_year
+    if match["month"] or match["short_month"]:
+        month = int(match["month_number"] or match["short_number"])
+        if year is None:
+            year = observed.year - int(month > observed.month)
+        if match["month_day"]:
+            start = date(year, month, int(match["month_day"]))
+            return start, start + _DAY, explicit_year
+        if match["month_ten"]:
+            day = {"上": 1, "中": 11, "下": 21}[match["month_ten"]]
+            start = date(year, month, day)
+            end = start + timedelta(days=10) if day < 21 else _shift_month(start.replace(day=1), 1)
+            return start, end, explicit_year
+        start = date(year, month, 1)
+        return start, _shift_month(start, 1), explicit_year
+    year = observed.year if year is None else year
+    if match["iso_date"]:
+        parts = match["iso_date"].split(match["separator"])
+        if len(parts) == 3:
+            start = date(year, int(parts[1]), int(parts[2]))
+            return start, start + _DAY, explicit_year
+        start = date(year, int(parts[1]), 1)
+        return start, _shift_month(start, 1), explicit_year
+    if match["iso_week"]:
+        start = date.fromisocalendar(year, _parse_count(match["week_number"]), 1)
+        return start, start + timedelta(days=7), explicit_year
+    if quarter := match["quarter_after"] or match["quarter_before"]:
+        number = _parse_count(re.sub(r"[Qq第季度\s]", "", quarter))
+        if not 1 <= number <= 4:
+            raise ValueError("季度编号须在 1 至 4 之间")
+        start = date(year, 3 * number - 2, 1)
+        return start, _shift_month(start, 3), explicit_year
     if match["half"]:
-        start = date(_year(match["half_year"], as_of), 1 if match["half_value"] == "上" else 7, 1)
-        return "range", start, _shift_month(start, 6)
-    if match["quarter"]:
-        quarter = int(match["quarter_q"]) if match["quarter_q"] else _parse_count(match["quarter_cn"])
-        start = date(_year(match["quarter_year"], as_of), 3 * quarter - 2, 1)
-        return "range", start, _shift_month(start, 3)
-    if match["month"]:
-        year = int(match["iso_year"]) if match["iso_year"] else _year(match["month_year"], as_of)
-        start = date(year, int(match["iso_month"] or match["month_number"]), 1)
-        return "range", start, _shift_month(start, 1)
+        start = date(year, 1 if match["half_value"] == "上" else 7, 1)
+        return start, _shift_month(start, 6), explicit_year
+    start = date(year, 1, 1)
+    return start, _shift_month(start, 12), explicit_year
+
+
+def _resolve_atom(match, observed, tomorrow, context_year, previous_period):
+    if match["snapshot"]:
+        return "as_of_snapshot", None, None, None
     if match["to_date"]:
-        start, _ = _relative_period(match["to_date_period"], as_of)
-        return "up_to_as_of", start, tomorrow
-    if match["year"]:
-        start = date(int(match["year_number"]), 1, 1)
-        return "range", start, _shift_month(start, 12)
+        start, _ = _relative_period(match["to_date_period"], observed)
+        return "up_to_as_of", start, tomorrow, None
+    if match["same_period"]:
+        if previous_period is None:
+            start = _shift_month(observed.replace(day=1), -12)
+            return "range", start, _shift_month(start, 1), None
+        start, end = previous_period
+        shifted_start = _shift_month(start, -12)
+        if end - start == _DAY:
+            return "range", shifted_start, shifted_start + _DAY, None
+        shifted_end = _shift_month(end, -12) if end.day == 1 else _shift_month(end - _DAY, -12) + _DAY
+        return "range", shifted_start, shifted_end, None
+    if match["relative_day"]:
+        offset = {"今天": 0, "当日": 0, "昨天": 1, "昨日": 1, "前天": 2}[match["relative_day"]]
+        start = observed - timedelta(days=offset)
+        return "range", start, start + _DAY, None
+    if match["relative"]:
+        start, end = _relative_period(match["relative"], observed)
+        return "range", start, end, None
+    if match["rolling_year"]:
+        months = 6 if match["year_window"] == "半年" else 12
+        return "range", _shift_month(observed, -months), tomorrow, None
     if match["rolling"]:
         count = _parse_count(match["count"])
-        if count <= 0:
-            raise ValueError("相对时间的数量必须大于零")
-        future = match["rolling_direction"] in {"接下来", "未来"}
-        if match["unit"] == "天":
-            boundary = tomorrow + timedelta(days=count if future else -count)
-        else:
-            boundary = _shift_month(tomorrow, count if future else -count)
-        return ("range", tomorrow, boundary) if future else ("range", boundary, tomorrow)
+        if count <= 0 or (match["direction"] == "前" and match["unit"] == "天"):
+            raise ValueError("无法确定相对时间区间")
+        future = match["direction"] in {"接下来", "未来"}
+        offset = count if future else -count
+        boundary = (tomorrow + timedelta(days=offset) if match["unit"] == "天"
+                    else _shift_month(tomorrow, offset))
+        return ("range", tomorrow, boundary, None) if future else ("range", boundary, tomorrow, None)
     if match["remainder"]:
-        return "range", tomorrow, date(as_of.year + 1, 1, 1)
-    if match["snapshot"]:
-        return "as_of_snapshot", as_of, tomorrow
-    start, end = _relative_period(match["relative"], as_of)
-    return "range", start, end
+        return "range", tomorrow, date(observed.year + 1, 1, 1), None
+    if match["short_day"]:
+        raise ValueError("单独的日号缺少月份")
+    start, end, explicit_year = _calendar_period(match, observed, context_year)
+    return "range", start, end, explicit_year
 
 
-def resolve_time_expression(text: str, as_of: str = DEFAULT_AS_OF) -> list[dict]:
-    """提取文本中的时间表达，并以观测日换算为公历半开区间。"""
+def _expression_group(text, head_match):
+    """沿连接符读取端点，保留多段连接供残留检查。"""
+    parts = [head_match]
+    while join := _RANGE_JOIN.match(text, parts[-1].end()):
+        if not (next_part := _EXPRESSIONS.match(text, join.end())):
+            break
+        parts.append(next_part)
+    return parts
+
+
+def _residue_span(text, cursor, start, end):
+    while prefix := _LEFT_RESIDUE.search(text, cursor, start):
+        start = prefix.start()
+    while suffix := _RIGHT_RESIDUE.match(text, end):
+        # 避免从日期、相对周期等片段内部继续提取较短的时间表达。
+        following = _EXPRESSIONS.match(text, _SPACE.match(text, end).end())
+        end = suffix.end()
+        if following:
+            end = max(end, _expression_group(text, following)[-1].end())
+    return start, end
+
+
+def _resolve_group(parts, observed, tomorrow, context_year, previous_period):
+    mode, start, end, year = _resolve_atom(parts[0], observed, tomorrow, context_year, previous_period)
+    if len(parts) == 1:
+        return mode, start, end, year
+    if start is None:
+        raise ValueError("缺少区间起始日期")
+    if day := parts[1]["short_day"]:
+        right_start = start.replace(day=int(day))
+        right_end, right_year = right_start + _DAY, None
+    else:
+        _, right_start, right_end, right_year = _resolve_atom(
+            parts[1], observed, tomorrow, start.year, (start, end)
+        )
+    if right_start is None or right_start < start or right_end <= start:
+        raise ValueError("区间结束日期须在起始日期之后")
+    return "range", start, right_end, right_year if right_year is not None else year
+
+
+def _resolved_item(raw, span, mode, start, end, observed, tomorrow):
+    start_iso = start.isoformat() if start is not None else None
+    end_iso = end.isoformat() if end is not None else None
+    observed_iso = observed.isoformat()
+    description = (f"观测日 {observed_iso} 的快照" if mode == "as_of_snapshot"
+                   else f"自 {start_iso}（含）至 {end_iso}（不含）")
+    return {
+        "raw_text": raw, "span": span, "time_mode": mode, "start": start_iso, "end_exclusive": end_iso,
+        "as_of": observed_iso, "is_future": start is not None and start > observed,
+        "crosses_as_of": start is not None and start <= observed and end > tomorrow, "description": description,
+    }
+
+
+def extract_time_coverage(text: str, as_of: str = DEFAULT_AS_OF) -> dict:
+    """按原文位置返回已换算的时间及含有未识别修饰的片段。"""
     try:
         observed = date.fromisoformat(as_of)
         tomorrow = observed + _DAY
     except (ValueError, TypeError, OverflowError):
         raise ValueError("观测日必须是有效且可计算次日的 YYYY-MM-DD 日期") from None
 
-    resolved = []
-    for match in _EXPRESSIONS.finditer(text):
-        raw = match[0].strip()
-        try:
-            mode, start, end = _resolve(match, observed, tomorrow)
-        except (ValueError, OverflowError):
-            continue
-        observed_iso = observed.isoformat()
-        start_iso, end_iso = start.isoformat(), end.isoformat()
-        if mode == "as_of_snapshot":
-            description = f"观测日 {observed_iso} 的快照"
+    resolved, unrecognized = [], []
+    cursor = 0
+    context_year = previous_period = None
+    while head_match := _EXPRESSIONS.search(text, cursor):
+        parts = _expression_group(text, head_match)
+        start = head_match.start()
+        end = parts[-1].end()
+        left, right = _residue_span(text, cursor, start, end)
+        if _SENTENCE_END.search(text, cursor, left):
+            context_year = previous_period = None
+        span = [left, right]
+        raw = text[left:right]
+        if left != start or right != end or len(parts) > 2:
+            unrecognized.append({"raw_text": raw, "span": span, "reason": "时间片段含有未识别的修饰或连接成分"})
         else:
-            description = f"自 {start_iso}（含）至 {end_iso}（不含）"
-        resolved.append({
-            "raw_text": raw,
-            "time_mode": mode,
-            "start": start_iso,
-            "end_exclusive": end_iso,
-            "as_of": observed_iso,
-            "is_future": start > observed,
-            "crosses_as_of": start <= observed and end > tomorrow,
-            "description": description,
-        })
-    return resolved
+            try:
+                mode, begin, finish, explicit_year = _resolve_group(
+                    parts, observed, tomorrow, context_year, previous_period
+                )
+            except (ValueError, OverflowError):
+                unrecognized.append({"raw_text": raw, "span": span, "reason": "日期、时间数量或区间顺序无效"})
+            else:
+                resolved.append(_resolved_item(raw, span, mode, begin, finish, observed, tomorrow))
+                if explicit_year is not None:
+                    context_year = explicit_year
+                if begin is not None and not head_match["same_period"]:
+                    previous_period = begin, finish
+        cursor = right
+    return {"resolved": resolved, "unrecognized": unrecognized, "covered_spans": [item["span"] for item in resolved]}
+
+
+def resolve_time_expression(text: str, as_of: str = DEFAULT_AS_OF) -> list[dict]:
+    """提取文本中可完整识别的时间表达。"""
+    return extract_time_coverage(text, as_of)["resolved"]
 
 
 def normalize_period_bounds(expression: str, as_of: str = DEFAULT_AS_OF) -> dict | None:
-    """将单个时间表达归一化为半开区间。"""
-    resolved = resolve_time_expression(expression, as_of=as_of)
-    return resolved[0] if len(resolved) == 1 else None
+    """将单个可完整识别的时间表达归一化。"""
+    coverage = extract_time_coverage(expression, as_of)
+    resolved = coverage["resolved"]
+    return resolved[0] if len(resolved) == 1 and not coverage["unrecognized"] else None

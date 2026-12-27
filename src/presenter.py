@@ -10,15 +10,17 @@ from sqlglot import exp
 from sqlglot.errors import SqlglotError
 
 if __package__ == "src":
+    from .intake_router import checklist_verification_notices
     from .catalog.store import CatalogStore, _text
     from .project_paths import DEFAULT_AS_OF
     from .security_policy import SQLExecutionError
-    from .verifier import _SQLAnalysis
+    from .verifier import _SQLAnalysis, _uses_aggregate
 else:
+    from intake_router import checklist_verification_notices
     from catalog.store import CatalogStore, _text
     from project_paths import DEFAULT_AS_OF
     from security_policy import SQLExecutionError
-    from verifier import _SQLAnalysis
+    from verifier import _SQLAnalysis, _uses_aggregate
 
 
 _GRAIN_LABEL = {"month": "月份", "quarter": "季度", "year": "年份"}
@@ -53,7 +55,8 @@ def _projections(sql, columns, catalog):
     except (SqlglotError, TypeError, AttributeError):
         return []
     scope = analysis.scopes[-1]
-    return [(_projection_field(analysis, scope, projection), projection)
+    return [(_projection_field(analysis, scope, projection), projection,
+             projection.find(exp.AggFunc) is not None or _uses_aggregate(analysis, scope, projection))
             for projection in analysis.tree.selects]
 
 
@@ -72,13 +75,12 @@ def _column_meta(columns, checklist, metrics, catalog, sql, route, used_tables):
     metric_index = 0
     calc_index = 0
     for index, name in enumerate(columns):
-        ref, projection = projections[index] if projections else (None, None)
+        ref, projection, aggregate = projections[index] if projections else (None, None, False)
         column = _field(catalog, ref)
         if column is None:
             matches = [field for table in used_tables if (field := catalog.get_field(table, str(name)))]
             column = matches[0] if len(matches) == 1 else None
         normalized = _text(name)
-        aggregate = projection is not None and projection.find(exp.AggFunc) is not None
         group = next((item for item in groups if item.get("field") and item["field"] == ref and not aggregate), None)
         if group is None and index < len(groups) and (route == "direct_metric" or not aggregate):
             group = groups[index]
@@ -91,7 +93,7 @@ def _column_meta(columns, checklist, metrics, catalog, sql, route, used_tables):
             _text(item.get("metric_id") or ""), _text(item.get("name") or ""),
         }), None)
         # 默认编译器与模型聚合的测量列按清单顺序对应，原始字段输出优先保留字段名称。
-        plain_field = column and projection and isinstance(projection.unalias(), exp.Column)
+        plain_field = not aggregate and column and projection and isinstance(projection.unalias(), exp.Column)
         if metric is None and metric_index < len(metrics) and (not plain_field or normalized == "val"):
             metric = metrics[metric_index]
         if metric:
@@ -190,6 +192,10 @@ def present_result(query_state: dict, catalog: CatalogStore, *, as_of: str = DEF
     verification = dict(query_state.get("verification") or {})
     sql = query_state.get("sql")
     status = query_state.get("status", "error")
+    notices = checklist_verification_notices(checklist) if sql or status == "error" else []
+    if notices and status in {"answered", "no_data"}:
+        status = "unverified_fallback"
+        verification.update(level="unverified", passed=False)
     fallback = status == "unverified_fallback"
     if not sql and verification.get("level") != "security_blocked" and (
         status in {"clarified", "rejected"} or query_state.get("route") == "policy_qa"
@@ -220,8 +226,17 @@ def present_result(query_state: dict, catalog: CatalogStore, *, as_of: str = DEF
     badge = ("答案未核实" if fallback else "安全拦截" if status == "rejected" else
              "待确认" if status == "clarified" else "已核实" if verification.get("status") == "passed" and sql else None)
     unverified_reason = query_state.get("unverified_reason")
-    if fallback and not answer.startswith("答案未核实"):
+    if fallback:
+        shown_reason = unverified_reason
+        missing_notices = [notice for notice in notices if notice not in (shown_reason or "")]
+        unverified_reason = " ".join(filter(None, [*missing_notices, shown_reason])) or None
+        if answer.startswith("答案未核实"):
+            answer = answer.removeprefix("答案未核实").lstrip("。\n ")
+            if shown_reason and answer.startswith(shown_reason):
+                answer = answer.removeprefix(shown_reason).strip()
         answer = "\n".join(part for part in ("答案未核实", unverified_reason, answer) if part)
+    elif status == "error" and notices:
+        answer = "\n".join([answer, *(notice for notice in notices if notice not in answer)]).strip()
     if execution.get("truncated"):
         answer += f"\n当前展示 {len(rows)} 行，查询结果已截断。"
     if isinstance(query_state.get("policy_citations"), list):

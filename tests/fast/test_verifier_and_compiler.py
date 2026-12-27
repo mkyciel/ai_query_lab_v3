@@ -8,6 +8,7 @@ from catalog.store import CatalogStore
 from db_connector import SQLiteConnector
 from engine.direct_compiler import DirectCompilationError, compile_direct_metric
 from project_paths import EVAL_DIR
+from time_resolver import normalize_period_bounds
 from verifier import verify_before_delivery
 
 
@@ -23,7 +24,7 @@ def _group(field, grain="raw", point=None):
     return {"field": field, "grain": grain, "point_in_time": point}
 
 
-def _checklist(metric=None, **conditions):
+def _checklist(metric="user_reg_cnt", **conditions):
     return {"metrics": [{"id": "m1", "metric_id": metric}] if metric else [], **conditions}
 
 
@@ -37,7 +38,7 @@ class _DatabaseTestCase(unittest.TestCase):
                     if question.get("ground_truth_sql")}
 
     def verify(self, sql, checklist=None, execution=None, **options):
-        return verify_before_delivery(checklist or {}, sql, execution, self.catalog, self.connector, **options)
+        return verify_before_delivery(_checklist() if checklist is None else checklist, sql, execution, self.catalog, self.connector, **options)
 
     def assert_passed(self, result):
         self.assertTrue(result["passed"], result["issues"])
@@ -116,7 +117,7 @@ class DirectCompilerTests(_DatabaseTestCase):
         for question, metric, field, phrase, groups, filters in cases:
             with self.subTest(question=question):
                 period = ({"time_mode": "as_of_snapshot"} if phrase is None else
-                          {"time_mode": "range", "raw_text": phrase})
+                          normalize_period_bounds(phrase))
                 checklist = _checklist(metric, time_conditions=[dict(period, time_event=field)],
                                        group_by=groups, filters=filters)
                 compiled = compile_direct_metric(checklist, self.catalog)
@@ -296,7 +297,9 @@ class VerifierTests(_DatabaseTestCase):
         reviewer.assert_called_once()
         self.assert_rule_failed("V4", result)
 
-        checklist = _checklist(exists_conditions=[{
+        checklist = _checklist("credit_suc_amt", time_conditions=[
+            _time("dwd_credit_application.decision_time", "2026-01-01", "2027-01-01"),
+        ], exists_conditions=[{
             "target_table": "dwd_loan_application", "join_hint": "credit_apply_id",
             "predicate": "loan_status = 'disbursed'", "negated": False,
         }])
@@ -308,7 +311,7 @@ class VerifierTests(_DatabaseTestCase):
     def test_v3_duration_modifier_without_calendar_bounds(self):
         sql = "SELECT COUNT(*) FROM dwd_user_info"
         condition = dict(_time("dwd_user_info.register_time", None, None), raw_text="一年里")
-        self.assert_passed(self.verify(sql, _checklist(time_conditions=[condition])))
+        self.assert_rule_failed("V3", self.verify(sql, _checklist(time_conditions=[condition])), "起止日期")
 
     def test_v5_unmapped_group_uses_catalog_or_reviewed_actual_group(self):
         sql = "SELECT channel, COUNT(*) FROM dwd_user_info GROUP BY 1"
@@ -347,7 +350,9 @@ class VerifierTests(_DatabaseTestCase):
         self.assert_rule_failed("V5", self.verify("""WITH q AS (
             SELECT product_id, COUNT(*) AS total FROM dwd_loan_application GROUP BY 1
         ) SELECT SUM(total) FROM q""", checklist))
-        checklist = _checklist(group_by=[_group("dwd_user_risk_level_hist.risk_level", point="dwd_credit_application.apply_time")])
+        checklist = _checklist("credit_apply_order_cnt", time_conditions=[
+            _time("dwd_credit_application.apply_time", "2026-01-01", "2026-07-01"),
+        ], group_by=[_group("dwd_user_risk_level_hist.risk_level", point="dwd_credit_application.apply_time")])
         sql = self.gold["D18"]
         self.assert_passed(self.verify(sql, checklist))
         self.assert_rule_failed("V5", self.verify(sql.replace("date(c.apply_time) >= h.valid_from", "1 = 1")
@@ -360,7 +365,9 @@ class VerifierTests(_DatabaseTestCase):
         self.assert_rule_failed("V6", self.verify(direct), "一对多")
         staged = template.format("c.approved_amount AS amount_value", loan)
         self.assert_rule_failed("V6", self.verify(f"WITH q AS ({staged}) SELECT SUM(amount_value) FROM q"), "一对多")
-        self.assert_passed(self.verify(self.gold["D23"]))
+        self.assert_passed(self.verify(self.gold["D23"], _checklist("credit_suc_amt", time_conditions=[
+            _time("dwd_credit_application.decision_time", "2026-01-01", "2027-01-01"),
+        ])))
         self.assert_passed(self.verify(template.format("COUNT(DISTINCT c.credit_apply_id)", loan)))
         self.assert_passed(self.verify(template.format("SUM(c.approved_amount)",
                                                       f"(SELECT credit_apply_id, COUNT(*) FROM {loan} GROUP BY 1)")))
@@ -368,7 +375,8 @@ class VerifierTests(_DatabaseTestCase):
 
     def test_v7_cleaning_and_result_shape(self):
         checklist = _checklist(filters=[_filter("dwd_user_info.gender", "male")])
-        self.assert_passed(self.verify(self.gold["D11"], checklist))
+        dated = {**checklist, "time_conditions": [_time("dwd_user_info.register_time", "2026-01-01", "2027-01-01")]}
+        self.assert_passed(self.verify(self.gold["D11"], dated))
         equivalent = "SELECT COUNT(*) FROM dwd_user_info WHERE gender IN ('male', 'Male', '男')"
         self.assert_passed(self.verify(equivalent, checklist))
         dirty = "SELECT COUNT(*) FROM dwd_user_info WHERE gender = 'male'"

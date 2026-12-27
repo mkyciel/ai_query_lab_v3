@@ -148,8 +148,9 @@ def _run_data(state, catalog, connector, context, as_of, config, thinking_mode, 
         thinking_mode=thinking_mode, context=context, llm_caller=caller,
         soft_timeout_sec=min(25, max(0, deadline - monotonic())),
     )
+    status_labels = {"rejected": "安全拦截", "unverified_fallback": "结果未核实"}
     state.trace("tool_loop", "模型工具循环", "转兜底" if loop["needs_fallback"] else
-                "安全拦截" if loop["status"] == "rejected" else "通过",
+                status_labels.get(loop["status"], "通过"),
                 verify_retries=loop.get("verify_retries", 0), llm_calls=loop.get("llm_calls", 0),
                 total_tokens=loop.get("total_tokens", 0), verification=loop.get("last_verification"))
     if not loop["needs_fallback"]:
@@ -160,6 +161,9 @@ def _run_data(state, catalog, connector, context, as_of, config, thinking_mode, 
         last_verification=loop["last_verification"], shadow_compare=shadow_fallback,
         timeout_sec=min(8, max(0, deadline - monotonic())), llm_caller=caller,
     )
+    if result["status"] == "unverified_fallback":
+        notices = intake_router.checklist_verification_notices(state.checklist)
+        result["unverified_reason"] = " ".join(dict.fromkeys(filter(None, [*notices, result.get("unverified_reason")])))
     state.trace("fallback", "未核实结果兜底", "安全拦截" if result["status"] == "rejected" else
                 "已返回试跑结果" if result["status"] == "unverified_fallback" else "无可用结果",
                 reason=result.get("unverified_reason"))

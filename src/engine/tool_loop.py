@@ -16,7 +16,7 @@ from sqlglot.optimizer.scope import traverse_scope
 if __package__ == "src.engine":
     from ..catalog.store import CatalogStore
     from ..db_connector import QueryContext, QueryTimeoutError, SQLiteConnector
-    from ..intake_router import dump_json, security_rejection
+    from ..intake_router import checklist_verification_notices, dump_json, security_rejection
     from ..llm_audit import call_llm_audited, cancel_chat_requests_on
     from ..model_config import load_config, parse_json
     from ..project_paths import DEFAULT_AS_OF
@@ -27,7 +27,7 @@ if __package__ == "src.engine":
 else:
     from catalog.store import CatalogStore
     from db_connector import QueryContext, QueryTimeoutError, SQLiteConnector
-    from intake_router import dump_json, security_rejection
+    from intake_router import checklist_verification_notices, dump_json, security_rejection
     from llm_audit import call_llm_audited, cancel_chat_requests_on
     from model_config import load_config, parse_json
     from project_paths import DEFAULT_AS_OF
@@ -219,6 +219,8 @@ def _initial_messages(question, checklist, as_of):
             "你负责按查询清单完成取数。先查目录，再根据范围内的真实表和字段生成 SQLite SQL。"
             + SQL_GUIDANCE
             + "相互独立的工具调用可在同一轮并行发起，例如同时为两张表分别调用 get_table_detail，并调用 find_join_paths。"
+            "快照条件（截至观测日/现在）表示取观测日当前全量存量状态，不需要对业务日期列加日期范围过滤。"
+            "历史快照必须遵循指标卡配置，仍需保留清单中另行提出的日期区间。"
             "SQL 直接使用目录中查到的真实枚举码值，禁止猜测英文状态码。"
             "表详情没有给出所需枚举取值时，先调用 lookup_field_values 核实。"
             "拿齐表结构、关联与枚举后，直接编写满足查询要求的完整 SQL，"
@@ -277,7 +279,7 @@ def run_tool_loop(
             as_of=as_of, semantic_reviewer=semantic_reviewer,
         )
         source = (checklist.get("requested_source") or {}).get("table")
-        if verification.get("passed") and source and source not in verification.get("used_tables", ()):
+        if verification["level"] in {"passed", "passed_with_notes", "unverified"} and source and source not in verification.get("used_tables", ()):
             required = VerificationResult(used_tables=verification.get("used_tables", []),
                                           used_fields=verification.get("used_fields", []))
             required.add("V2", f"SQL 未使用指定的数据来源「{source}」，请按该来源重写查询。")
@@ -289,11 +291,14 @@ def run_tool_loop(
         last_verification = verification
         if verification["level"] == "security_blocked":
             submission = rejected_result(catalog, as_of, verification)
-        elif verification["passed"]:
+        elif verification["passed"] or verification["level"] == "unverified":
+            unverified = verification["level"] == "unverified"
             doc_ids = {item["doc_id"] for item in catalog._data["chunks"]}
-            submission = {"status": "no_data" if verification.get("is_empty_no_data") else "answered",
+            submission = {"status": ("unverified_fallback" if unverified else
+                                     "no_data" if verification.get("is_empty_no_data") else "answered"),
                           "sql": sql, "execution_result": execution, "verification": verification,
-                          "answer_text": explanation,
+                          "answer_text": explanation if not unverified else "",
+                          "unverified_reason": " ".join(checklist_verification_notices(checklist)) or None,
                           "policy_citations": [item for item in policy_citations if item in doc_ids],
                           "needs_fallback": False}
 

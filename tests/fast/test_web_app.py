@@ -38,7 +38,13 @@ class WebAppTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.directory = Path(temp.name)
         self.catalog = self.directory / "catalog"
-        shutil.copytree(CATALOG_DIR, self.catalog)
+        revisions = CATALOG_DIR / "revisions"
+        initial = revisions / "rev_0000_init"
+        shutil.copytree(initial, self.catalog)
+        shutil.copytree(initial, self.catalog / "revisions" / initial.name)
+        first = (revisions / "changelog.jsonl").read_bytes().splitlines(keepends=True)[0]
+        (self.catalog / "revisions" / "changelog.jsonl").write_bytes(first)
+        shutil.copy2(CATALOG_DIR / "security_baseline.json", self.catalog)
         self.editor = CatalogEditor(self.catalog, SQLiteConnector(self.db))
         self.runs = self.directory / "runs"
         self.runs.mkdir()

@@ -66,7 +66,7 @@ class PipelineTests(unittest.TestCase):
         result, caller = self.run_question(
             "2026年第二季度注册了多少用户？",
             _intake(metrics=[_metric("注册用户数", "user_reg_cnt")],
-                    time_conditions=[{"raw_text": "2026年第二季度", "start": "2000-01-01"}]),
+                    time_conditions=[{"raw_text": "2026年第二季度", "start": "2026-04-01", "end_exclusive": "2026-07-01"}]),
         )
         expected = self.connector.execute_readonly(
             _REGISTER_COUNT + " WHERE register_time >= '2026-04-01' AND register_time < '2026-07-01'"
@@ -154,7 +154,8 @@ class PipelineTests(unittest.TestCase):
         sql = "SELECT DISTINCT register_time FROM dwd_user_info ORDER BY 1 LIMIT 25"
         expected = self.connector.execute_readonly(sql)["rows"]
         self.assertEqual(len(expected), 25)
-        for intake, status in ((_intake(), "answered"), (self._term_intake(), "unverified_fallback")):
+        record = _intake(metrics=[_metric("登记时间", None)])
+        for intake, status in ((record, "answered"), (_intake(), "unverified_fallback")):
             with self.subTest(status=status):
                 result, _ = self.run_question("查询登记时间。", intake,
                                               _response(calls=[_tool("dry_run_sql", sql)]), *[_response()] * 6)
@@ -168,7 +169,8 @@ class PipelineTests(unittest.TestCase):
         for response in responses:
             response["usage"] = {"total_tokens": 5000}
         caller = Mock(side_effect=responses)
-        result = pipeline.tool_loop.run_tool_loop("查询登记总数。", {}, self.catalog, self.connector,
+        result = pipeline.tool_loop.run_tool_loop("查询登记总数。", {"metrics": [_metric("登记总数", "user_reg_cnt")]},
+                                                  self.catalog, self.connector,
                                                   thinking_mode="enabled", llm_caller=caller)
         self.assertEqual(caller.call_count, 7)
         self.assertEqual(result["status"], "answered")
@@ -356,6 +358,7 @@ class PipelineTests(unittest.TestCase):
 
     def test_verifier_checks_natural_language_semijoins_and_unmapped_filters(self):
         checklist = {
+            "metrics": [_metric("授信申请量", "credit_apply_order_cnt")],
             "exists_conditions": [{"target_table": "dwd_loan_application", "join_hint": "credit_apply_id",
                                    "predicate": "后来已放款"}],
             "filters": [{"field": None, "raw_text": "审批通过", "operator": "=", "value": "approved"}],
@@ -421,7 +424,8 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(contract["intent"], "data_query|hybrid_query|policy_qa|clarify_needed|reject")
 
     def test_unmapped_time_checks_a_single_registered_time_column(self):
-        checklist = {"time_conditions": [{"time_event": None, "start": "2026-04-01",
+        checklist = {"metrics": [_metric("注册用户数", "user_reg_cnt")],
+                     "time_conditions": [{"time_event": None, "start": "2026-04-01",
                                           "end_exclusive": "2026-07-01"}]}
         for predicate, passed in (
             ("register_time >= '2026-04-01' AND register_time < '2026-07-01'", True),

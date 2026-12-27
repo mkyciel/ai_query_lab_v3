@@ -32,6 +32,10 @@ _CHUNKS = re.compile(r"^##\s+\[(DOC-[^\]\n]+)\]\s*(.+)$", re.MULTILINE)
 _HAN = re.compile(r"[\u3400-\u9fff]+")
 _LEXICAL = re.compile(r"[a-z0-9_]+|[\u3400-\u9fff]+")
 _FORMULA_REF = re.compile(r"\{([a-zA-Z0-9_]+)\}")
+_COVERAGE_STOPWORDS = frozenset({
+    "未知", "其他", "其它", "默认", "全部", "所有", "任意", "不限",
+    "unknown", "other", "others", "default", "all", "any", "none", "null", "yes", "no", "n/a",
+})
 
 
 def _text(value):
@@ -333,7 +337,12 @@ class CatalogStore:
                 time_columns = {}
                 roles = self._data["policies"].get("latest_date_roles")
                 for name in tables:
-                    if name not in self._data["entities"]["tables"]:
+                    entry = self._data["entities"]["tables"].get(name)
+                    if entry is None:
+                        continue
+                    if not entry.get("default_time_field") and any(
+                        field.get("time_role") == "effective" for field in entry["fields"].values()
+                    ):
                         continue
                     table = self._data["tables"][name]
                     fields = table["fields"]
@@ -354,6 +363,44 @@ class CatalogStore:
                         time_columns[name] = candidates[0][0]
                 self._dates[as_of] = self.db_connector.get_table_max_dates(time_columns, as_of)
             return {name: self._dates[as_of].get(name) for name in tables}
+
+    def collect_coverage_vocabulary(self, scope: str | None = None) -> dict:
+        """从指定作用域的可见目录字段提取覆盖检查词表。"""
+        enum_terms, dimension_terms = [], []
+        table_and_time_terms = set()
+        with self._lock:
+            for table in self.list_tables(scope):
+                name = table["table"]
+                table_and_time_terms.update(term for term in (
+                    table.get("name"), *table.get("source_aliases", [])
+                ) if term)
+                for column, field in table["fields"].items():
+                    if not field.get("exposed", True):
+                        continue
+                    location = {"table": name, "column": column}
+                    role = field.get("semantic_role")
+                    business_name = field.get("business_name")
+                    if (role == "dimension" and field.get("status") == "active"
+                            and field.get("review_status") != "inactive"):
+                        terms = dict.fromkeys((business_name, *field.get("short_aliases", [])))
+                        dimension_terms.extend({"term": term, **location, "semantic_role": role}
+                                               for term in terms if term)
+                    if role == "time" or field.get("time_role"):
+                        table_and_time_terms.update(term for term in (
+                            column, business_name, *field.get("time_aliases", [])
+                        ) if term)
+                    values = self._data["values"]["enums"].get(f"{name}.{column}", {})
+                    for code, value in values.items():
+                        terms = dict.fromkeys(term.strip() for term in (
+                            value["label"], *value.get("aliases", [])
+                        ) if term)
+                        for term in terms:
+                            normalized = _text(term)
+                            if len(normalized) > 1 and normalized not in _COVERAGE_STOPWORDS:
+                                enum_terms.append({"term": term, **location, "code": code})
+            synonym_groups = deepcopy(self._data["policies"].get("synonym_groups", []))
+        return {"enum_terms": enum_terms, "dimension_terms": dimension_terms,
+                "table_and_time_terms": table_and_time_terms, "synonym_groups": synonym_groups}
 
     def _synonyms(self, query):
         return tuple(dict.fromkeys(

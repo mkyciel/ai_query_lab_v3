@@ -22,7 +22,13 @@ class CatalogEditorTests(unittest.TestCase):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.catalog_dir = Path(directory.name) / "catalog"
-        shutil.copytree(CATALOG_DIR, self.catalog_dir)
+        revisions = CATALOG_DIR / "revisions"
+        initial = revisions / "rev_0000_init"
+        shutil.copytree(initial, self.catalog_dir)
+        shutil.copytree(initial, self.catalog_dir / "revisions" / initial.name)
+        first = (revisions / "changelog.jsonl").read_bytes().splitlines(keepends=True)[0]
+        (self.catalog_dir / "revisions" / "changelog.jsonl").write_bytes(first)
+        shutil.copy2(CATALOG_DIR / "security_baseline.json", self.catalog_dir)
         self.editor = CatalogEditor(self.catalog_dir)
         self.entities = self.read("entities.json")
         self.table = self.entities["scopes"]["phase1"][0]

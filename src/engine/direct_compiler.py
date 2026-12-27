@@ -328,7 +328,9 @@ class _MetricQuery:
                 self.field(time_field)
                 if default_time and time_field != default_time:
                     raise DirectCompilationError("快照观测日与指标登记的时间字段不匹配")
-            if self.as_of != DEFAULT_AS_OF and not (self.snapshot or self.linked.get("historical_snapshot")):
+            if self.as_of > DEFAULT_AS_OF:
+                raise DirectCompilationError("快照观测日晚于当前观测日")
+            if self.as_of < DEFAULT_AS_OF and not (self.snapshot or self.linked.get("historical_snapshot")):
                 raise DirectCompilationError("该指标没有可用于历史观测日的快照配置")
             return time_field
         if mode not in {"range", "up_to_as_of"}:
@@ -391,6 +393,7 @@ def _compile(checklist, catalog, as_of, scope):
     metrics = checklist.get("metrics") or []
     if len(metrics) != 1 or any(checklist.get(section) for section in (
         "exists_conditions", "aggregate_conditions", "derived_calcs", "ambiguities", "unmapped_terms",
+        "checklist_incomplete_terms", "time_conflict_notice", "time_from_model", "intake_failed",
     )):
         raise DirectCompilationError("清单中的指标或条件组合需要转交工具循环")
     if checklist.get("intent") in {"reject", "clarify_needed", "policy_qa"}:
@@ -402,9 +405,9 @@ def _compile(checklist, catalog, as_of, scope):
 
     filters, dimensions = checklist.get("filters") or [], checklist.get("group_by") or []
     conditions = checklist.get("time_conditions") or []
-    for condition in [*filters, *conditions]:
+    for condition in [*filters, *conditions, *dimensions]:
         applies = condition.get("applies_to_metrics")
-        if applies and (not item.get("id") or set(applies) != {item["id"]}):
+        if applies and not set(applies) <= ({item.get("id"), item["metric_id"]} - {None}):
             raise DirectCompilationError("清单条件未明确适用于当前指标")
     snapshot_conditions = [condition for condition in conditions if condition.get("time_mode") == "as_of_snapshot"]
     if len({condition["as_of"] for condition in snapshot_conditions if condition.get("as_of")}) > 1:
