@@ -11,14 +11,14 @@ from sqlglot import exp
 from sqlglot.errors import SqlglotError
 
 if __package__ == "src":
-    from .catalog.store import CatalogStore, _grams, _has_term, _text
+    from .catalog.store import CatalogStore, _grams, _has_term, _metric_tables, _text
     from .llm_audit import call_llm_audited
     from .model_config import parse_json
     from .project_paths import DEFAULT_AS_OF
     from .security_policy import effective_sensitive_columns
     from .time_resolver import extract_time_coverage
 else:
-    from catalog.store import CatalogStore, _grams, _has_term, _text
+    from catalog.store import CatalogStore, _grams, _has_term, _metric_tables, _text
     from llm_audit import call_llm_audited
     from model_config import parse_json
     from project_paths import DEFAULT_AS_OF
@@ -292,14 +292,18 @@ def _source(question, catalog, scope):
 
 
 def _candidate_digest(question, catalog, scope, guard):
-    found = catalog.search(question, types=("metric", "table", "field", "enum"), top_k=5, scope=scope)
+    found = catalog.search(question, types=("metric", "table", "field", "enum"), top_k=10, scope=scope)
+    metric_tables = {table for metric in found["metrics"][:3]
+                     for table in (*(metric.get("primary_tables") or ()), metric.get("source_table")) if table}
+    for section in ("tables", "fields"):
+        found[section].sort(key=lambda item: (round(item["score"], 4), item["table"] in metric_tables), reverse=True)
     keys = {
         "metrics": ("metric_id", "name", "aliases", "primary_tables", "default_time_field"),
         "tables": ("table", "name", "source_aliases", "default_time_field"),
         "fields": ("table", "column", "business_name", "short_aliases", "time_aliases", "time_role"),
         "enums": ("table", "column", "label", "code", "aliases"),
     }
-    digest = {section: [{key: item[key] for key in wanted if key in item} for item in found[section]]
+    digest = {section: [{key: item[key] for key in wanted if key in item} for item in found[section][:5]]
               for section, wanted in keys.items()}
     digest["security_rules"] = [
         {key: str(rule[key])[:300] for key in ("id", "block_scope", "allow_scope") if key in rule}
@@ -521,11 +525,18 @@ def _field_match(raw, hint, fields, catalog, preferred=(), *, time_aliases=False
     enums = catalog._data["values"]["enums"]
     if (hinted and not time_aliases and not hinted.get("time_role") and hinted.get("semantic_role") != "time"
             and (hinted.get("semantic_role") == "dimension" or enums.get(_qualified(hinted)))):
+        def strength(field):
+            return max(_match_strength(field, raw, field=True), _synonym_strength(field, raw, catalog, field=True))
+
+        hinted_strength = strength(hinted)
+        preferred_competes = _qualified(hinted) not in preferred and any(
+            strength(field) >= max(1, hinted_strength) for field in fields if _qualified(field) in preferred
+        )
         names = _names(hinted, field=True)
         roots = set(re.findall(r"[a-z0-9]+", _meaning(raw)))
-        if _match_strength(hinted, raw, field=True) or _shared_bigrams(raw, names) or any(
+        if not preferred_competes and (hinted_strength or _shared_bigrams(raw, names) or any(
             roots.intersection(re.findall(r"[a-z0-9]{2,}", _meaning(name))) for name in names if name
-        ) or _synonym_strength(hinted, raw, catalog, field=True):
+        )):
             match = _canonical_match(hinted, raw, field=True)
             return hinted, "alias" if match == "inferred" else match
     pools = [fields] if time_aliases else [
@@ -587,7 +598,7 @@ def _group_field_match(raw, hint, fields, catalog, preferred):
         )), default=0)
         score = max(direct, head_score, expanded, qualified_score)
         if score:
-            ranked.append(((score, enum, field["table"] == hinted.get("table"), ref in preferred, hint == ref), field))
+            ranked.append(((score, enum, ref in preferred, field["table"] == hinted.get("table"), hint == ref), field))
     if ranked:
         best = max(score for score, _ in ranked)
         candidates = [field for score, field in ranked if score == best]
@@ -683,9 +694,29 @@ def _explicit_month_group(item, question, fields):
     return next((field for field in monthly if _qualified(field) == item.get("field") and strength(field, question)), None)
 
 
+def _reachable_metric_tables(metrics, catalog):
+    frontier = {table for item in metrics
+                for table in _metric_tables(catalog._data["metric_index"].get(item.get("metric_id"), {}),
+                                            include_source=True)}
+    reachable = set(frontier)
+    relations = catalog._data["relations"]["relations"]
+    for _ in range(3):
+        if not frontier:
+            break
+        neighbors = {edge["to_table"] for edge in relations if edge["from_table"] in frontier}
+        neighbors.update(edge["from_table"] for edge in relations if edge["to_table"] in frontier)
+        frontier = neighbors - reachable
+        reachable.update(frontier)
+    return reachable
+
+
 def _map_dimensions(checklist, catalog, fields, primary_metric, question):
     preferred = _direct_fields(primary_metric or {}, fields)
-    main_table = (checklist.get("requested_source") or {}).get("table") or _main_table(primary_metric or {})
+    source = checklist.get("requested_source")
+    main_table = (source or {}).get("table") or _main_table(primary_metric or {})
+    reachable = _reachable_metric_tables(checklist["metrics"], catalog) if not source else set()
+    reachable_fields = [field for field in fields if field["table"] in reachable] if reachable else fields
+    allow_unreachable_fallback = not catalog._data["relations"]["relations"]
     checklist["filters"] = [
         item for item in checklist["filters"] if _meaning(item.get("operator")) != "exists"
         and not any(_term(item.get("raw_text"), condition.get("raw_text") or "")
@@ -697,12 +728,14 @@ def _map_dimensions(checklist, catalog, fields, primary_metric, question):
         for item in checklist[section]:
             raw = item.get("raw_text") or ""
             time_group = section == "group_by" and item.get("grain") in {"month", "quarter", "year"}
+            historical_group = section == "group_by" and (item.get("point_in_time") or historical_question)
+            field_pool = fields if time_group or historical_group else reachable_fields
             if time_group and (month_field := _explicit_month_group(item, question, fields)):
                 item.update(field=_qualified(month_field), match="alias")
                 continue
             if section == "group_by" and not time_group:
                 field = None
-                if item.get("point_in_time") or historical_question:
+                if historical_group:
                     sources = {_main_table(catalog.get_metric(metric.get("metric_id")) or {})
                                for metric in checklist["metrics"] if _applies(metric, item)} - {None}
                     if not sources and main_table:
@@ -720,9 +753,14 @@ def _map_dimensions(checklist, catalog, fields, primary_metric, question):
                                   if edge["to_table"] == field["table"]}
                         item["point_in_time"] = next(iter(events)) if len(events) == 1 else "当时"
                 if not field:
-                    field, match = _group_field_match(raw, item.get("field"), fields, catalog, preferred)
+                    field, match = _group_field_match(raw, item.get("field"), field_pool, catalog, preferred)
+                    if allow_unreachable_fallback and match == "unmapped" and field_pool is not fields:
+                        field, match = _group_field_match(raw, item.get("field"), fields, catalog, preferred)
             else:
-                field, match = _field_match(raw, item.get("field"), fields, catalog, preferred, time_aliases=time_group)
+                field, match = _field_match(raw, item.get("field"), field_pool, catalog, preferred, time_aliases=time_group)
+                if allow_unreachable_fallback and match == "unmapped" and field_pool is not fields:
+                    field_pool = fields
+                    field, match = _field_match(raw, item.get("field"), field_pool, catalog, preferred)
             if time_group and not field:
                 default = (primary_metric or {}).get("default_time_field")
                 events = {condition.get("time_event") for condition in checklist["time_conditions"]} - {None}
@@ -731,7 +769,7 @@ def _map_dimensions(checklist, catalog, fields, primary_metric, question):
                 match = "alias" if field else "unmapped"
             if (section == "filters" and (not item.get("field") or match not in _EXACT)
                     and item.get("operator") not in {"is_null", "is_not_null"}):
-                candidate, value = _reverse_enum(item, fields, catalog, main_table)
+                candidate, value = _reverse_enum(item, field_pool, catalog, main_table)
                 if candidate and (not item.get("field") or field is None or field == candidate):
                     item.update(field=_qualified(candidate), value=value, match="alias")
                     continue

@@ -14,7 +14,7 @@ from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.scope import Scope, traverse_scope, walk_in_scope
 
 if __package__ == "src":
-    from .catalog.store import CatalogStore, _grams, _has_term, _text
+    from .catalog.store import CatalogStore, _grams, _has_term, _metric_tables, _text
     from .db_connector import SQLiteConnector
     from .engine.direct_compiler import (
         DirectCompilationError, _cleaning_rules, _covered_filter, _enum_code, compile_direct_metric,
@@ -26,7 +26,7 @@ if __package__ == "src":
     )
     from .time_resolver import _shift_month
 else:
-    from catalog.store import CatalogStore, _grams, _has_term, _text
+    from catalog.store import CatalogStore, _grams, _has_term, _metric_tables, _text
     from db_connector import SQLiteConnector
     from engine.direct_compiler import (
         DirectCompilationError, _cleaning_rules, _covered_filter, _enum_code, compile_direct_metric,
@@ -2958,6 +2958,37 @@ def _check_direct(checklist, analysis, catalog, result, as_of):
         result.add("V4", note, "note")
 
 
+def _check_metric_tables(checklist, analysis, result):
+    if checklist.get("requested_source"):
+        return
+    metric_ids = list(dict.fromkeys(item["metric_id"] for item in checklist.get("metrics") or ()
+                                    if item.get("metric_id")))
+    if not metric_ids:
+        return
+    visible_tables = set(analysis.catalog.get_scope_tables())
+    metrics = analysis.catalog._data["metric_index"]
+    for metric_id in metric_ids:
+        if metric_id not in metrics:
+            continue
+        pending = [metric_id]
+        seen = set()
+        expected_tables = set()
+        while pending:
+            identifier = pending.pop()
+            if identifier in seen or identifier not in metrics:
+                continue
+            seen.add(identifier)
+            metric = metrics[identifier]
+            expected_tables.update(_metric_tables(metric, include_source=True) & visible_tables)
+            pending.extend(metric.get("depends_on") or ())
+            pending.extend((metric.get("numerator_id"), metric.get("denominator_id")))
+        if expected_tables and expected_tables.isdisjoint(analysis.tables):
+            label = metrics[metric_id]["name"]
+            tables_text = "、".join(sorted(expected_tables))
+            result.add("V4", f"查询清单已匹配标准指标「{label}」（{metric_id}），其已登记主表为「{tables_text}」，"
+                       "当前 SQL 未从该主表取数。请调用 get_metric_detail 并基于标准指标主表重写 SQL。")
+
+
 def verify_before_delivery(
     checklist: dict, sql: str, execution_result: dict | None, catalog: CatalogStore, connector: SQLiteConnector,
     *, path_type: str = "tool_loop", as_of: str = DEFAULT_AS_OF, semantic_reviewer=None,
@@ -3026,6 +3057,7 @@ def verify_before_delivery(
     else:
         _check_times(checklist, analysis, result, as_of)
         unresolved_groups = _check_groups(checklist, analysis, result, execution_result) if checklist.get("group_by") else []
+        _check_metric_tables(checklist, analysis, result)
         _check_filters(checklist, sql, analysis, result, semantic_reviewer, unresolved_groups, as_of)
         _check_joins(checklist, analysis, result)
         _check_cleaning(analysis, result)

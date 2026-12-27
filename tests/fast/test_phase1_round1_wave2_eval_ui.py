@@ -22,6 +22,7 @@ import model_config
 from catalog.editor import CatalogEditor
 from catalog.store import CatalogStore
 from db_connector import SQLiteConnector
+from intake_router import _candidate_digest, _field_match, _fields, _group_field_match, _map_dimensions
 from project_paths import CATALOG_DIR, DB_PATH, DEFAULT_AS_OF, WEB_DIR
 from tools import clean_short_aliases, run_phase1_eval
 
@@ -263,6 +264,116 @@ class TemporaryCatalogTests(unittest.TestCase):
             db.execute("CREATE TABLE qa_source (probe TEXT, protected_alias TEXT, owner_alias TEXT, long_alias TEXT)")
             db.execute("INSERT INTO qa_source (probe) VALUES ('示例')")
         self.editor = CatalogEditor(self.catalog, SQLiteConnector(self.db))
+
+    def _governance_catalog(self):
+        peers = [f"qa_peer_{index}" for index in range(6)]
+        names = ["qa_isolated", *peers, "qa_primary"]
+        aliases = {"qa_isolated": ["特别观察标记", "独立探针"], peers[2]: ["远端观察标记"],
+                   peers[3]: ["远端观察标记明细"]}
+        tables = {
+            name: {"name": "质量记录", "search_aliases": ["独立质量记录"] if name == "qa_isolated" else [],
+                   "fields": {"marker": {
+                       "type": "TEXT", "nullable": True, "primary_key": 0, "default": None,
+                       "business_name": "样本的观察标记" if name == peers[0] else "设备的观察标记",
+                       "short_aliases": ["观察标记", *aliases.get(name, ())], "semantic_role": "dimension",
+                   }}}
+            for name in names
+        }
+        _write(self.catalog / "entities.json", {"tables": tables, "scopes": {"all": names}})
+        links = zip(peers, ["qa_primary", peers[0], peers[1], peers[2], peers[0], peers[0]])
+        _write(self.catalog / "relations.json", {"relations": [
+            {"relation_id": child, "from_table": child, "to_table": parent,
+             "join_columns": [{"from_column": "marker", "to_column": "marker"}]}
+            for child, parent in links
+        ]})
+        _write(self.catalog / "metrics.json", {"metrics": [
+            {"metric_id": "qa_count", "name": "质检计数", "primary_tables": ["qa_primary"]},
+        ]})
+        _write(self.catalog / "enums_and_cleaning.json", {"enums": {
+            f"{name}.marker": {"ready": {"label": "就绪", "aliases": []}} for name in names
+        }, "cleaning_rules": []})
+        db_path = self.root / "governance.db"
+        with closing(sqlite3.connect(db_path)) as db, db:
+            for name in names:
+                db.execute(f"CREATE TABLE {name} (marker TEXT)")
+                db.execute(f"INSERT INTO {name} VALUES ('ready')")
+        return CatalogStore(self.catalog, db_connector=SQLiteConnector(db_path))
+
+    def test_dimension_ties_prefer_metric_table_and_keep_explicit_qualification(self):
+        catalog = self._governance_catalog()
+        fields = _fields(catalog.list_tables())
+        primary, hint = "qa_primary.marker", "qa_peer_0.marker"
+        candidates = [field for field in fields if field["table"] in {"qa_primary", "qa_peer_0"}]
+        for match in (_group_field_match, _field_match):
+            with self.subTest(matcher=match.__name__):
+                for raw, expected in (("观察标记", "qa_primary"), ("样本的观察标记", "qa_peer_0")):
+                    field, _ = match(raw, hint, candidates, catalog, {primary})
+                    self.assertEqual(field["table"], expected)
+
+    def test_dimensions_prefer_three_hop_metric_domain(self):
+        catalog = self._governance_catalog()
+        fields = _fields(catalog.list_tables())
+        metric = catalog.get_metric("qa_count")
+        for raw, expected in (("特别观察标记", "qa_primary.marker"), ("远端观察标记明细", "qa_peer_2.marker")):
+            with self.subTest(raw=raw):
+                checklist = {
+                    "metrics": [{"metric_id": "qa_count"}], "exists_conditions": [],
+                    "group_by": [{"raw_text": raw, "field": "qa_isolated.marker"}],
+                    "filters": [{"raw_text": raw, "field": "qa_isolated.marker", "operator": "is_not_null"}],
+                }
+                _map_dimensions(checklist, catalog, fields, metric, raw)
+                self.assertEqual(checklist["group_by"][0]["field"], expected)
+                self.assertEqual(checklist["filters"][0]["field"], expected)
+
+    def test_dimensions_do_not_bind_isolated_exact_alias_for_a_standard_metric(self):
+        catalog = self._governance_catalog()
+        fields = _fields(catalog.list_tables())
+        metric = catalog.get_metric("qa_count")
+        alias, hint = "独立探针", "qa_isolated.marker"
+
+        def match_dimensions(metric, metrics):
+            checklist = {
+                "metrics": metrics, "exists_conditions": [],
+                "group_by": [{"raw_text": alias, "field": hint}],
+                "filters": [{"raw_text": alias, "field": hint, "operator": "is_not_null"}],
+            }
+            _map_dimensions(checklist, catalog, fields, metric, alias)
+            return [checklist[section][0] for section in ("group_by", "filters")]
+
+        metrics = [{"metric_id": "qa_count"}]
+        for item in match_dimensions(metric, metrics):
+            self.assertIsNone(item["field"])
+            self.assertEqual(item["match"], "unmapped")
+        for item in match_dimensions(None, []):
+            self.assertEqual(item["field"], hint)
+        _write(self.catalog / "relations.json", {"relations": []})
+        catalog.reload_if_changed()
+        for item in match_dimensions(metric, metrics):
+            self.assertEqual(item["field"], hint)
+
+    def test_digest_keeps_metric_table_and_field_at_equal_lexical_scores(self):
+        catalog = self._governance_catalog()
+        question = "质检计数，按观察标记分组，查看质量记录"
+        found = catalog.search(question, top_k=10)
+        digest = _candidate_digest(question, catalog, None, {})
+        for section in ("tables", "fields"):
+            with self.subTest(section=section):
+                self.assertNotIn("qa_primary", [row["table"] for row in found[section][:5]])
+                self.assertIn("qa_primary", [row["table"] for row in digest[section]])
+                self.assertLessEqual(len(digest[section]), 5)
+
+    def test_search_governance_breaks_ties_without_changing_lexical_priority(self):
+        catalog = self._governance_catalog()
+        for kind, tie, stronger in (("table", "质量记录", "独立质量记录"),
+                                    ("field", "观察标记", "特别观察标记")):
+            with self.subTest(kind=kind):
+                rows = catalog.search(tie, types=(kind,), top_k=10)[kind + "s"]
+                self.assertEqual(rows[-1]["table"], "qa_isolated")
+                self.assertEqual(rows[0]["score"], rows[-1]["score"])
+                self.assertIn("qa_primary", {row["table"] for row in rows[:-1]})
+                rows = catalog.search(stronger, types=(kind,), top_k=10)[kind + "s"]
+                self.assertEqual(rows[0]["table"], "qa_isolated")
+                self.assertGreater(rows[0]["score"], rows[1]["score"])
 
     def test_top1_diagnosis_tracks_table_channel_even_with_recall(self):
         result = distractor_eval.evaluate_table_retrieval_robustness(

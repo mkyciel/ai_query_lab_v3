@@ -103,13 +103,16 @@ def _score(query, terms, names, body=""):
     return best
 
 
-def _rank(rows, query, terms, top_k):
+def _rank(rows, query, terms, top_k, governed_tables=None):
     ranked = []
     for entry, names, body in rows:
         score = _score(query, terms, names, body)
         if score > 0:
             ranked.append((score, entry))
-    ranked.sort(key=lambda item: item[0], reverse=True)
+    if governed_tables is None:
+        ranked.sort(key=lambda item: item[0], reverse=True)
+    else:
+        ranked.sort(key=lambda item: (round(item[0], 4), item[1]["table"] in governed_tables), reverse=True)
     return [dict(deepcopy(entry), score=round(score, 4)) for score, entry in ranked[:max(0, top_k)]]
 
 
@@ -172,8 +175,11 @@ def _validate_catalog(data, physical):
             check_field(*metric["default_time_field"].split(".", 1), location)
 
 
-def _metric_tables(metric):
-    return set(metric.get("primary_tables", ())) | set(metric.get("sql_tables", ()))
+def _metric_tables(metric, *, include_source=False):
+    tables = set(metric.get("primary_tables") or ()) | set(metric.get("sql_tables") or ())
+    if include_source and (source := metric.get("source_table")):
+        tables.add(source)
+    return tables
 
 
 def _reverse_relation(item):
@@ -441,6 +447,10 @@ class CatalogStore:
             return results
         terms = self._synonyms(query)
         rows = defaultdict(list)
+        metrics = self.list_metrics(scope) if any(kind in types for kind in ("table", "field", "metric")) else []
+        governed_tables = {table for metric in metrics for table in _metric_tables(metric, include_source=True)}
+        governed_tables.update(edge[key] for edge in self._data["relations"]["relations"]
+                               for key in ("from_table", "to_table"))
         for name in allowed:
             table = tables[name]
             table_names = [name, table.get("name", ""), *table.get("source_aliases", []), *table.get("search_aliases", [])]
@@ -457,10 +467,11 @@ class CatalogStore:
                                          [code, entry["label"], *entry["aliases"]], " ".join(names)))
         if "metric" in types:
             rows["metric"] = [(metric, [metric["metric_id"], metric["name"], *metric.get("aliases", [])],
-                               metric.get("business_definition", "")) for metric in self.list_metrics(scope)]
+                               metric.get("business_definition", "")) for metric in metrics]
         for kind in types:
             if kind + "s" in results:
-                results[kind + "s"] = _rank(rows[kind], query, terms, top_k)
+                governance = governed_tables if kind in ("table", "field") else None
+                results[kind + "s"] = _rank(rows[kind], query, terms, top_k, governance)
         return results
 
     def find_join_paths(self, tables, max_hops=3, scope=None):

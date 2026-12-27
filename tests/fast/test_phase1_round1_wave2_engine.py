@@ -153,7 +153,8 @@ class Wave2EngineTests(unittest.TestCase):
         self.verify(template.format(f"({quarter.replace('/3', '/4')})"), checklist, rule="V5", execute=False)
 
     def test_7c_closed_month_bounds_cover_exactly_the_same_months(self):
-        checklist = {"time_conditions": [time_condition(BATCH_MONTH, end="2026-07-01")]}
+        checklist = {"metrics": [{"id": "m1", "raw_text": "数量"}],
+                     "time_conditions": [time_condition(BATCH_MONTH, end="2026-07-01")]}
         filters = (
             "cohort_month >= '2026-01' AND cohort_month < '2026-07'",
             "cohort_month BETWEEN '2026-01' AND '2026-06'",
@@ -183,7 +184,7 @@ class Wave2EngineTests(unittest.TestCase):
                                     group_by=[group(hint, "month", raw)])
                 groups = routed["checklist"]["group_by"]
                 self.assertEqual([item["field"] for item in groups], [BATCH_MONTH])
-                checklist = {"group_by": groups}
+                checklist = {"metrics": [{"id": "m1", "raw_text": "数量"}], "group_by": groups}
                 self.verify(f"SELECT cohort_month, COUNT(*) FROM {VINTAGE} GROUP BY 1", checklist)
                 self.verify(f"SELECT substr(disbursement_time,1,7), COUNT(*) FROM {LOAN} GROUP BY 1",
                             checklist, rule="V5")
@@ -569,7 +570,8 @@ class Wave2EngineTests(unittest.TestCase):
         maturity = {"metrics": [metric("risk_fpd7_order_rate", "FPD7")],
                     "time_conditions": [time_condition(f"{LOAN}.disbursement_time", end="2026-04-01")]}
         self.verify(compile_direct_metric(maturity, self.catalog)["sql"], maturity)
-        monthly = {"time_conditions": [time_condition(BATCH_MONTH, end="2026-07-01")]}
+        monthly = {"metrics": [{"id": "m1", "raw_text": "数量"}],
+                   "time_conditions": [time_condition(BATCH_MONTH, end="2026-07-01")]}
         self.verify(f"""SELECT COUNT(*) FROM {VINTAGE} WHERE "2025-12" < cohort_month
                         AND cohort_month <= '2026-06'""", monthly)
 
@@ -594,7 +596,8 @@ class Wave2EngineTests(unittest.TestCase):
         self.verify(shifted, quarter, rule="V5")
         self.verify(shifted.replace("+1 month", "+0 month"), quarter)
 
-        yoy = {"group_by": [group(CREDIT_APPLIED, "month")], "time_conditions": [time_condition(CREDIT_APPLIED)],
+        yoy = {"metrics": [metric("credit_apply_order_cnt", "授信申请量")],
+               "group_by": [group(CREDIT_APPLIED, "month")], "time_conditions": [time_condition(CREDIT_APPLIED)],
                "derived_calcs": [{"calc_type": "yoy", "extra_window_needed": "prev_1_year"}]}
         period_counts = f"""SELECT substr(apply_time,1,7) ym, COUNT(*) n FROM {CREDIT}
           WHERE apply_time >= '2025-01-01' AND apply_time < '2027-01-01' GROUP BY 1"""
@@ -703,7 +706,7 @@ class Wave2EngineTests(unittest.TestCase):
         child = {"target_table": repay, "raw_text": "曾经出现过逾期",
                  "filters": [{"field": f"{repay}.repayment_status", "operator": "=",
                               "value": "overdue", "raw_text": "逾期", "match": "inferred"}]}
-        check = {"exists_conditions": [child]}
+        check = {"metrics": [metric("loan_suc_amt", "放款金额")], "exists_conditions": [child]}
         query = f"""SELECT SUM(l.disbursed_amount) FROM {LOAN} l WHERE EXISTS (
             SELECT 1 FROM {repay} p WHERE p.loan_apply_id = l.loan_apply_id AND ({{}}))"""
         self.verify(query.format("p.repayment_status = 'overdue' OR p.overdue_days > 0"), check)
@@ -718,8 +721,8 @@ class Wave2EngineTests(unittest.TestCase):
                           "p.repayment_status = 'overdue' AND p.overdue_days = 0"):
             with self.subTest(predicate=predicate):
                 sql = query.format(predicate)
-                result = verify_before_delivery({**check, "metrics": [metric("loan_suc_amt", "放款金额")]},
-                                                sql, None, self.catalog, self.connector, semantic_reviewer=reviewer)
+                result = verify_before_delivery(check, sql, None, self.catalog, self.connector,
+                                                semantic_reviewer=reviewer)
                 self.assertFalse(result["passed"], result)
                 self.assertIn("V4", {item["rule_id"] for item in result["issues"]})
         reviewer.assert_not_called()

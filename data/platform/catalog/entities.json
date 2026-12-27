@@ -2294,10 +2294,11 @@
           "default": null,
           "business_name": "承办团队或委外机构编码",
           "short_aliases": [
+            "催收机构",
             "承办团队或委外机构编码",
             "承办团队或委外机构"
           ],
-          "name_source": "auto_extracted",
+          "name_source": "manual",
           "review_status": "approved",
           "review_priority": 12.0,
           "semantic_role": "dimension",

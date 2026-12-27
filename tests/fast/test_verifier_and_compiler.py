@@ -1,7 +1,11 @@
 """在公开开发库上验证标准指标直算与交付前规则。"""
 
 import json
+import sqlite3
 import unittest
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 from catalog.store import CatalogStore
@@ -240,15 +244,16 @@ class VerifierTests(_DatabaseTestCase):
     def test_v2_physical_columns_through_cte_and_deprecated_replacement(self):
         template = """WITH q(amount_value) AS (SELECT l.{} FROM dwd_loan_application l)
                       SELECT SUM(amount_value) FROM q"""
-        passed = self.verify(template.format("loan_amount"))
+        checklist = _checklist("loan_suc_amt")
+        passed = self.verify(template.format("loan_amount"), checklist)
         self.assert_passed(passed)
         self.assertEqual(passed["used_tables"], ["dwd_loan_application"])
         self.assertEqual(passed["used_fields"], ["dwd_loan_application.loan_amount"])
-        self.assert_rule_failed("V2", self.verify(template.format("loan_amt")), "loan_amount")
+        self.assert_rule_failed("V2", self.verify(template.format("loan_amt"), checklist), "loan_amount")
         self.assert_rule_failed("V2", self.verify("SELECT COUNT(*) FROM unregistered_fixture"), "未登记")
 
     def test_v3_timestamp_end_day_and_field(self):
-        checklist = _checklist(time_conditions=[
+        checklist = _checklist("credit_apply_order_cnt", time_conditions=[
             _time("dwd_credit_application.apply_time", "2026-01-01", "2026-07-01"),
         ])
         template = "SELECT COUNT(*) FROM dwd_credit_application WHERE apply_time >= '2026-01-01' AND {}"
@@ -260,12 +265,12 @@ class VerifierTests(_DatabaseTestCase):
 
     def test_v3_previous_month_and_year_windows(self):
         cases = [
-            ("D45", "dwd_loan_application.disbursement_time", "mom", "prev_1_month"),
-            ("D46", "dwd_credit_application.apply_time", "yoy", "prev_1_year"),
+            ("D45", "loan_suc_order_cnt", "dwd_loan_application.disbursement_time", "mom", "prev_1_month"),
+            ("D46", "credit_apply_order_cnt", "dwd_credit_application.apply_time", "yoy", "prev_1_year"),
         ]
-        for question, field, calculation, window in cases:
+        for question, metric, field, calculation, window in cases:
             with self.subTest(question=question):
-                checklist = _checklist(time_conditions=[_time(field, "2026-01-01", "2027-01-01")],
+                checklist = _checklist(metric, time_conditions=[_time(field, "2026-01-01", "2027-01-01")],
                                        group_by=[_group(field, "month")],
                                        derived_calcs=[{"calc_type": calculation, "extra_window_needed": window}])
                 sql = self.gold[question]
@@ -286,8 +291,51 @@ class VerifierTests(_DatabaseTestCase):
         self.assert_passed(self.verify(sql + " WHERE term_months = 12", checklist))
         self.assert_rule_failed("V4", self.verify(sql + " WHERE term_months != 12", checklist))
 
+    def test_v4_metric_tables_reject_isolated_source_and_accept_explicit_override(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            db_path = root / "governance.db"
+            visible = ["qa_primary", "qa_component", "qa_isolated"]
+            tables = [*visible, "qa_hidden"]
+            with closing(sqlite3.connect(db_path)) as database, database:
+                for table in tables:
+                    database.execute(f"CREATE TABLE {table} (marker TEXT)")
+                    database.execute(f"INSERT INTO {table} VALUES ('ready')")
+            for filename, payload in {
+                "entities.json": {"tables": {table: {"fields": {"marker": {
+                    "type": "TEXT", "nullable": True, "primary_key": 0, "default": None,
+                }}} for table in tables}, "scopes": {"all": tables, "qa_scope": visible}},
+                "metrics.json": {"metrics": [
+                    {"metric_id": "qa_total", "name": "样本记录数", "primary_tables": ["qa_primary"],
+                     "depends_on": ["qa_leaf"], "denominator_id": "qa_hidden_count"},
+                    {"metric_id": "qa_leaf", "name": "样本分项", "source_table": "qa_component"},
+                    {"metric_id": "qa_hidden_count", "name": "其他范围分项", "sql_tables": ["qa_hidden"]},
+                ]},
+                "relations.json": {"relations": []},
+                "enums_and_cleaning.json": {"enums": {}, "cleaning_rules": []},
+                "policies_and_rules.json": {},
+            }.items():
+                (root / filename).write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            (root / "handbook.md").write_text("", encoding="utf-8")
+            connector = SQLiteConnector(db_path)
+            catalog = CatalogStore(root, connector, scope="qa_scope")
+
+            def verify(sql, **conditions):
+                execution = connector.execute_readonly(sql)
+                self.assertEqual(execution["rows"], [[1]])
+                return verify_before_delivery(_checklist("qa_total", **conditions), sql, execution, catalog, connector)
+
+            sql = "WITH qa_primary AS (SELECT * FROM qa_isolated) SELECT COUNT(*) FROM qa_primary"
+            rejected = verify(sql)
+            self.assert_rule_failed("V4", rejected, "请调用 get_metric_detail")
+            self.assertIn("qa_component、qa_primary", rejected["retry_prompt"])
+            self.assertNotIn("qa_hidden", rejected["retry_prompt"])
+            self.assert_passed(verify(sql, requested_source={"table": "qa_isolated"}))
+            self.assert_passed(verify("SELECT COUNT(*) FROM qa_primary"))
+            self.assert_passed(verify("SELECT COUNT(*) FROM qa_component"))
+
     def test_v4_case_exists_and_single_semantic_review(self):
-        checklist = _checklist(filters=[_filter("dwd_loan_application.term_months", 12)])
+        checklist = _checklist("loan_suc_amt", filters=[_filter("dwd_loan_application.term_months", 12)])
         sql = "SELECT SUM(CASE WHEN term_months = 12 THEN disbursed_amount ELSE 0 END) FROM dwd_loan_application"
         self.assert_passed(self.verify(sql, checklist))
         checklist["filters"] += [_filter("dwd_loan_application.channel", "app"), _filter("dwd_loan_application.region", "east_china")]
@@ -341,7 +389,7 @@ class VerifierTests(_DatabaseTestCase):
         self.assert_rule_failed("V7", self.verify(query + " HAVING total > 2" + order[:-1] + "2", checklist), "LIMIT")
 
     def test_v5_group_alias_position_rollup_and_temporal_interval(self):
-        checklist = _checklist(group_by=[_group("dwd_loan_application.product_id")])
+        checklist = _checklist("loan_suc_order_cnt", group_by=[_group("dwd_loan_application.product_id")])
         sql = """WITH q AS (SELECT product_id AS detail, product_type AS category FROM dwd_loan_application)
                  SELECT {} AS dimension, COUNT(*) FROM q GROUP BY {}"""
         self.assert_passed(self.verify(sql.format("detail", "dimension"), checklist))
@@ -361,17 +409,21 @@ class VerifierTests(_DatabaseTestCase):
     def test_v6_registered_keys_fanout_and_safe_alternatives(self):
         template = """SELECT {} FROM dwd_credit_application c JOIN {} l ON l.credit_apply_id = c.credit_apply_id"""
         loan = "dwd_loan_application"
+        checklist = _checklist("credit_apply_order_cnt")
         direct = template.format("SUM(c.approved_amount)", loan)
-        self.assert_rule_failed("V6", self.verify(direct), "一对多")
+        self.assert_rule_failed("V6", self.verify(direct, checklist), "一对多")
         staged = template.format("c.approved_amount AS amount_value", loan)
-        self.assert_rule_failed("V6", self.verify(f"WITH q AS ({staged}) SELECT SUM(amount_value) FROM q"), "一对多")
+        self.assert_rule_failed("V6", self.verify(f"WITH q AS ({staged}) SELECT SUM(amount_value) FROM q", checklist),
+                                "一对多")
         self.assert_passed(self.verify(self.gold["D23"], _checklist("credit_suc_amt", time_conditions=[
             _time("dwd_credit_application.decision_time", "2026-01-01", "2027-01-01"),
         ])))
-        self.assert_passed(self.verify(template.format("COUNT(DISTINCT c.credit_apply_id)", loan)))
+        self.assert_passed(self.verify(template.format("COUNT(DISTINCT c.credit_apply_id)", loan), checklist))
         self.assert_passed(self.verify(template.format("SUM(c.approved_amount)",
-                                                      f"(SELECT credit_apply_id, COUNT(*) FROM {loan} GROUP BY 1)")))
-        self.assert_rule_failed("V6", self.verify(direct.replace("l.credit_apply_id", "l.user_id")), "未在目录中登记")
+                                                      f"(SELECT credit_apply_id, COUNT(*) FROM {loan} GROUP BY 1)"),
+                                       checklist))
+        self.assert_rule_failed("V6", self.verify(direct.replace("l.credit_apply_id", "l.user_id"), checklist),
+                                "未在目录中登记")
 
     def test_v7_cleaning_and_result_shape(self):
         checklist = _checklist(filters=[_filter("dwd_user_info.gender", "male")])

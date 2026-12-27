@@ -245,7 +245,9 @@ def _initial_messages(question, checklist, as_of):
         {"role": "system", "content": (
             "你负责按查询清单完成取数。先查目录，再根据范围内的真实表和字段生成 SQLite SQL。"
             + SQL_GUIDANCE
-            + "相互独立的工具调用可在同一轮并行发起，例如同时为两张表分别调用 get_table_detail，并调用 find_join_paths。"
+            + "当查询清单已给出明确的 metric_id 且未指定其他数据来源时，优先调用 get_metric_detail 并基于该指标已登记的主表与关联表取数，"
+            "不要绕开标准指标主表改查未登记的汇总表或日报表。"
+            "相互独立的工具调用可在同一轮并行发起，例如同时为两张表分别调用 get_table_detail，并调用 find_join_paths。"
             "快照条件（截至观测日/现在）表示取观测日当前全量存量状态，不需要对业务日期列加日期范围过滤。"
             "历史快照必须遵循指标卡配置，仍需保留清单中另行提出的日期区间。"
             "SQL 直接使用目录中查到的真实枚举码值，禁止猜测英文状态码。"
