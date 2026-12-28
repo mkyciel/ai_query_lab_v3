@@ -224,6 +224,18 @@ class WebAppTests(unittest.TestCase):
             self.read("/api/v3/query", {**payload, "question": " "}, status=400)
             self.assertEqual(run.call_count, 1)
 
+    def test_clarification_request_validates_both_turn_id_locations(self):
+        payload = {"session_id": "sess_test", "clarification_choice": {"metric_id": "sample"}}
+        path = "/api/v3/query"
+        with patch.object(app.pipeline, "run_query_v3", return_value={}) as run:
+            self.assertIn("澄清轮次编号", self.read(path, payload, status=400)["error"])
+            nested = {**payload, "clarification_choice": {**payload["clarification_choice"], "turn_id": "t_first"}}
+            self.read(path, {**nested, "turn_id": "t_second"}, status=400)
+            run.assert_not_called()
+            self.read(path, nested)
+            self.assertEqual(run.call_args.kwargs["turn_id"], "t_first")
+            self.assertEqual(run.call_args.kwargs["clarification_choice"], payload["clarification_choice"])
+
     def test_metadata_field_batch_table_impact_and_rollback(self):
         snapshot = self.metadata("snapshot?scope=phase1")
         self.assertEqual(snapshot["revision_id"], "rev_0000_init")

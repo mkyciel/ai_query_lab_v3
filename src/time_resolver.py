@@ -16,7 +16,7 @@ _NUMERALS.update({"〇": 0, "两": 2})
 _UNITS = {"十": 10, "百": 100, "千": 1000}
 _COUNT = r"(?:[0-9]{1,7}|[零〇一二两三四五六七八九十百千]{1,8})"
 _YEAR_OFFSETS = {"今年": 0, "本年": 0, "去年": -1, "前年": -2, "大前年": -3}
-_YEAR = r"(?:[0-9]{4}年|[0-9]{2}年|今年|本年|去年|大前年|前年)"
+_YEAR = r"(?:(?:[0-9]{4}|[0-9]{2})[^\S\r\n]*年|今年|本年|去年|大前年|前年)"
 _QUARTER = r"(?:Q[0-9]+|(?:第\s*)?[一二三四五六七八九十0-9]+\s*季(?:度)?)"
 # “到期”“到达”“至少”等词中的字不是区间连接符。
 _JOIN = r"(?:到(?!期|达)|至(?!少|多|于|关)|[-~～–—])"
@@ -31,6 +31,9 @@ _EXPRESSIONS = re.compile(
     rf"|(?P<to_date>(?P<to_date_period>年初|今年|本年|{_RELATIVE_PERIOD})"
     r"\s*(?:以来|至今|截至(?:目前|观测日|现在)))"
     r"|(?P<snapshot>(?:截至|截止到)\s*(?:目前|观测日|现在)|到\s*现在|现在|目前)"
+    rf"|{_NUMBER_BOUNDARY}(?P<calendar_edge>(?:(?P<cutoff>截至|截止到)\s*)?"
+    rf"(?:(?:(?P<edge_year>{_YEAR})\s*)?(?P<edge_month>[0-9]{{1,2}})\s*月[底末]"
+    r"|(?P<boundary_year>[0-9]{4})\s*年(?P<year_part>[底末初])))"
     rf"|(?P<half>(?:(?P<half_year>{_YEAR})\s*)?(?P<half_value>[上下])半年)"
     rf"|(?P<year_quarter>(?P<quarter_year>{_YEAR}|[0-9]{{4}})\s*(?P<quarter_after>{_QUARTER}))"
     rf"|(?P<quarter>(?P<quarter_before>{_QUARTER})(?:\s*(?P<quarter_tail>{_YEAR}|[0-9]{{4}})(?![0-9]))?)"
@@ -54,6 +57,10 @@ _EXPRESSIONS = re.compile(
 _RANGE_JOIN = re.compile(rf"\s*{_JOIN}\s*")
 _SENTENCE_END = re.compile(r"[。！？!?；;\n]")
 _SPACE = re.compile(r"\s*")
+_NON_CALENDAR_QUANTITY = re.compile(
+    r"[^\S\r\n]+[0-9]+(?:\.[0-9]+)?[^\S\r\n]*"
+    r"(?:[期笔条次人家户元万亿折档%％]|个(?!\s*(?:工作日|星期|[天周月年日号季])))"
+)
 _LEFT_RESIDUE = re.compile(
     rf"(?:{_NUMBER_BOUNDARY}[0-9]+(?:\s*{_JOIN})?|截止到|截至|接下来|未来|过去|最近|去年|明年|后年|同期"
     r"|[上前近第]|(?<![一看查问算计数列说])下)\s*$"
@@ -94,7 +101,7 @@ def _parse_count(text: str) -> int:
 def _year(reference: str, observed: date) -> int:
     if reference in _YEAR_OFFSETS:
         return observed.year + _YEAR_OFFSETS[reference]
-    digits = reference.removesuffix("年")
+    digits = reference.removesuffix("年").strip()
     return int(digits) + (2000 if len(digits) == 2 else 0)
 
 
@@ -169,6 +176,16 @@ def _resolve_atom(match, observed, tomorrow, context_year, previous_period):
         return "range", tomorrow, end, year
     if match["snapshot"]:
         return "as_of_snapshot", None, None, None
+    if match["calendar_edge"]:
+        reference = match["edge_year"] or match["boundary_year"]
+        explicit_year = _year(reference, observed) if reference else None
+        month = int(match["edge_month"]) if match["edge_month"] else 1 if match["year_part"] == "初" else 12
+        year = explicit_year or context_year or observed.year - int(month > observed.month)
+        day = 1 if match["year_part"] == "初" else calendar.monthrange(year, month)[1]
+        boundary = date(year, month, day)
+        if match["cutoff"]:
+            return "up_to_as_of", None, boundary + _DAY, explicit_year
+        return "range", boundary, boundary + _DAY, explicit_year
     if match["to_date"]:
         start, _ = _relative_period(match["to_date_period"], observed)
         return "up_to_as_of", start, tomorrow, None
@@ -217,9 +234,11 @@ def _expression_group(text, head_match):
     return parts
 
 
-def _residue_span(text, cursor, start, end):
+def _residue_span(text, cursor, start, end, *, ends_with_year):
     while prefix := _LEFT_RESIDUE.search(text, cursor, start):
         start = prefix.start()
+    if ends_with_year and _NON_CALENDAR_QUANTITY.match(text, end):
+        return start, end
     while suffix := _RIGHT_RESIDUE.match(text, end):
         # 避免从日期、相对周期等片段内部继续提取较短的时间表达。
         following = _EXPRESSIONS.match(text, _SPACE.match(text, end).end())
@@ -250,13 +269,16 @@ def _resolve_group(parts, observed, tomorrow, context_year, previous_period):
 def _resolved_item(raw, span, mode, start, end, observed, tomorrow):
     start_iso = start.isoformat() if start is not None else None
     end_iso = end.isoformat() if end is not None else None
+    # 截至类时间条件的上界由 end_exclusive 表示，as_of 记录解析时使用的观测日。
     observed_iso = observed.isoformat()
     description = (f"观测日 {observed_iso} 的快照" if mode == "as_of_snapshot"
+                   else f"截至 {(end - _DAY).isoformat()}（含）" if start is None
                    else f"自 {start_iso}（含）至 {end_iso}（不含）")
     return {
         "raw_text": raw, "span": span, "time_mode": mode, "start": start_iso, "end_exclusive": end_iso,
         "as_of": observed_iso, "is_future": start is not None and start > observed,
-        "crosses_as_of": start is not None and start <= observed and end > tomorrow, "description": description,
+        "crosses_as_of": end is not None and (start is None or start <= observed) and end > tomorrow,
+        "description": description,
     }
 
 
@@ -275,7 +297,10 @@ def extract_time_coverage(text: str, as_of: str = DEFAULT_AS_OF) -> dict:
         parts = _expression_group(text, head_match)
         start = head_match.start()
         end = parts[-1].end()
-        left, right = _residue_span(text, cursor, start, end)
+        last = parts[-1]
+        left, right = _residue_span(text, cursor, start, end,
+                                    ends_with_year=bool(last["year"]) and last["year"].endswith("年")
+                                    and last.end("year") == end)
         if _SENTENCE_END.search(text, cursor, left):
             context_year = previous_period = None
         span = [left, right]

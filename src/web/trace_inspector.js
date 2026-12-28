@@ -112,7 +112,7 @@ window.TraceInspector = (() => {
       return badge("答案未核实", "warn");
     }
     const labels = {
-      rejected: ["合规拒答", "bad"], clarified: ["已澄清", "blue"],
+      rejected: ["合规拒答", "bad"], clarified: ["待确认", "blue"],
       no_data: ["暂无数据", "neutral"], error: ["查询失败", "bad"]
     };
     const label = labels[data.status];
@@ -291,7 +291,7 @@ window.ExecutionFlow = (() => {
       const minY = Math.min(a.y, b.y), maxY = Math.max(a.y, b.y);
       return maxX <= box.left || minX >= box.right || maxY <= box.top - 3 || minY >= box.bottom + 3;
     });
-    const channels = [12, height - 12, ...boxes.flatMap(box => [box.top - 9, box.bottom + 9])]
+    const channels = [8, height - 8, ...boxes.flatMap(box => [box.top - 5, box.bottom + 5])]
       .filter(y => y > 4 && y < height - 4);
     const horizontal = to.left >= from.right ? [[1, -1], [1, 1], [-1, -1], [-1, 1]] :
       from.left >= to.right ? [[-1, 1], [1, 1], [-1, -1], [1, -1]] : [[1, 1], [-1, -1]];
@@ -310,7 +310,8 @@ window.ExecutionFlow = (() => {
       const a = port(from, startSide);
       const b = port(to, endSide);
       if (from === to) {
-        const x = a.x + startSide * (14 + track % 4 * 3);
+        const x = a.x + startSide * (9 + track % 4 * 2);
+        if (x < 3 || x > width - 3) continue;
         offer([{x: a.x, y: a.y - 9}, {x, y: a.y - 9}, {x, y: a.y + 9}, {x: a.x, y: a.y + 9}]);
         continue;
       }
@@ -338,7 +339,7 @@ window.ExecutionFlow = (() => {
       point.x !== points[i - 1].x || point.y !== points[i - 1].y);
     const toward = (a, b) => {
       const distance = Math.hypot(b.x - a.x, b.y - a.y);
-      const ratio = Math.min(7 / distance, .45);
+      const ratio = Math.min(4 / distance, .45);
       return `${a.x + (b.x - a.x) * ratio} ${a.y + (b.y - a.y) * ratio}`;
     };
     let path = `M ${distinct[0].x} ${distinct[0].y}`;
@@ -396,8 +397,9 @@ window.ExecutionFlow = (() => {
     const legend = el("div", {class: "flow-legend"}, Object.entries(edgeLabels).map(([style, label]) =>
       el("span", {}, el("i", {class: style, "aria-hidden": "true"}), label)));
     const shell = el("section", {class: "card flow-shell stack", "aria-label": "执行链路图"},
-      el("div", {class: "flow-toolbar"},
+      el("div", {class: "flow-toolbar flow-controls"},
         el("h3", {}, "执行链路图"),
+        badge(`版本 ${definition.definition_version ?? definition.version}`),
         el("div", {class: "flow-modes", role: "group", "aria-label": "链路查看模式"}, allButton, runButton),
         el("div", {class: "flow-stepper", role: "group", "aria-label": "执行步骤"}, previous, count, next),
         full),
@@ -481,7 +483,10 @@ window.ExecutionFlow = (() => {
         technical = !technical;
         outlet.hidden = !technical;
         tech.setAttribute("aria-pressed", technical);
-        if (technical) showTechnical(outlet, step);
+        if (technical) {
+          showTechnical(outlet, step);
+          outlet.scrollIntoView({block: "nearest"});
+        }
         else outlet.replaceChildren();
       }, {"aria-pressed": technical, disabled: step == null});
       const checks = list(step?.checks);
@@ -531,7 +536,7 @@ window.ExecutionFlow = (() => {
         el("span", {class: "flow-node-meta"}, badge(node.actor, `flow-actor ${actor}`),
           visits.length ? el("span", {class: "flow-run-mark flow-time"}, ms(duration)) : null,
           visits.length > 1 ? el("span", {class: "flow-run-mark flow-repeats"}, `×${visits.length}`) : null)),
-        () => choose(node.id, seen.get(node.id)?.[0]), {class: `flow-node ${actor}`});
+        () => choose(node.id, seen.get(node.id)?.[0]), {class: `flow-node ${actor}`, "data-node-id": node.id});
       if (visits.length) card.append(el("span", {class: "flow-run-mark flow-seq", "aria-label": `首次执行序号 ${visits[0].seq}`}, visits[0].seq));
       if (visits.some(step => stepFailed(step, edgeIndex))) card.classList.add("flow-returned");
       cards.set(node.id, card);
@@ -583,7 +588,7 @@ window.ExecutionFlow = (() => {
         if (!from || !to) continue;
         const points = wireRoute(from, to, obstacles, rect.width, rect.height, i);
         if (!points) continue;
-        const path = svgElement("path", {d: roundedPath(points)});
+        const path = svgElement("path", {d: roundedPath(points), "data-edge-id": edge.id});
         const title = svgElement("title");
         title.textContent = edge.condition || "";
         path.append(title);
@@ -617,7 +622,7 @@ window.ExecutionFlow = (() => {
       allButton.setAttribute("aria-pressed", !run);
       runButton.setAttribute("aria-pressed", run);
       const index = steps.indexOf(cursor);
-      count.textContent = trace ? `步骤 ${index + 1} / ${steps.length}` : "暂无执行记录";
+      count.textContent = steps.length ? `步骤 ${index + 1} / ${steps.length}` : "暂无执行记录";
       previous.disabled = index <= 0;
       next.disabled = index >= steps.length - 1;
       for (const [key, card] of cards) {

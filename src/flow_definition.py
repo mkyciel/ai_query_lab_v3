@@ -29,7 +29,7 @@ else:
     from security_policy import effective_sensitive_columns
 
 
-FLOW_DEFINITION_VERSION = "2.1"
+FLOW_DEFINITION_VERSION = "3.0"
 QUESTION_TIMEOUT_SECONDS = 35
 INTAKE_RETRY_LIMIT = 1
 SUPPLEMENT_LIMIT = 1
@@ -58,6 +58,8 @@ _LANES = {
 _NODES = (
     ("ask", "接收提问", "程序", "prepare", "记录问句、观测日、范围并计时", "用户问句", "开始时间、单题时限",
      "单题最长 {question_seconds} 秒。"),
+    ("rewrite", "追问改写与续跑", "程序，必要时模型", "prepare", "判断是否承接上文或恢复已点选口径",
+     "会话摘要或澄清选项", "独立问句或锁定清单", "自由追问最多改写一次，限时 5 秒。点选直接续跑。"),
     ("time", "识别时间说法", "程序", "prepare", "将时间说法换算成起止日期", "用户问句", "已识别区间、未识别说法",
      "未识别的时间交给模型处理，答案不能标为已核实。"),
     ("guard", "安全硬规则", "程序", "prepare", "在调用模型前执行硬性安全检查", "用户问句", "安全规则命中情况",
@@ -81,6 +83,8 @@ _NODES = (
     ("exec", "只读执行", "程序", "direct", "执行标准查询", "SQL", "结果、耗时", "执行失败则转工具循环。"),
     ("dcheck", "直算核对", "程序", "direct", "对照清单和指标口径核对执行结果", "SQL、清单、结果", "逐条核对结论",
      "核对不通过则转工具循环。"),
+    ("vqa", "参考已验证问答", "程序", "loop", "检索与目录兼容的历史已验证问答",
+     "问句、当前目录", "最多两条只读参考", "仅日常查询执行，参考示例仍须经过完整交付核对。"),
     ("decide", "决定下一步", "模型", "loop", "决定查资料、试跑或提交", "对话及工具历史", "下一步操作",
      "主循环最多 {main_rounds} 轮，累计 {main_tokens} Token，软超时 {main_soft_seconds:g} 秒。"),
     ("tool", "查资料和试跑", "程序", "loop", "执行本轮全部资料和试跑工具", "工具名、参数", "各工具结果及耗时",
@@ -105,6 +109,8 @@ _NODES = (
      "最多退回 {attribution_verify_retries} 次，依据真实执行结果填充数字。"),
     ("present", "整理结果", "程序", "presentation", "统一格式并呈现查询条件和最终状态", "原始结果、核对记录", "回答和状态",
      "依据执行结果与核对结论决定最终状态。"),
+    ("chart", "自动图表与口径卡", "程序", "presentation", "按查数结果推荐图表并整理来源",
+     "结果、核对标记、目录口径", "图表规格、口径卡", "未核实、空结果或含非有限数值时仅提供表格。"),
 )
 
 
@@ -117,7 +123,9 @@ def _edge(source, target, condition, suffix="", *, style="normal", parallel=None
 
 # 并行条件由执行方在记录时声明，路径上的普通边可用于任意分支。
 EDGES = (
-    _edge("ask", "time", "已接收提问"), _edge("time", "guard", "提取时间完成"),
+    _edge("ask", "time", "单轮提问"), _edge("ask", "rewrite", "会话提问或点选澄清选项"),
+    _edge("rewrite", "time", "以独立问句继续"), _edge("rewrite", "map", "使用已确认的查询清单续跑"),
+    _edge("time", "guard", "提取时间完成"),
     _edge("guard", "split", "安全硬规则放行"), _edge("split", "split", "格式错误，重试", style="return"),
     _edge("split", "map", "取得清单或用空清单继续"), _edge("map", "recheck", "目录映射完成"),
     _edge("recheck", "omit", "安全复查放行"), _edge("recheck", "ambig", "已发现歧义"),
@@ -125,14 +133,18 @@ EDGES = (
     _edge("omit", "ambig", "漏列检查结束"), _edge("ambig", "route", "可继续执行"),
     _edge("ambig", "present", "需要用户确认"),
     _edge("route", "compile", "标准指标直算", parallel="data"),
-    _edge("route", "decide", "需要使用模型工具", parallel="data"),
+    _edge("route", "decide", "评测模式需要使用模型工具", parallel="data"),
+    _edge("route", "vqa", "日常查询需要使用模型工具", parallel="data"),
+    _edge("vqa", "decide", "已完成参考检索，开始工具循环"),
     _edge("route", "psearch", "需要检索制度，复合题并行查数", parallel="policy"),
     _edge("route", "attr_ctx", "需要波动归因", parallel="data"),
     _edge("route", "fallback", "进入数据执行前已耗尽预算", style="fallback", parallel="data"),
     *(_edge(source, "fallback", "直算结束后模型预算已耗尽", style="fallback")
       for source in ("compile", "exec", "dcheck")),
     _edge("compile", "exec", "生成标准查询"), _edge("exec", "dcheck", "标准查询执行成功"),
-    *(_edge(node, "decide", "直算不支持、执行失败或核对未通过", style="fallback")
+    *(_edge(node, "decide", "评测模式下直算未完成，转工具循环", style="fallback")
+      for node in ("compile", "exec", "dcheck")),
+    *(_edge(node, "vqa", "日常查询直算未完成，转工具循环并检索参考", style="fallback")
       for node in ("compile", "exec", "dcheck")),
     _edge("decide", "decide", "模型未提交可执行操作，继续决策", style="return"),
     _edge("tool", "submit", "执行完探查工具后提交 SQL"),
@@ -168,6 +180,8 @@ EDGES = (
     *(_edge(node, "present", "触及敏感数据，立即拒答", "_rejected", style="reject")
       for node in ("guard", "recheck", "exec", "dcheck", "tool", "submit", "verify", "fallback", "attr_ctx", "attr_verify")),
     *(_edge("present", end, label) for end, label in _ENDS.items()),
+    _edge("present", "chart", "查数结果可整理图表和口径"),
+    *(_edge("chart", end, _ENDS[end]) for end in ("verified", "no_data", "unverified")),
 )
 _EDGE_INDEX = {edge["id"]: edge for edge in EDGES}
 _TRANSITIONS = {(edge["from"], edge["to"]) for edge in EDGES}
@@ -492,6 +506,17 @@ class FlowRecorder:
         except (ValueError, TypeError, AttributeError, OverflowError, RecursionError):
             self._mark_incomplete()
 
+    def retain_review_data(self, *, question, rewritten_question, sql, checklist, verification_badge, catalog_revision):
+        """审核需要完整清单与 SQL。脱敏改变 SQL 时保留空值以阻止入库。"""
+        safe_sql = self._redact(sql)
+        safe_checklist = self._redact(checklist)
+        self.metadata.update(
+            question=self._redact(question), rewritten_question=self._redact(rewritten_question),
+            sql=safe_sql if safe_sql == sql and isinstance(safe_checklist, dict) else None,
+            checklist=safe_checklist if isinstance(safe_checklist, dict) else {},
+            verification_badge=verification_badge, catalog_revision=catalog_revision,
+        )
+
     def finish(self, end):
         """记录实际终点并返回主响应使用的链路摘要。"""
         with self._lock:
@@ -559,8 +584,10 @@ class FlowTraceStore:
         """保存实时记录。磁盘出错时返回内存记录并标记不完整。"""
         trace_id = recorder.trace_id
         entry = recorder._archive()
+        isolated = bool(eval_mode or recorder.eval_mode or entry["metadata"].get("is_blind_or_eval"))
+        entry["metadata"]["is_blind_or_eval"] = isolated
         with self._lock:
-            if eval_mode or recorder.eval_mode:
+            if isolated:
                 self._remember(trace_id, entry)
                 return trace_id
             try:
@@ -648,6 +675,7 @@ class FlowTraceStore:
                 with closing(sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
                     return [{key: row.get(key) for key in (
                         "trace_id", "created_at", "question", "route", "end", "latency_ms", "llm_call_count",
+                        "status", "verification_badge",
                     )} for (payload,) in db.execute(
                         "SELECT m.payload FROM traces AS t JOIN trace_metadata AS m USING (trace_id) "
                         "ORDER BY t.history_seq DESC LIMIT ?", (limit,)

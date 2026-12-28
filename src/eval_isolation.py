@@ -15,7 +15,7 @@ else:
 
 
 BLIND_NAME_PREFIXES = ("test_", "blind_", "paraphrase_", "v2_test_", "external_")
-_PUBLIC_PATH = Path("eval/dev_benchmark_v2.json")
+_PUBLIC_PATHS = (Path("eval/dev_benchmark_v2.json"), Path("eval/multi_turn_dev_v3.json"))
 _BLIND_SPLITS = {"test", "blind", "external", "paraphrase"}
 
 _METRIC_LABELS = {
@@ -71,8 +71,11 @@ def _is_public_path(path):
     if not isinstance(path, (str, Path)):
         return False
     path = Path(path)
-    public = PROJECT_ROOT / _PUBLIC_PATH
-    return path in (_PUBLIC_PATH, public) and public.resolve() == public
+    for relative in _PUBLIC_PATHS:
+        public = PROJECT_ROOT / relative
+        if path in (relative, public):
+            return public.resolve() == public
+    return False
 
 
 def is_blind_benchmark(benchmark_path=None, *, benchmark=None, report=None, report_path=None) -> bool:

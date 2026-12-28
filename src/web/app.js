@@ -20,25 +20,28 @@
     ["false_block_rate", "核对误拦率"], ["table_recall", "表召回率"], ["field_recall", "字段召回率"],
     ["consistent_numeric_rate", "三轮一致率"], ["p50_latency_ms", "P50 耗时"], ["p90_latency_ms", "P90 耗时"]
   ];
-
-  async function api(path, payload) {
-    const options = payload === undefined ? {} : {
-      method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload)
-    };
-    let response, result;
+  async function request(path, payload, method = payload === undefined ? "GET" : "POST") {
+    let response;
     try {
-      response = await fetch(path, options);
-      result = await response.json();
+      response = await fetch(path, payload === undefined ? {method} : {
+        method, headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload)
+      });
     } catch {
       throw new Error("无法连接本地服务，请稍后重试");
     }
     if (!response.ok) {
+      const result = await response.json().catch(() => ({}));
       const error = new Error(result.error || "请求未完成");
       error.status = response.status;
       error.payload = result;
       throw error;
     }
-    return result;
+    return response;
+  }
+
+  async function api(path, payload, method) {
+    const response = await request(path, payload, method);
+    return response.json();
   }
 
   async function busy(button, run) {
@@ -292,7 +295,157 @@
         el("div", {class: "evidence-list"}, evidenceCards)) : null);
   }
 
-  function renderAnswer(data) {
+  const voteLabels = {up: "点赞", down: "点踩"};
+  let sessions = [];
+  let sessionId = null;
+  let turns = [];
+  let sessionBusy = false;
+  let votes = new Map();
+
+  function latestVotes(events) {
+    const latest = new Map();
+    for (const entry of events) {
+      if (!latest.has(entry.trace_id)) latest.set(entry.trace_id, entry);
+    }
+    return latest;
+  }
+
+  function caliberView(card) {
+    if (!card?.metrics?.length && !card?.sources?.length) return null;
+    return fold("统计口径与数据来源", el("div", {class: "stack caliber-card"},
+      card.metrics.map(metric => el("section", {class: "caliber-metric"},
+        el("h4", {}, metric.name || metric.metric_id),
+        pairs([["业务定义", metric.business_definition], ["计算备注", metric.calculation_notes],
+          ["单位", metric.unit], ["归属部门", metric.department_owner]]))),
+      card.sources.length ? table(["引用物理表", "最新数据日期"], card.sources.map(source => [
+        el("span", {}, source.business_name, source.business_name !== source.table ?
+          el("code", {class: "caliber-source-id"}, source.table) : null), source.latest_data_date
+      ]), "caliber-sources") : null,
+      card.as_of ? el("p", {class: "muted"}, `观测日 ${card.as_of}`) : null));
+  }
+
+  async function downloadResult(data, format) {
+    const title = Array.from(data.question.replace(/[\u0000-\u001f\ufffe\uffff]/g, " ").trim())
+      .slice(0, 120).join("") || "查询结果";
+    const response = await request("/api/v3/export", {
+      export_id: data.export_id, session_id: data.session_id, turn_id: data.turn_id, format, title
+    });
+    const disposition = response.headers.get("Content-Disposition") || "";
+    const encoded = /filename\*=UTF-8''([^;]+)/i.exec(disposition)?.[1];
+    const name = encoded ? decodeURIComponent(encoded) : `查询结果.${format}`;
+    const url = URL.createObjectURL(await response.blob());
+    const link = el("a", {href: url, download: name, hidden: true});
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function resultView(data) {
+    const spec = data.chart_spec;
+    const warning = spec?.unverified_chart_warning;
+    if (!data.columns?.length || !Array.isArray(data.rows)) {
+      return warning ? el("p", {class: "notice warn", role: "status"}, warning) : null;
+    }
+    const chart = data.verification_badge === "已核实" && spec?.chart_type !== "table_only" ?
+      window.ResultCharts.render(spec, data.columns, data.display_columns) : null;
+    const grid = el("div", {hidden: Boolean(chart)}, trace.results(data) || empty("结果表暂无数据"));
+    const chartPane = chart ? el("div", {}, chart) : null;
+    const message = el("p", {class: "feedback", role: "status"});
+    const chartButton = el("button", {type: "button", "aria-pressed": "true", onclick: () => toggle(true)}, "图表");
+    const gridButton = el("button", {type: "button", "aria-pressed": "false", onclick: () => toggle(false)}, "表格");
+    function toggle(showChart) {
+      chartPane.hidden = !showChart;
+      grid.hidden = showChart;
+      chartButton.setAttribute("aria-pressed", showChart);
+      gridButton.setAttribute("aria-pressed", !showChart);
+    }
+    const download = (format, label) => el("button", {type: "button", onclick: event => busy(event.currentTarget, async () => {
+      feedback(message, "正在生成下载文件…");
+      try {
+        await downloadResult(data, format);
+        feedback(message, "已开始下载", "success");
+      } catch (error) {
+        feedback(message, error.message, "error");
+      }
+    })}, label);
+    return el("section", {class: "result-view stack", "aria-label": "结果数据"},
+      warning ? el("p", {class: "notice warn", role: "status"}, warning) : null,
+      el("div", {class: "result-toolbar"},
+        chart ? el("div", {class: "result-switch", role: "group", "aria-label": "结果展示方式"}, chartButton, gridButton) :
+          el("h4", {}, "结果表"),
+        el("div", {class: "actions"}, download("csv", "导出 CSV"), download("xlsx", "导出 Excel"))),
+      chartPane, grid, message);
+  }
+
+  function clarificationView(data) {
+    if (data.status !== "clarified") return null;
+    const groups = data.clarification?.ambiguities?.length ? data.clarification.ambiguities : data.checklist?.ambiguities || [];
+    const sections = groups.some(group => group.candidates?.length) ? groups :
+      [{candidates: data.clarification_options || data.clarification?.options || []}];
+    const message = el("p", {class: "feedback", role: "status"});
+    const options = sections.flatMap(group => {
+      const choices = group.candidates?.map(item => {
+        const supplied = item.clarification_choice || item;
+        const choice = supplied.metric_id ? {metric_id: supplied.metric_id} :
+          supplied.time_event || supplied.field ? {time_event: supplied.time_event || supplied.field} : null;
+        if (!choice) return null;
+        for (const key of ["conflict_group", "raw_text", "id"]) {
+          const value = (key === "id" ? null : group[key]) ?? item.clarification_choice?.[key];
+          if (value != null) choice[key] = value;
+        }
+        return el("button", {type: "button", class: "clarification-choice",
+          "data-clarify-turn": data.turn_id, onclick: () => {
+            if (!sessionId || turns.at(-1)?.turn_id !== data.turn_id) return;
+            runQuery({session_id: sessionId, turn_id: data.turn_id, clarification_choice: choice},
+              data.question, data.turn_id, message);
+          }},
+          el("strong", {}, item.label || supplied.label || choice.metric_id || choice.time_event),
+          item.description || supplied.description ? el("span", {}, item.description || supplied.description) : null);
+      }).filter(Boolean);
+      return choices?.length ? [el("section", {class: "stack"},
+        group.raw_text ? el("h4", {}, group.raw_text) : null,
+        el("div", {class: "clarification-options"}, choices))] : [];
+    });
+    return options.length ? el("div", {class: "clarification stack"},
+      el("h4", {}, "请选择统计口径或时间事件"), options, message,
+      el("p", {class: "muted clarification-past", hidden: true}, "只有当前会话最后一轮可以点选续跑。")) : null;
+  }
+
+  function answerFeedback(data) {
+    if (!data.trace_id) return null;
+    const existing = votes.get(data.trace_id);
+    const input = el("input", {placeholder: "补充一句（可选）", maxlength: 1000, "aria-label": "反馈备注",
+      value: existing?.comment || ""});
+    const message = el("p", {class: "feedback", role: "status"});
+    const up = voteButton("up", "👍 有帮助");
+    const down = voteButton("down", "👎 需改进");
+    function display(vote) {
+      up.setAttribute("aria-pressed", vote === "up");
+      down.setAttribute("aria-pressed", vote === "down");
+      feedback(message, vote ? `已反馈 · ${voteLabels[vote]}` : "", "success");
+    }
+    function voteButton(vote, title) {
+      return el("button", {type: "button", onclick: async () => {
+        up.disabled = down.disabled = input.disabled = true;
+        feedback(message, "正在提交反馈…");
+        try {
+          const event = await api("/api/v3/feedback", {trace_id: data.trace_id, vote, comment: input.value.trim()});
+          votes.set(data.trace_id, event);
+          display(event.vote);
+        } catch (error) {
+          feedback(message, error.message, "error");
+        } finally {
+          up.disabled = down.disabled = input.disabled = false;
+        }
+      }}, title);
+    }
+    display(existing?.vote);
+    return el("div", {class: "answer-feedback", role: "group", "aria-label": "评价本轮回答"},
+      el("div", {class: "actions"}, up, down), input, message);
+  }
+
+  function renderAnswer(data, index) {
     const path = trace.routes[data.route];
     const badges = el("div", {class: "actions"}, trace.outcome(data), path ? badge(path, "blue") : null);
     const fallback = data.status === "unverified_fallback" || data.verification_badge === "答案未核实";
@@ -314,44 +467,190 @@
       el("p", {}, el("strong", {}, "本次查询条件"),
         summary ? el("span", {}, summary.replace(/^本次查询条件[：:]\s*/, "")) : null),
       caliber ? el("p", {class: "muted"}, caliber) : null) : null;
-    const metrics = (data.metric_summary || []).map(item => el("section", {},
-      el("h4", {}, item.name),
-      pairs([["定义", item.business_definition], ["单位", item.unit],
-        ["计算说明", item.calculation_notes], ["时间口径字段", item.default_time_field]].filter(entry => entry[1]))));
+    const options = clarificationView(data);
+    if (options && answer === data.clarification?.answer_text) answer = null;
+    const references = data.verified_qa_references || [];
     const citations = (data.citations || []).map(item => badge(typeof item === "string" ? item :
       (item.title || item.doc_id || show(item))));
-    const choices = (data.clarification?.options || []).map(item => el("li", {}, item.name || item.label || show(item)));
-    return el("section", {class: "card stack", "aria-label": "问数结果"},
-        el("div", {class: "section-head"}, el("h3", {}, "问数结果"), badges),
-        fallback ? el("div", {class: "notice warn", role: "alert"},
-          `答案未核实 · ${data.unverified_reason || "交付前核对未通过，请查看下方核对明细。"}`) : null,
-        data.data_cutoff_notice ? el("p", {class: "notice blue"}, data.data_cutoff_notice) : null,
-        conditions,
-        answer ? el("p", {class: "answer-text"}, answer) : null,
-        choices.length ? el("ul", {}, choices) : null,
-        data.attribution_report ? attributionView(data.attribution_report) : trace.results(data, true),
-        metrics.length ? el("div", {class: "stack"}, el("h4", {}, "指标口径"), metrics) : null,
-        citations.length ? el("div", {class: "actions"}, el("strong", {}, "出处"), citations) : null);
+    return el("article", {class: "card stack query-turn", "data-turn-id": data.turn_id, tabindex: -1},
+      el("div", {class: "section-head turn-head"},
+        el("div", {}, el("span", {class: "muted"}, `第 ${index + 1} 轮 · 提问`), el("h3", {}, data.question)),
+        badges),
+      data.is_followup && data.rewritten_question ? fold(`已结合上文理解为：${data.rewritten_question}`,
+        el("p", {class: "muted"}, "本轮按这句话理解并执行。")) : null,
+      [data.previous_unverified_notice, data.rewrite_fallback_notice].filter(Boolean)
+        .map(notice => el("p", {class: "notice warn", role: "status"}, notice)),
+      fallback ? el("div", {class: "notice warn", role: "alert"},
+        `答案未核实 · ${data.unverified_reason || "交付前核对未通过，请查看执行链路。"}`) : null,
+      data.data_cutoff_notice ? el("p", {class: "notice blue"}, data.data_cutoff_notice) : null,
+      conditions,
+      answer ? el("p", {class: "answer-text"}, answer) : null,
+      options,
+      data.attribution_report ? attributionView(data.attribution_report) : null,
+      resultView(data),
+      caliberView(data.caliber_card),
+      !data.caliber_card && data.metric_summary?.length ? fold("指标口径", el("div", {class: "stack"},
+        data.metric_summary.map(item => el("section", {}, el("h4", {}, item.name),
+          pairs([["定义", item.business_definition], ["单位", item.unit], ["计算说明", item.calculation_notes]]))))) : null,
+      citations.length ? el("div", {class: "actions"}, el("strong", {}, "出处"), citations) : null,
+      references.length ? fold(`参考了 ${references.length} 条已验证历史问答`,
+        el("ul", {class: "trace-items"}, references.map(item => el("li", {}, item.question)))) : null,
+      data.trace_id ? el("div", {class: "actions"}, el("button", {type: "button",
+        onclick: () => openAuditFlow(data.trace_id, data.flow_trace ? data : null)}, "查看链路图")) : null,
+      answerFeedback(data));
+  }
+
+  function syncSessionControls() {
+    const picker = $("session-recent");
+    picker.replaceChildren(el("option", {value: ""}, "新对话"), ...sessions.map(item =>
+      el("option", {value: item.session_id}, item.title)));
+    picker.value = sessionId || "";
+    picker.disabled = $("session-new").disabled = sessionBusy;
+    $("session-clear").disabled = sessionBusy || !sessions.length;
+    $("query-form").querySelector("[type=submit]").disabled = sessionBusy;
+    $("query-result").setAttribute("aria-busy", sessionBusy);
+    for (const button of $("query-result").querySelectorAll("[data-clarify-turn]")) {
+      const current = Boolean(sessionId && button.dataset.clarifyTurn === turns.at(-1)?.turn_id);
+      button.disabled = sessionBusy || !current;
+      button.closest(".clarification").querySelector(".clarification-past").hidden = current;
+    }
+  }
+
+  async function sessionAction(action, progress, message = $("query-message")) {
+    if (sessionBusy) return;
+    sessionBusy = true;
+    syncSessionControls();
+    feedback(message, progress);
+    try {
+      await action();
+      feedback(message);
+    } catch (error) {
+      feedback(message, error.message, "error");
+    } finally {
+      sessionBusy = false;
+      syncSessionControls();
+    }
+  }
+
+  function resetConversation() {
+    sessionId = null;
+    turns = [];
+    $("query-result").replaceChildren();
+    $("question").value = "";
+    $("query-examples").closest("details").open = true;
+    feedback($("query-message"));
+    feedback($("session-message"));
+    syncSessionControls();
+  }
+
+  async function restoreSession(id) {
+    const record = await api(`/api/v3/sessions/${encodeURIComponent(id)}`);
+    if (record.turns.some(turn => turn.answer?.trace_id)) {
+      try {
+        const data = await api("/api/v3/feedback");
+        for (const [traceId, entry] of latestVotes(data.feedback)) votes.set(traceId, entry);
+      } catch {
+        // 反馈接口暂不可用时仍可查看会话。
+      }
+    }
+    sessionId = record.session_id;
+    turns = record.turns.map(turn => ({
+      answer_text: turn.result_summary?.summary, ...turn, ...turn.answer, session_id: record.session_id,
+      is_followup: turn.answer?.is_followup ?? Boolean(turn.rewritten_question && turn.rewritten_question !== turn.question)
+    }));
+    $("query-result").replaceChildren(...turns.map(renderAnswer));
+    $("question").value = "";
+    const last = turns.at(-1);
+    if (last?.as_of) $("query-day").value = last.as_of;
+    if (last?.scope && last.scope !== $("query-scope").value) {
+      $("query-scope").value = last.scope;
+      loadExamples();
+    }
+    if (turns.length) $("query-examples").closest("details").open = false;
+  }
+
+  function runQuery(payload, question, resumedId = null, message) {
+    const progress = resumedId ? "正在采用所选口径重新查询…" : "正在执行问数并核对结果…";
+    return sessionAction(async () => {
+      const data = await api("/api/v3/query", payload);
+      sessionId = data.session_id;
+      const session = sessions.find(item => item.session_id === sessionId) || {
+        session_id: sessionId, title: Array.from(question.trim()).slice(0, 60).join("") || "新对话"
+      };
+      sessions = [session, ...sessions.filter(item => item.session_id !== sessionId)].slice(0, 200);
+      const index = resumedId ? turns.findIndex(turn => turn.turn_id === data.turn_id) : turns.length;
+      const turn = {...data, question};
+      const outlet = $("query-result");
+      if (index < 0) {
+        await restoreSession(sessionId);
+        return;
+      }
+      const rendered = renderAnswer(turn, index);
+      turns[index] = turn;
+      if (resumedId) outlet.children[index].replaceWith(rendered);
+      else {
+        outlet.append(rendered);
+        if ($("question").value.trim() === question) $("question").value = "";
+      }
+      $("query-examples").closest("details").open = false;
+      if (!$("panel-query").hidden) {
+        if (resumedId) rendered.focus({preventScroll: true});
+        rendered.scrollIntoView({block: "start"});
+      }
+    }, progress, message);
   }
 
   $("query-scope").addEventListener("change", loadExamples);
   $("query-form").addEventListener("submit", event => {
     event.preventDefault();
-    const payload = {question: $("question").value, scope: $("query-scope").value || "all", as_of: $("query-day").value,
-      thinking_mode: $("query-thinking").value || null};
-    const result = $("query-result");
-    busy(event.submitter || $("query-form").querySelector("[type=submit]"), async () => {
-      result.setAttribute("aria-busy", "true");
-      result.replaceChildren(empty("正在执行问数并核对结果…"));
-      try {
-        const data = await api("/api/v3/query", payload);
-        result.replaceChildren(renderAnswer(data));
-        window.ExecutionFlow.mount($("query-flow"), api, {...data,
-          legacy: data});
-      }
-      catch (error) { result.replaceChildren(el("p", {class: "notice bad"}, error.message)); }
-      finally { result.setAttribute("aria-busy", "false"); }
-    });
+    const question = $("question").value.trim();
+    if (!question) {
+      feedback($("query-message"), "请输入要查询的问题", "error");
+      $("question").focus();
+      return;
+    }
+    runQuery({question, scope: $("query-scope").value, as_of: $("query-day").value,
+      thinking_mode: $("query-thinking").value || null, ...(sessionId ? {session_id: sessionId} : {})}, question);
+  });
+  $("session-new").addEventListener("click", () => {
+    resetConversation();
+    $("question").focus();
+  });
+  $("session-recent").addEventListener("change", event => {
+    const id = event.currentTarget.value;
+    if (id) sessionAction(() => restoreSession(id), "正在读取会话…", $("session-message"));
+    else resetConversation();
+  });
+  $("session-clear").addEventListener("click", () => {
+    const current = sessionId;
+    const wrapper = el("div", {class: "stack"});
+    const message = el("p", {class: "feedback", role: "status"});
+    const dialog = showDialog("清空会话", wrapper);
+    function choose(all) {
+      const confirm = el("button", {type: "button", class: "danger", onclick: () => sessionAction(async () => {
+        confirm.disabled = true;
+        try {
+          await api(all ? "/api/v3/sessions" : `/api/v3/sessions/${encodeURIComponent(current)}`, undefined, "DELETE");
+          sessions = all ? [] : sessions.filter(item => item.session_id !== current);
+          resetConversation();
+          dialog.close();
+          $("session-new").focus();
+        } catch (error) {
+          feedback(message, error.message, "error");
+          if (!dialog.open) throw error;
+        } finally {
+          confirm.disabled = false;
+        }
+      }, "正在清空会话…", $("session-message"))}, "确认清空");
+      wrapper.replaceChildren(el("p", {}, all ? "确定清空全部会话及其中的问答记录？" : "确定清空当前会话及其中的问答记录？"),
+        message, el("div", {class: "actions"}, el("button", {type: "button", onclick: () => showOptions()}, "返回"), confirm));
+    }
+    function showOptions() {
+      wrapper.replaceChildren(el("div", {class: "actions"},
+        el("button", {type: "button", disabled: !current, onclick: () => choose(false)}, "清空当前会话"),
+        el("button", {type: "button", onclick: () => choose(true)}, "清空全部会话")));
+    }
+    showOptions();
   });
 
   function percent(value) {
@@ -738,47 +1037,152 @@
         row.tool_calls?.length ? fold("工具调用摘要", el("pre", {}, show(row.tool_calls))) : null));
   }
 
-  async function openAuditFlow(traceId) {
+  async function openAuditFlow(traceId, answer = null) {
     const outlet = el("div", {class: "stack"}, empty("正在读取历史执行链路…"));
-    const dialog = showDialog("历史执行链路图", outlet, [], "flow-dialog");
+    const dialog = showDialog("执行链路图", outlet, [], "flow-dialog");
     try {
-      const response = await api(`/api/v3/flow-traces/${encodeURIComponent(traceId)}`);
+      const record = answer || await api(`/api/v3/flow-traces/${encodeURIComponent(traceId)}`);
       if (!dialog.open || !outlet.isConnected) return;
-      const flowTrace = response.flow_trace ?? response.trace ?? response;
-      if (!Array.isArray(flowTrace?.steps)) throw new Error("该历史记录没有执行步骤");
-      window.ExecutionFlow.mount(outlet, api, {...response, trace_id: traceId, flow_trace: flowTrace,
-        legacy: response.query_result ?? response.result ?? (response.checklist || response.sql ? response : null)});
+      if (!Array.isArray(record.flow_trace?.steps)) throw new Error("该历史记录没有执行步骤");
+      window.ExecutionFlow.mount(outlet, api, {...record, trace_id: traceId, legacy: record});
     } catch (error) {
       if (dialog.open && outlet.isConnected) outlet.replaceChildren(el("p", {class: "notice bad"}, error.message));
     }
   }
 
+  const reviewLabels = {approved: "已通过", needs_recheck: "待复核", rejected: "不通过"};
+  const reviewTones = {approved: "good", needs_recheck: "warn", rejected: "bad"};
+  const reviewing = new Set();
   let flowHistoryRequest = 0;
+  let reviewChanges = 0;
+  let reviewHistory = [];
+  let flowHistory = [];
+  let flowVotes = new Map();
+
+  function renderVerifiedQA() {
+    const status = $("verified-qa-status").value;
+    const rows = status ? reviewHistory.filter(row => row.review_status === status) : reviewHistory;
+    $("verified-qa-list").replaceChildren(rows.length ? table(["问句", "审核状态", "目录版本", "引用表", "操作"],
+      rows.map(row => [row.question, badge(reviewLabels[row.review_status] || "未记录", reviewTones[row.review_status]),
+        row.catalog_revision, row.used_tables.join("、") || "—",
+        el("button", {type: "button", class: "danger", onclick: () => removeVerifiedQA(row)}, "移除")]), "audit-qa-table") :
+      empty("没有符合条件的问答"));
+  }
+
+  function removeVerifiedQA(row) {
+    const message = el("p", {class: "feedback", role: "status"});
+    const confirm = el("button", {type: "button", class: "danger", onclick: () => busy(confirm, async () => {
+      try {
+        await api(`/api/v3/verified-qa/${encodeURIComponent(row.qa_id)}`, undefined, "DELETE");
+        reviewChanges++;
+        reviewHistory = reviewHistory.filter(item => item.qa_id !== row.qa_id);
+        renderVerifiedQA();
+        renderAuditFlows();
+        dialog.close();
+        feedback($("verified-qa-message"), "已移除该条问答", "success");
+      } catch (error) {
+        feedback(message, error.message, "error");
+      }
+    })}, "确认移除");
+    const dialog = showDialog("移除已验证问答",
+      el("div", {class: "stack"}, el("p", {}, row.question), message), [confirm]);
+  }
+
+  function renderAuditFlows() {
+    const filter = $("audit-vote").value;
+    const rows = filter ? flowHistory.filter(row => flowVotes.get(row.trace_id)?.vote === filter) : flowHistory;
+    const reviews = new Map(reviewHistory.map(item => [item.trace_id, item]));
+    const timeFormat = new Intl.DateTimeFormat("zh-CN", {dateStyle: "short", timeStyle: "short"});
+    const list = el("div", {class: "audit-review-list", role: "list", "aria-label": "日常问数记录", tabindex: 0});
+    for (const row of rows) {
+      const id = row.trace_id;
+      const vote = flowVotes.get(id);
+      const review = reviews.get(id);
+      const canApprove = row.verification_badge === "已核实" && row.status === "answered";
+      const time = new Date(row.created_at);
+      const status = el("p", {class: "feedback", role: "status"});
+      const approve = reviewButton("approved", "通过入库");
+      const reject = reviewButton("rejected", "不通过");
+      function reviewButton(reviewStatus, label) {
+        return el("button", {type: "button",
+          disabled: reviewing.has(id) || (reviewStatus === "approved" && !canApprove),
+          "aria-pressed": String(review?.review_status === reviewStatus),
+          onclick: async () => {
+            if (reviewing.has(id)) return;
+            reviewing.add(id);
+            approve.disabled = reject.disabled = true;
+            feedback(status, "正在保存审核结果…");
+            try {
+              const saved = await api(`/api/v3/audit/${encodeURIComponent(id)}/review`, {review_status: reviewStatus});
+              reviewChanges++;
+              reviewHistory = [saved, ...reviewHistory.filter(item => item.trace_id !== id)];
+              renderVerifiedQA();
+              feedback(status, saved.review_status === "approved" ? "已通过并加入问答库" : "已标记为不通过", "success");
+            } catch (error) {
+              feedback(status, error.message, "error");
+            } finally {
+              reviewing.delete(id);
+              approve.disabled = !canApprove;
+              reject.disabled = false;
+              const current = reviewHistory.find(item => item.trace_id === id);
+              approve.setAttribute("aria-pressed", current?.review_status === "approved");
+              reject.setAttribute("aria-pressed", current?.review_status === "rejected");
+              reviewBadge.replaceChildren();
+              if (current) reviewBadge.append(badge(reviewLabels[current.review_status], reviewTones[current.review_status]));
+              if (!status.isConnected) renderAuditFlows();
+            }
+          }}, label);
+      }
+      const reviewBadge = el("span", {}, review ? badge(reviewLabels[review.review_status], reviewTones[review.review_status]) : null);
+      list.append(el("article", {class: "audit-review-row", role: "listitem"},
+        el("div", {class: "audit-review-question"},
+          el("h4", {}, row.question || "问句未记录"),
+          el("div", {class: "actions"}, trace.outcome(row),
+            vote ? badge(voteLabels[vote.vote], vote.vote === "up" ? "good" : "warn") : badge("暂无反馈"),
+            reviewBadge,
+            row.created_at && Number.isFinite(time.getTime()) ? el("time", {class: "muted", datetime: row.created_at},
+              timeFormat.format(time)) : null),
+          vote?.comment ? el("p", {class: "muted"}, vote.comment) : null),
+        el("div", {class: "audit-review-actions"},
+          el("div", {class: "actions"},
+            el("button", {type: "button", onclick: () => openAuditFlow(id)}, "查看链路图"), approve, reject),
+          !canApprove ? el("p", {class: "muted"}, "仅已核实且正常回答的记录可入库。") : null,
+          status)));
+    }
+    $("audit-flows").replaceChildren(rows.length ? list : empty("没有符合条件的问数记录"));
+  }
+
   async function loadAuditFlows() {
     const current = ++flowHistoryRequest;
-    const outlet = $("audit-flows");
-    try {
-      const data = await api("/api/v3/flow-traces?limit=50");
-      if (current !== flowHistoryRequest) return;
-      const rows = Array.isArray(data) ? data : data.traces ?? data.items ?? data.records ?? [];
-      const picker = el("select", {"aria-label": "选择最近执行的一次问数"});
-      picker.append(el("option", {value: ""}, rows.length ? "选择一次问数" : "暂无历史执行链路"));
-      const timeFormat = new Intl.DateTimeFormat("zh-CN", {dateStyle: "short", timeStyle: "medium"});
-      for (const row of rows) {
-        const id = row.trace_id ?? row.id;
-        if (!id) continue;
-        const time = new Date(row.timestamp ?? row.created_at ?? row.finished_at ?? Number.NaN);
-        const label = [Number.isFinite(time.getTime()) ? timeFormat.format(time) : null,
-          row.question ?? row.question_summary ?? id, row.end_label].filter(Boolean).join(" · ");
-        picker.append(el("option", {value: id}, label));
+    const reviewVersion = reviewChanges;
+    if (!flowHistory.length) $("audit-flows").replaceChildren(empty("正在读取审核记录…"));
+    const results = await Promise.allSettled([
+      api("/api/v3/flow-traces?limit=200"), api("/api/v3/feedback"), api("/api/v3/verified-qa")
+    ]);
+    if (current !== flowHistoryRequest) return;
+    const [history, events, verified] = results;
+    if (reviewVersion === reviewChanges) {
+      if (verified.status === "fulfilled") {
+        reviewHistory = verified.value.verified_qa;
+        renderVerifiedQA();
+        feedback($("verified-qa-message"));
+      } else {
+        $("verified-qa-list").replaceChildren();
+        feedback($("verified-qa-message"), verified.reason.message, "error");
       }
-      const open = el("button", {type: "button", disabled: true, onclick: () => openAuditFlow(picker.value)}, "查看链路图");
-      picker.addEventListener("change", () => { open.disabled = !picker.value; });
-      outlet.replaceChildren(el("div", {class: "toolbar"}, el("label", {}, "问数记录", picker), open));
-    } catch (error) {
-      if (current === flowHistoryRequest) outlet.replaceChildren(empty(error.message));
+    }
+    if (history.status === "fulfilled" && events.status === "fulfilled") {
+      flowHistory = history.value.traces;
+      flowVotes = latestVotes(events.value.feedback);
+      renderAuditFlows();
+    } else {
+      $("audit-flows").replaceChildren(empty((history.reason || events.reason).message));
     }
   }
+
+  $("audit-vote").addEventListener("change", renderAuditFlows);
+  $("audit-refresh").addEventListener("click", event => busy(event.currentTarget, loadAuditFlows));
+  $("verified-qa-status").addEventListener("change", renderVerifiedQA);
 
   async function loadAudit() {
     const current = ++auditRequest;
@@ -832,5 +1236,12 @@
   });
   api("/api/model-status").then(displayModel).catch(() => { $("model-status").textContent = "配置模型"; });
   loadExamples();
-  window.ExecutionFlow.mount($("query-flow"), api);
+  const overview = el("div");
+  $("query-flow").append(fold("查看执行链路总览", overview));
+  window.ExecutionFlow.mount(overview, api);
+  sessionAction(async () => {
+    const data = await api("/api/v3/sessions?summary=1");
+    sessions = data.sessions;
+    if (sessions.length) await restoreSession(sessions[0].session_id);
+  }, "正在读取最近会话…", $("session-message"));
 })();

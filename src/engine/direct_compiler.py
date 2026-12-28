@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from datetime import date, timedelta
 
 import sqlglot
@@ -14,12 +15,12 @@ if __package__ == "src.engine":
     from ..catalog.store import CatalogStore, _FORMULA_REF
     from ..project_paths import DEFAULT_AS_OF
     from ..security_policy import SQLExecutionError, _validate_readonly_sql, sql_identifier
-    from ..time_resolver import normalize_period_bounds
+    from ..time_resolver import extract_time_coverage, normalize_period_bounds
 else:
     from catalog.store import CatalogStore, _FORMULA_REF
     from project_paths import DEFAULT_AS_OF
     from security_policy import SQLExecutionError, _validate_readonly_sql, sql_identifier
-    from time_resolver import normalize_period_bounds
+    from time_resolver import extract_time_coverage, normalize_period_bounds
 
 
 class DirectCompilationError(ValueError):
@@ -239,8 +240,57 @@ def _bind(tree, bindings):
     )
 
 
+def _current_as_of(catalog):
+    return catalog._data["policies"].get("default_as_of") or DEFAULT_AS_OF
+
+
+_STOCK_MODES = {"current_only", "point_in_time"}
+_CUTOFF_TEXT = re.compile(
+    r"(?:截至|截止到?|截止至)\s*(?:当前观测日|观测日|目前|现在|(?P<date>\d{4}-\d{2}-\d{2}))"
+)
+
+
+def _current_stock_snapshot(condition, metric_cards, current_as_of, as_of):
+    if (condition.get("start") or condition.get("end_exclusive") or not metric_cards
+            or any(card.get("as_of_mode") not in _STOCK_MODES for card in metric_cards)):
+        return False
+    raw = (condition.get("raw_text") or "").strip()
+    cutoff = _CUTOFF_TEXT.fullmatch(raw)
+    explicit = condition.get("as_of")
+    if cutoff:
+        return (cutoff["date"] or as_of) == current_as_of and explicit in (None, "", current_as_of)
+    if condition.get("time_mode") != "up_to_as_of" or explicit != current_as_of:
+        return False
+    coverage = extract_time_coverage(raw, as_of)
+    return not coverage["unrecognized"] and all(
+        bound["time_mode"] == "as_of_snapshot" for bound in coverage["resolved"]
+    )
+
+
+def _historical_stock_day(condition, current_day, as_of):
+    mode = condition.get("time_mode")
+    if mode == "as_of_snapshot":
+        return _date(condition.get("as_of") or as_of)
+    reference = _date(condition.get("as_of") or as_of) if mode == "up_to_as_of" else current_day
+    if condition.get("start"):
+        return reference if mode == "up_to_as_of" and condition.get("as_of") else None
+    if end := condition.get("end_exclusive"):
+        return min(reference, _date(end) - timedelta(days=1))
+    if mode != "up_to_as_of":
+        return None
+    raw = (condition.get("raw_text") or "").strip()
+    if raw:
+        cutoff = _CUTOFF_TEXT.fullmatch(raw)
+        if cutoff and cutoff["date"]:
+            return _date(cutoff["date"])
+        bounds = normalize_period_bounds(raw, condition.get("as_of") or as_of)
+        if bounds and not bounds.get("start") and bounds.get("end_exclusive"):
+            return _date(bounds["end_exclusive"]) - timedelta(days=1)
+    return reference
+
+
 def _scalar_custom(metric, catalog, conditions, observed):
-    if observed != DEFAULT_AS_OF and metric.get("as_of_mode") == "current_only":
+    if observed != _current_as_of(catalog) and metric.get("as_of_mode") == "current_only":
         raise DirectCompilationError("该指标的自定义口径仅支持当前观测日")
     _validate_readonly_sql(metric["custom_sql"])
     tree = _parse(metric["custom_sql"])
@@ -303,6 +353,7 @@ class _MetricQuery:
         self.catalog = catalog
         self.metric = metric
         self.as_of = as_of
+        self.current_as_of = _current_as_of(catalog)
         self.sources = {}
         self.extra_where = []
         self.population = None
@@ -317,7 +368,7 @@ class _MetricQuery:
             self.from_sql = config["from_sql"]
             where = [*_terms(config.get("base_where")), config["maturity_expr"]]
             measure = config["measure_expr"]
-            if self.as_of != DEFAULT_AS_OF:
+            if self.as_of != self.current_as_of:
                 replacement = config.get("historical_replacements") or {}
                 due = config.get("historical_due_expr")
                 if not replacement or not due:
@@ -345,7 +396,7 @@ class _MetricQuery:
         return measure
 
     def _custom_measure(self):
-        if self.as_of != DEFAULT_AS_OF and self.metric.get("as_of_mode") == "current_only":
+        if self.as_of != self.current_as_of and self.metric.get("as_of_mode") == "current_only":
             raise DirectCompilationError("该指标的自定义口径仅支持当前观测日")
         tree = _parse(self.metric["custom_sql"])
         if not isinstance(tree, exp.Select) or len(tree.expressions) != 1 or any(
@@ -408,7 +459,7 @@ class _MetricQuery:
 
     def link_dimensions(self, fields, measure, snapshot_requested):
         original_sources = self.sources
-        historical = self.linked.get("historical_snapshot") if self.as_of != DEFAULT_AS_OF and snapshot_requested else None
+        historical = self.linked.get("historical_snapshot") if self.as_of != self.current_as_of and snapshot_requested else None
         targets = dict.fromkeys(field.split(".", 1)[0] for field in fields if field and "." in field)
         if historical:
             targets[self.linked["join_table"]] = None
@@ -471,9 +522,9 @@ class _MetricQuery:
                 self.field(time_field)
                 if default_time and time_field != default_time:
                     raise DirectCompilationError("快照观测日与指标登记的时间字段不匹配")
-            if self.as_of > DEFAULT_AS_OF:
+            if self.as_of > self.current_as_of:
                 raise DirectCompilationError("快照观测日晚于当前观测日")
-            if self.as_of < DEFAULT_AS_OF and not (self.snapshot or self.linked.get("historical_snapshot")):
+            if self.as_of < self.current_as_of and not (self.snapshot or self.linked.get("historical_snapshot")):
                 raise DirectCompilationError("该指标没有可用于历史观测日的快照配置")
             return time_field
         start, end = _period_bounds(condition, self.as_of)
@@ -503,7 +554,7 @@ def _order_and_limit(sort, metric, groups):
 
 
 def compile_direct_metric(
-    checklist: dict, catalog: CatalogStore, *, as_of: str = DEFAULT_AS_OF, scope: str | None = None,
+    checklist: dict, catalog: CatalogStore, *, as_of: str | None = None, scope: str | None = None,
 ) -> dict:
     """生成 SQL 与实际消费的字段、筛选和指标口径说明。"""
     try:
@@ -539,11 +590,54 @@ def _compile(checklist, catalog, as_of, scope):
         applies = condition.get("applies_to_metrics")
         if applies and not set(applies) <= ({item.get("id"), item["metric_id"]} - {None}):
             raise DirectCompilationError("清单条件未明确适用于当前指标")
+    current_as_of = _current_as_of(catalog)
+    as_of = current_as_of if as_of is None else as_of
+    if metric.get("as_of_mode") in _STOCK_MODES:
+        request_day, current_day = _date(as_of), _date(current_as_of)
+        tomorrow = (request_day + timedelta(days=1)).isoformat()
+        # 执行清单会给完全超出观测日的区间追加上界，使查询按原路径返回空结果。
+        observation_caps = [
+            dict(item, time_mode="up_to_as_of", start=None, end_exclusive=tomorrow)
+            for item in conditions if item.get("start") and item.get("end_exclusive")
+            and tomorrow <= item["start"] < item["end_exclusive"]
+        ]
+        historical_days = set()
+        normalized = []
+        for condition in conditions:
+            if _current_stock_snapshot(condition, [metric], current_as_of, as_of):
+                condition = dict(condition, time_mode="as_of_snapshot", as_of=current_as_of)
+            day = None if condition in observation_caps else _historical_stock_day(condition, current_day, as_of)
+            if day is not None and day < current_day:
+                if condition.get("start"):
+                    raise DirectCompilationError("历史时点需要转交工具循环，不能直接与日期区间合并")
+                historical_days.add(day)
+                condition = dict(condition, time_mode="as_of_snapshot", as_of=day.isoformat(),
+                                 start=None, end_exclusive=None)
+            normalized.append(condition)
+        if metric.get("as_of_mode") == "point_in_time" and request_day < current_day and not normalized:
+            historical_days.add(request_day)
+            normalized.append({"time_mode": "as_of_snapshot", "as_of": as_of})
+        if historical_days and not (
+            metric.get("snapshot_config") or (metric.get("linked_dimensions") or {}).get("historical_snapshot")
+        ):
+            raise DirectCompilationError("该指标没有可用的历史快照配置，历史时点需要转交工具循环")
+        if historical_days and any(item.get("time_mode") != "as_of_snapshot" for item in normalized):
+            raise DirectCompilationError("历史快照与日期区间并用时需要转交工具循环")
+        conditions = normalized
     snapshot_conditions = [condition for condition in conditions if condition.get("time_mode") == "as_of_snapshot"]
     if len({condition["as_of"] for condition in snapshot_conditions if condition.get("as_of")}) > 1:
         raise DirectCompilationError("直算无法在同一查询中合并多个快照观测日")
     observed = next((condition["as_of"] for condition in snapshot_conditions if condition.get("as_of")), as_of)
-    _date(observed)
+    observed_day = _date(observed)
+    if metric.get("as_of_mode") == "current_only":
+        request_day, current_day = _date(as_of), _date(current_as_of)
+        if request_day < current_day or observed_day < request_day or any(
+            (condition.get("as_of") and _date(condition["as_of"]) < current_day)
+            or (condition.get("start") is None and condition.get("end_exclusive")
+                and _date(condition["end_exclusive"]) <= current_day)
+            for condition in conditions
+        ):
+            raise DirectCompilationError("该指标仅支持当前观测日，历史时点需要转交工具循环")
     time_field = metric.get("default_time_field")
     main = metric.get("source_table") or (time_field or "").rpartition(".")[0]
     requested = checklist.get("requested_source")
@@ -551,12 +645,15 @@ def _compile(checklist, catalog, as_of, scope):
         raise DirectCompilationError("指定数据来源与指标的默认来源不一致")
     sql = None
     applied, notes, groups = [], [], []
-    if not filters and not dimensions and not metric.get("snapshot_config"):
+    linked_snapshot = (metric.get("linked_dimensions") or {}).get("historical_snapshot")
+    if not filters and not dimensions and not metric.get("snapshot_config") and not (
+        linked_snapshot and snapshot_conditions and observed != current_as_of
+    ):
         mode = metric.get("compose_mode")
         if mode == "custom_sql":
             sql = _scalar_custom(metric, catalog, conditions, observed)
         elif mode in {"ratio", "formula"}:
-            if observed < DEFAULT_AS_OF and snapshot_conditions:
+            if observed < current_as_of and snapshot_conditions:
                 raise DirectCompilationError("该指标没有可用于历史观测日的快照配置")
             sql = _cross_table_scalar(metric, catalog, conditions, observed)
     if sql is None:

@@ -326,9 +326,10 @@ class FlowCoverageTests(unittest.TestCase):
             reading = next(step for step in visited if step["node_id"] == "pread")
             self.assertEqual(len(reading["previous_seq"]), 2)
         self.assertEqual(fallback_modes, {0, 1})
-        self.assertEqual(nodes, set(actors))
+        self.assertEqual(nodes, set(actors) - {"rewrite", "vqa"})
         self.assertEqual(ends, {item["id"] for item in definition["end_states"]})
-        self.assertEqual(edges, {item["id"] for item in definition["edges"]})
+        self.assertEqual(edges, {item["id"] for item in definition["edges"]
+                                 if not {"rewrite", "vqa"}.intersection((item["from"], item["to"]))})
 
     @staticmethod
     def _invalidate_attribution_sql(draft, tables, calls, catalog, **kwargs):
@@ -470,7 +471,11 @@ class FlowCoverageTests(unittest.TestCase):
             with patch.object(flow, "FLOW_TRACE_STORE", store), patch.object(app, "FLOW_TRACE_STORE", store), patch.object(
                 app.llm_audit, "LLM_LOGS_DIR", root / "logs",
             ), patch.object(app.llm_audit, "request_chat_completion", return_value=completion):
-                result = pipeline.run_query_v3(_INTAKE_SQL, catalog=self.catalog, config={})
+                result = pipeline.run_query_v3(
+                    _INTAKE_SQL, catalog=self.catalog, config={},
+                    session_store=pipeline.SessionStore(root / "sessions.db"),
+                    verified_qa_store=pipeline.VerifiedQAStore(root / "verified_qa.db"),
+                )
                 web = app.Workbench(CatalogEditor(), root)
                 logs = web.read("/api/v3/llm-logs", lambda key, default=None: default)["logs"]
                 self.assertEqual(logs[0]["trace_id"], result["trace_id"])
@@ -500,7 +505,11 @@ class FlowCoverageTests(unittest.TestCase):
                 for name in methods:
                     stack.enter_context(patch.object(flow.FlowRecorder, name, timed(getattr(flow.FlowRecorder, name), name)))
                 stack.enter_context(patch.object(store, "save", timed(store.save, "archive")))
-                result = pipeline.run_query_v3(_INTAKE_SQL, catalog=self.catalog, llm_caller=Mock(return_value=_STANDARD))
+                result = pipeline.run_query_v3(
+                    _INTAKE_SQL, catalog=self.catalog, llm_caller=Mock(return_value=_STANDARD),
+                    session_store=pipeline.SessionStore(Path(directory) / "sessions.db"),
+                    verified_qa_store=pipeline.VerifiedQAStore(Path(directory) / "verified_qa.db"),
+                )
                 self.assertLess(sum(durations.values()), 0.05, durations)
                 self.assertLess(len(json.dumps(result["flow_trace"]).encode()), 100_000)
                 web = app.Workbench(CatalogEditor(), directory)

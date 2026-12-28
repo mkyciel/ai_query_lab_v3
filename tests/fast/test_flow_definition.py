@@ -20,8 +20,9 @@ class FlowDefinitionTests(unittest.TestCase):
         nodes = {node["id"]: node for node in definition["nodes"]}
         self.assertEqual(set(nodes), set(
             "ask time guard split map recheck omit supp ambig route compile exec dcheck decide tool submit verify "
-            "review fallback psearch pread present attr_ctx attr_decide attr_verify".split()
+            "review fallback psearch pread present attr_ctx attr_decide attr_verify rewrite vqa chart".split()
         ))
+        self.assertEqual(definition["version"], "3.0")
         self.assertEqual({item["id"] for item in definition["end_states"]},
                          {"verified", "no_data", "unverified", "clarify", "rejected", "error"})
         self.assertEqual(nodes["attr_ctx"]["actor"], "程序")
@@ -148,6 +149,11 @@ class FlowDefinitionTests(unittest.TestCase):
             store.save(evaluation)
             self.assertFalse(runtime.exists())
             self.assertEqual(store.get_step_details(evaluation.trace_id, 1)["raw_input"]["query"], "仅内存")
+            isolated = flow.FlowRecorder(config={})
+            isolated.summarize(is_blind_or_eval=True)
+            store.save(isolated)
+            self.assertIs(store.get_record(isolated.trace_id)["is_blind_or_eval"], True)
+            self.assertFalse(runtime.exists())
             store.clear_eval()
             self.assertIsNone(store.get_trace(evaluation.trace_id))
 

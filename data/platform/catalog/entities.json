@@ -2272,7 +2272,9 @@
           "default": null,
           "business_name": "催收方式",
           "short_aliases": [
-            "催收方式"
+            "催收方式",
+            "催收队列类型",
+            "队列类型"
           ],
           "name_source": "auto_extracted",
           "review_status": "approved",
@@ -2714,6 +2716,8 @@
           "default": null,
           "business_name": "约定的最晚还款日期",
           "short_aliases": [
+            "约定还款日",
+            "承诺到期日",
             "最晚还款日期"
           ],
           "name_source": "auto_extracted",
@@ -4514,9 +4518,14 @@
           "primary_key": 0,
           "default": null,
           "business_name": "合同约定借款期限",
-          "short_aliases": [],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "short_aliases": [
+            "借款期限",
+            "期数",
+            "合同期数",
+            "原合同期数"
+          ],
+          "name_source": "auto_extracted",
+          "review_status": "approved",
           "review_priority": 0.0,
           "semantic_role": "measure",
           "status": "active",
@@ -5047,7 +5056,9 @@
           "default": null,
           "business_name": "是否为同一用户首次成功放款",
           "short_aliases": [
-            "是否为同一用户首次成功放款"
+            "首借",
+            "是否首借",
+            "首次放款"
           ],
           "name_source": "auto_extracted",
           "review_status": "approved",
@@ -7875,7 +7886,9 @@
           "default": null,
           "business_name": "当前用户风险级别",
           "short_aliases": [
-            "用户风险级别"
+            "风险等级",
+            "用户风险等级",
+            "风险级别"
           ],
           "name_source": "auto_extracted",
           "review_status": "approved",
@@ -8401,9 +8414,9 @@
           "default": null,
           "business_name": "用户风险级别",
           "short_aliases": [
-            "用户风险级别",
-            "本有效期内的用户风险级别",
-            "级别"
+            "历史风险等级",
+            "当时风险等级",
+            "风险等级"
           ],
           "name_source": "auto_extracted",
           "review_status": "approved",

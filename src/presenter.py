@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from datetime import date, timedelta
 
@@ -10,6 +11,7 @@ from sqlglot import exp
 from sqlglot.errors import SqlglotError
 
 if __package__ == "src":
+    from .chart_recommender import build_caliber_card, recommend_chart
     from .intake_router import checklist_verification_notices
     from .catalog.store import CatalogStore, _text
     from .engine.direct_compiler import _enum_code
@@ -17,6 +19,7 @@ if __package__ == "src":
     from .security_policy import SQLExecutionError
     from .verifier import _SQLAnalysis, _uses_aggregate
 else:
+    from chart_recommender import build_caliber_card, recommend_chart
     from intake_router import checklist_verification_notices
     from catalog.store import CatalogStore, _text
     from engine.direct_compiler import _enum_code
@@ -33,6 +36,37 @@ _HAN = re.compile(r"[\u3400-\u9fff]")
 def _field(catalog, reference):
     table, _, column = (reference or "").rpartition(".")
     return catalog.get_field(table, column) if table else None
+
+
+def _clarification_options(clarification, catalog):
+    if not clarification:
+        return clarification
+    groups = []
+    for ambiguity in clarification.get("ambiguities") or ():
+        if ambiguity.get("ambiguity_type") != "time_field_conflict":
+            groups.append(ambiguity)
+            continue
+        candidates = []
+        for candidate in ambiguity.get("candidates") or ():
+            field = _field(catalog, candidate.get("field")) or {}
+            name = field.get("name") or field.get("business_name") or candidate.get("label")
+            description = candidate.get("description") or field.get("description")
+            aliases = list(dict.fromkeys(alias for alias in field.get("time_aliases") or ()
+                                         if alias and alias not in {name, field.get("business_name")}))
+            details = [description] if description and description != name else []
+            if aliases:
+                details.append(f"常用称呼：{'、'.join(aliases)}")
+            if name and (description or aliases):
+                candidate = {**candidate, "label": f"{name}（{'；'.join(details)}）" if details else name}
+                candidate.pop("description", None)
+            candidates.append(candidate)
+        groups.append({**ambiguity, "candidates": candidates})
+    if groups == clarification.get("ambiguities"):
+        return clarification
+    options = [item for group in groups for item in group.get("candidates") or () if item.get("label")]
+    heading = clarification["answer_text"].partition("\n")[0]
+    answer = "\n".join([heading, *(f"{index}. {item['label']}" for index, item in enumerate(options, 1))])
+    return {**clarification, "ambiguities": groups, "options": options, "answer_text": answer}
 
 
 def _metric_summary(checklist, catalog):
@@ -122,6 +156,8 @@ def _format(value, unit):
         return "—"
     if type(value) not in (float, int):
         return str(value)
+    if isinstance(value, float) and not math.isfinite(value):
+        return "非有限数值"
     if "百分数" in unit:
         return f"{value:.2f}%"
     if "%" in unit or "小数比例" in unit or unit == "比例":
@@ -289,7 +325,7 @@ def _catalog_revision(catalog):
     return max(revisions, default=fallback)
 
 
-def present_result(query_state: dict, catalog: CatalogStore, *, as_of: str = DEFAULT_AS_OF) -> dict:
+def present_result(query_state: dict, catalog: CatalogStore, *, as_of: str = DEFAULT_AS_OF, recorder=None) -> dict:
     catalog.reload_if_changed()
     checklist = query_state.get("checklist") or {}
     execution = query_state.get("execution_result") or {}
@@ -324,6 +360,9 @@ def present_result(query_state: dict, catalog: CatalogStore, *, as_of: str = DEF
                   for index, value in enumerate(row)] for row in rows]
     notice, empty_message = _cutoff(checklist, catalog, used_tables, as_of, execution, verification)
     answer = query_state.get("answer_text") or ""
+    clarification = _clarification_options(query_state.get("clarification"), catalog)
+    if clarification:
+        answer = clarification["answer_text"]
     attribution = query_state.get("attribution_report")
     if attribution:
         periods = attribution["baseline_vs_target_period"]
@@ -369,7 +408,7 @@ def present_result(query_state: dict, catalog: CatalogStore, *, as_of: str = DEF
     else:
         documents = []
     citations = [*dict.fromkeys([*documents, *used_tables])]
-    return {
+    response = {
         "attribution_report": attribution,
         "status": status, "verification_badge": badge, "unverified_reason": unverified_reason,
         "answer_text": answer, "sql": sql, "columns": columns, "raw_columns": columns,
@@ -380,11 +419,33 @@ def present_result(query_state: dict, catalog: CatalogStore, *, as_of: str = DEF
         "policy_citations": documents, "used_tables": used_tables, "used_fields": used_fields,
         "checklist": checklist, "route": query_state.get("route"), "route_reason": query_state.get("route_reason"),
         "verification": verification, "tool_trace": query_state.get("tool_trace") or [],
-        "trace_steps": query_state.get("trace_steps") or [], "clarification": query_state.get("clarification"),
+        "trace_steps": query_state.get("trace_steps") or [], "clarification": clarification,
         "rejection": query_state.get("rejection"), "llm_call_count": query_state.get("llm_call_count", 0),
         "total_tokens": query_state.get("total_tokens", 0), "token_usage": query_state.get("token_usage") or {},
         "tool_calls_total": query_state.get("tool_calls_total", 0), "tool_calls_valid": query_state.get("tool_calls_valid", 0),
         "latency_ms": query_state.get("latency_ms", 0), "catalog_revision": _catalog_revision(catalog),
         "shadow_comparison": query_state.get("shadow_comparison"),
         "verified_qa_cache_disabled": query_state.get("verified_qa_cache_disabled", False),
+        "verified_qa_references": query_state.get("verified_qa_references") or [],
+        "chart_spec": None, "caliber_card": None,
     }
+    if recorder:
+        recorder.finish_step(recorder.last_seq(), output_summary=badge or "已整理回答")
+    if sql and not attribution and query_state.get("route") not in {"policy_qa", "attribution_loop"} and (
+        status in {"answered", "no_data", "unverified_fallback"}
+    ):
+        if recorder:
+            recorder.link(recorder.last_seq(), "chart")
+            chart_step = recorder.start_step("chart")
+        chart_rows = [] if status == "no_data" else rows
+        spec = recommend_chart(checklist, columns, chart_rows, catalog, verification_badge=badge,
+                               value_units=dict(zip(columns, (unit for _, unit in meta))))
+        response.update(chart_spec=spec, caliber_card=build_caliber_card(checklist, used_tables, catalog, as_of=as_of))
+        if recorder:
+            recorder.finish_step(chart_step, output_summary=spec.get("unverified_chart_warning") or "已推荐展示方式",
+                                 raw_output={"图表规格": spec, "口径卡": response["caliber_card"]})
+    # JSON 接口以空值表示不可用数值，显示列保留中文说明。
+    if any(isinstance(value, float) and not math.isfinite(value) for row in rows for value in row):
+        response["rows"] = [[None if isinstance(value, float) and not math.isfinite(value) else value
+                            for value in row] for row in rows]
+    return response

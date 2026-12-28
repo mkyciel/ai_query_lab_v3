@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="/app.css">
   <script defer src="/trace_inspector.js"></script>
   <script defer src="/metadata_editor.js"></script>
+  <script defer src="/charts.js"></script>
   <script defer src="/app.js"></script>
 </head>
 <body>
@@ -38,6 +39,14 @@
         <div><h2>问数</h2><p>用业务语言发起查询，核对数据结果与口径出处。</p></div>
         <span class="badge neutral" id="query-scope-summary" hidden></span>
       </div>
+      <div class="card session-bar" role="group" aria-label="会话管理">
+        <button id="session-new" type="button">+ 新建对话</button>
+        <label for="session-recent">最近会话</label>
+        <select id="session-recent"><option value="">新对话</option></select>
+        <button id="session-clear" class="danger" type="button" disabled>清空会话</button>
+        <p id="session-message" class="feedback" role="status"></p>
+      </div>
+      <div id="query-result" class="stack" aria-label="对话记录" aria-live="polite" aria-busy="false"></div>
       <section class="card compose" aria-labelledby="compose-title">
         <form id="query-form">
           <div class="compose-settings">
@@ -54,12 +63,12 @@
             <button class="primary" type="submit">开始问数 <span aria-hidden="true">↗</span></button>
           </div>
         </form>
-        <div class="examples">
-          <h3>示例提问</h3>
+        <details class="examples" open>
+          <summary>示例提问</summary>
           <div id="query-examples" class="chips" aria-live="polite"><span class="muted">正在载入示例</span></div>
-        </div>
+        </details>
+        <p id="query-message" class="feedback" role="status"></p>
       </section>
-      <div id="query-result" class="stack" aria-live="polite" aria-busy="false"></div>
       <div id="query-flow"></div>
     </section>
 
@@ -132,11 +141,33 @@
 
     <section id="panel-audit" role="tabpanel" aria-labelledby="tab-audit" hidden>
       <div class="page-heading"><div><h2>调用审计</h2><p>按阶段回看模型请求、工具调用与词元消耗。</p></div></div>
-      <section class="card stack audit-flow" aria-label="最近问数执行链路">
-        <div class="section-head"><h3>最近问数执行链路</h3><span class="muted">保留最近 200 次</span></div>
+      <section class="card stack audit-flow" aria-labelledby="audit-flow-heading">
+        <div class="section-head">
+          <h3 id="audit-flow-heading">日常问数反馈与审核入库</h3>
+          <div class="actions">
+            <label for="audit-vote">反馈筛选</label>
+            <select id="audit-vote"><option value="">全部</option><option value="up">点赞</option><option value="down">点踩</option></select>
+            <button id="audit-refresh" type="button">刷新审核记录</button>
+          </div>
+        </div>
         <div id="audit-flows" aria-live="polite"></div>
       </section>
+      <section class="card stack audit-flow" aria-labelledby="verified-qa-heading">
+        <div class="section-head">
+          <h3 id="verified-qa-heading">已验证问答库</h3>
+          <div class="actions">
+            <label for="verified-qa-status">审核状态</label>
+            <select id="verified-qa-status">
+              <option value="">全部</option><option value="approved">已通过</option>
+              <option value="needs_recheck">待复核</option><option value="rejected">不通过</option>
+            </select>
+          </div>
+        </div>
+        <p id="verified-qa-message" class="feedback" role="status"></p>
+        <div id="verified-qa-list" aria-live="polite"></div>
+      </section>
       <section class="card">
+        <h3>模型调用日志</h3>
         <form id="audit-form" class="toolbar">
           <label>执行阶段<input id="audit-stage" list="audit-stages" placeholder="全部阶段"><datalist id="audit-stages"></datalist></label>
           <label>调用状态<select id="audit-state"><option value="">全部状态</option><option value="success">成功</option><option value="error">失败</option><option value="cancelled">已取消</option></select></label>

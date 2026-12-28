@@ -41,6 +41,16 @@ _OBJECT_LISTS = {
 _INTENTS = ("attribution_analysis", "data_query", "hybrid_query", "policy_qa", "clarify_needed", "reject")
 _EXACT = {"exact", "alias"}
 _TIME_GRAINS = {"month", "quarter", "year"}
+_FULL_SCOPE_WORDS = frozenset({"全库", "全国", "整体", "总体", "全部", "所有", "不限"})
+_DIMENSION_PREFIX = re.compile(r"^(?:\s*(?:以及|换成按|再按|改按|和|与|及|并|按))+\s*")
+_QUERY_FRAMING = re.compile(
+    r"(?:请|先|再|帮我|麻烦|汇报(?:里|中)?|报告[里中]|顺便|看一下|查一下|列一下|数一下|拆开|看看|只做查询)+"
+)
+_COUNT_QUESTION = re.compile(r"(?:有)?多少(?:[笔人次条个件张项户单])?|几[笔人次条个件张项户单]")
+_GENERIC_MEAN = re.compile(
+    r"平均|均值|[人户件项笔次案]均|每(?!个?[月季年周日天])"
+    r"(?:[人户件项笔次单条张]|个?单位|(?:平方|立方)米|.{1,8}(?:成本|费用|单价))?"
+)
 _CLAUSE_BREAK = re.compile(r"[，。；？！,;?!\n]")
 _SORT_WORDS = {"desc": r"最多|最高|最大|排前|前[0-9一二两三四五六七八九十百]+[名个]?",
                "asc": r"最少|最低|最小|后[0-9一二两三四五六七八九十百]+[名个]?"}
@@ -151,6 +161,11 @@ def _term(term, text):
     return bool(term) and _has_term(_text(term), _text(text))
 
 
+def _catalog_phrase(term, text):
+    return _term(term, text) or bool(term and text and ("的" in term or "的" in text)
+                                     and _term(term.replace("的", ""), text.replace("的", "")))
+
+
 def _patterns(rule, key, text):
     patterns = rule.get(key) or ()
     if isinstance(patterns, str):
@@ -161,6 +176,12 @@ def _patterns(rule, key, text):
 def _guardrails(catalog):
     catalog.reload_if_changed()
     return catalog._data["policies"].get("guardrail_rules", {})
+
+
+def hard_rejection_reason(catalog, *questions):
+    rules = _guardrails(catalog).get("security_rules", ())
+    return next((rule["id"] for rule in rules if rule["kind"] != "sensitive_column"
+                 and any(_patterns(rule, "hard_patterns", text) for text in questions if text)), None)
 
 
 def security_rejection(catalog, as_of, reason=None, *, message=None):
@@ -266,7 +287,8 @@ def _remove_excluded_sensitive(checklist, catalog, guard):
 def _names(entry, field=False, *, time_aliases=False):
     if field:
         return (entry["column"], f'{entry["table"]}.{entry["column"]}', entry.get("business_name"),
-                *entry.get("short_aliases", ()), *(entry.get("time_aliases", ()) if time_aliases else ()))
+                *entry.get("short_aliases", ()), *(entry.get("time_aliases", ()) if time_aliases else ()),
+                entry.get("name"))
     return (entry["metric_id"], entry["name"], *entry.get("aliases", ()))
 
 
@@ -274,9 +296,32 @@ def _meaning(text):
     return _text(text or "")
 
 
+def _unfiltered_scope(text, catalog):
+    term = _meaning(text)
+    return term in _FULL_SCOPE_WORDS and not any(
+        term == _meaning(label)
+        for enums in catalog._data["values"]["enums"].values()
+        for code, entry in enums.items()
+        for label in (code, entry.get("label"), *entry.get("aliases", ()))
+    )
+
+
+def _is_query_framing(text, question=""):
+    phrase = _meaning(text)
+    return bool(_QUERY_FRAMING.fullmatch(phrase)) and not re.search(
+        rf"(?:按|分|筛选|只看|只查|限定|排除|剔除){re.escape(phrase)}|{re.escape(phrase)}(?:为|等于)",
+        _meaning(question),
+    )
+
+
+def _dimension_text(raw):
+    return _DIMENSION_PREFIX.sub("", raw) or raw
+
+
 def _match_strength(entry, text, field=False, *, time_aliases=False):
     names = _names(entry, field, time_aliases=time_aliases)
-    matches = [len(_meaning(name)) for name in names if _term(name, text)]
+    matcher = _term if field else _catalog_phrase
+    matches = [len(_meaning(name)) for name in names if matcher(name, text)]
     return max(matches, default=0)
 
 
@@ -417,6 +462,24 @@ def _qualifiers(metric):
     )]
 
 
+def explicit_caliber_change(question, offered, confirmed, catalog, *, time_field=False):
+    names = {}
+    for candidate in offered - {None}:
+        if time_field:
+            table, _, column = candidate.rpartition(".")
+            if field := catalog.get_field(table, column):
+                names[candidate] = _names(dict(field, table=table, column=column), True, time_aliases=True)
+        elif metric := catalog.get_metric(candidate):
+            names[candidate] = (*_names(metric), *_qualifiers(metric))
+    return any(
+        _catalog_phrase(term, question) and not _negated_evidence_spans(question, term)
+        and not any(_catalog_phrase(term, other_name) for other, options in names.items() if other != candidate
+                    for other_name in options)
+        for candidate, options in names.items() if candidate != confirmed
+        for term in options if term
+    )
+
+
 def _negated_evidence_spans(question, evidence):
     return [(start, end) for start, end in _original_spans(question, evidence)
             if _NEGATED_EVIDENCE.search(question[:start])]
@@ -498,7 +561,18 @@ def _conflict(question, raw, selected, metrics, catalog):
     groups = catalog._data["metrics"].get("conflict_groups", {})
     group = (selected or {}).get("conflict_group")
     if group not in groups:
-        hits = {item.get("conflict_group") for item in _matching(metrics, raw or question)}
+        text = raw or question
+        hits = {item.get("conflict_group") for item in _matching(metrics, text) if item.get("conflict_group") in groups}
+        if not hits:
+            def triggered(terms):
+                if isinstance(terms, str):
+                    terms = (terms,)
+                return any(_catalog_phrase(term, text) for term in terms or ())
+
+            hits = {key for key, entry in groups.items() if isinstance(entry, dict)
+                    and any(triggered(entry.get(field)) for field in ("triggers", "ambiguous_triggers"))}
+            hits.update(item["conflict_group"] for item in metrics if item.get("conflict_group") in groups
+                        and triggered(item.get("ambiguous_triggers")))
         group = next(iter(hits)) if len(hits) == 1 else None
     if group not in groups:
         return selected, None
@@ -508,10 +582,11 @@ def _conflict(question, raw, selected, metrics, catalog):
         # 同一冲突组可以覆盖多个互不替代的指标族。
         options = by_name if len(by_name) > 1 else [
             metric for metric in options if metric in by_name
-            or any(_term(alias, question) for alias in set(metric.get("aliases", ())) & set(by_name[0].get("aliases", ())))
+            or any(_catalog_phrase(alias, question)
+                   for alias in set(metric.get("aliases", ())) & set(by_name[0].get("aliases", ())))
         ]
     explicit = [metric for metric in options if any(
-        _term(term, question) for term in (*_qualifiers(metric), metric["name"], metric["metric_id"])
+        _catalog_phrase(term, question) for term in (*_qualifiers(metric), metric["name"], metric["metric_id"])
     )]
     if len(explicit) == 1:
         return explicit[0], None
@@ -618,8 +693,9 @@ def _field_priorities(raw, scored, fields, catalog, preferred, main_table):
         if not counterparts:
             continue
         table = catalog._data["tables"].get(field["table"], {})
-        distinguishing = (field["table"], table.get("name"), *table.get("source_aliases", ()), name)
         counterpart_names = [_meaning(alias) for item in counterparts for alias in _names(item, field=True)]
+        distinguishing = (field["table"], table.get("name"), *table.get("source_aliases", ()),
+                          name if name not in counterpart_names else None)
         specific_alias = any(len(_meaning(alias)) >= 3 and _term(alias, raw) and _meaning(alias) not in name and not any(
             _term(alias, label) for label in counterpart_names
         ) for alias in field.get("short_aliases", ()))
@@ -690,14 +766,13 @@ def _field_match(raw, hint, fields, catalog, preferred=(), *, time_aliases=False
             synonym = True
             break
     if len(matches) > 1:
+        preferred_matches = [field for field in matches if _qualified(field) in preferred]
+        matches = preferred_matches or matches
         if not time_aliases:
             enum_dimensions = [field for field in matches if field.get("semantic_role") == "dimension"
                                and not field.get("time_role") and enums.get(_qualified(field))]
             matches = enum_dimensions or matches
-        preferred_matches = [field for field in matches if _qualified(field) in preferred]
-        if len(preferred_matches) == 1:
-            matches = preferred_matches
-        elif len(matches) > 1 and hinted not in matches:
+        if len(matches) > 1 and hinted not in matches:
             return None, "unmapped"
     if matches:
         chosen = hinted if hinted in matches else matches[0]
@@ -710,6 +785,11 @@ def _group_field_match(raw, hint, fields, catalog, preferred, *, main_table=None
     enums = catalog._data["values"]["enums"]
     words = catalog._synonyms(_meaning(raw))
     hinted = next((field for field in fields if _qualified(field) == hint), {})
+    tables = catalog._data["tables"]
+    explicit_table = _mentioned_table(raw, [dict(tables[name], search_aliases=[])
+                                            for name in dict.fromkeys(field["table"] for field in fields)], ())
+    phrase = _meaning(raw)
+    anchors = set()
     ranked = []
     for field in fields:
         ref = _qualified(field)
@@ -731,10 +811,16 @@ def _group_field_match(raw, hint, fields, catalog, preferred, *, main_table=None
             _term(word, alias or "") or _term(alias, word) for alias in aliases if alias
         )), default=0)
         score = max(direct, head_score, expanded, qualified_score)
+        if field["table"] == main_table and phrase:
+            described = len(phrase) >= 2 and _term(phrase, field.get("description") or "")
+            if described or _field_term_matches(catalog, field, phrase) or phrase == _meaning(field.get("name")):
+                anchors.add(ref)
+                score = max(score, len(phrase), 2)
         ranked.append((score, field))
     priorities = _field_priorities(raw, ranked, fields, catalog, preferred, main_table)
     ranked = [
-        ((priority, max(score, inherited), bool(enums.get(ref)), ref in preferred,
+        ((field["table"] == explicit_table, ref in anchors,
+          priority, max(score, inherited), ref in preferred, bool(enums.get(ref)),
           field["table"] == hinted.get("table"), hint == ref), field)
         for score, field in ranked for ref in [_qualified(field)]
         for priority, inherited in [priorities.get(ref, (0, 0))]
@@ -743,7 +829,7 @@ def _group_field_match(raw, hint, fields, catalog, preferred, *, main_table=None
     if ranked:
         best = max(score for score, _ in ranked)
         candidates = [field for score, field in ranked if score == best]
-        if len(candidates) == 1 and best[1] > 1:
+        if len(candidates) == 1 and best[3] > 1:
             chosen = candidates[0]
             match = _canonical_match(chosen, raw, field=True)
             return chosen, "alias" if match == "inferred" else match
@@ -751,7 +837,8 @@ def _group_field_match(raw, hint, fields, catalog, preferred, *, main_table=None
 
 
 def _main_table(metric):
-    return (metric.get("source_table") or (metric.get("default_time_field") or "").rpartition(".")[0]
+    return (metric.get("main_table") or metric.get("source_table")
+            or (metric.get("default_time_field") or "").rpartition(".")[0]
             or next(iter(metric.get("primary_tables") or ()), None))
 
 
@@ -881,19 +968,28 @@ def _explicit_month_group(item, question, fields):
     return next((field for field in monthly if _qualified(field) == item.get("field") and strength(field, question)), None)
 
 
-def _reachable_metric_tables(metrics, catalog):
-    frontier = {table for item in metrics
-                if item.get("match") is None or item.get("match") in _EXACT
-                for table in _metric_tables(catalog._data["metric_index"].get(item.get("metric_id"), {}),
-                                            include_source=True)}
+def _reachable_metric_tables(metrics, catalog, visible):
+    cards = [catalog._data["metric_index"].get(item.get("metric_id"), {}) for item in metrics
+             if item.get("match") is None or item.get("match") in _EXACT]
+    frontier = {table for card in cards for table in (*_metric_tables(card, include_source=True), _main_table(card))}
+    frontier &= visible
+    if not frontier:
+        return set()
     reachable = set(frontier)
-    relations = catalog._data["relations"]["relations"]
+    graph = {table: set() for table in visible}
+    tables = catalog._data["tables"]
+    for edge in catalog._data["relations"]["relations"]:
+        left, right = edge["from_table"], edge["to_table"]
+        if left in graph and right in graph and edge.get("join_columns") and all(
+            pair["from_column"] in tables[left]["fields"] and pair["to_column"] in tables[right]["fields"]
+            for pair in edge["join_columns"]
+        ):
+            graph[left].add(right)
+            graph[right].add(left)
     for _ in range(3):
         if not frontier:
             break
-        neighbors = {edge["to_table"] for edge in relations if edge["from_table"] in frontier}
-        neighbors.update(edge["from_table"] for edge in relations if edge["to_table"] in frontier)
-        frontier = neighbors - reachable
+        frontier = {neighbor for table in frontier for neighbor in graph[table]} - reachable
         reachable.update(frontier)
     return reachable
 
@@ -906,7 +1002,8 @@ def _map_dimensions(checklist, catalog, fields, primary_metric, question, *, men
     preferred = (_direct_fields(primary_metric, fields) if primary_metric and not source else {
         _qualified(field) for field in fields if field["table"] == main_table
     })
-    reachable = _reachable_metric_tables(checklist["metrics"], catalog) if not source else set()
+    reachable = (_reachable_metric_tables(checklist["metrics"], catalog, {field["table"] for field in fields})
+                 if not source else set())
     if inferred and main_table and not source:
         reachable = {main_table, *(table for table in catalog.get_scope_tables() if table != main_table
                                   and catalog.find_join_paths([main_table, table], max_hops=2, safe_only=True))}
@@ -916,13 +1013,15 @@ def _map_dimensions(checklist, catalog, fields, primary_metric, question, *, men
     allow_unreachable_fallback = not catalog._data["relations"]["relations"]
     checklist["filters"] = [
         item for item in checklist["filters"] if _meaning(item.get("operator")) != "exists"
+        and not _unfiltered_scope(item.get("raw_text"), catalog)
+        and not _is_query_framing(item.get("raw_text"), question)
         and not any(_term(item.get("raw_text"), condition.get("raw_text") or "")
                     for condition in checklist["exists_conditions"])
     ]
     temporal = catalog._data["policies"].get("temporal_point_policy", {})
     for section in ("group_by", "filters"):
         for item in checklist[section]:
-            raw = item.get("raw_text") or ""
+            raw = _dimension_text(item.get("raw_text") or "")
             time_group = section == "group_by" and item.get("grain") in {"month", "quarter", "year"}
             historical_group = section == "group_by" and (
                 item.get("point_in_time") or item.get("point_in_time") in (None, "")
@@ -977,7 +1076,7 @@ def _map_dimensions(checklist, catalog, fields, primary_metric, question, *, men
                 match = "alias" if field else "unmapped"
             if (section == "filters" and (not item.get("field") or match not in _EXACT)
                     and item.get("operator") not in {"is_null", "is_not_null"}):
-                candidate, value = _reverse_enum(item, field_pool, catalog, main_table)
+                candidate, value = _reverse_enum({**item, "raw_text": raw}, field_pool, catalog, main_table)
                 if candidate and (not item.get("field") or field is None or field == candidate):
                     item.update(field=_qualified(candidate), value=value, match="alias")
                     continue
@@ -1099,7 +1198,8 @@ def _source_covers_term(catalog, term, tables, cards):
             _meaning(name).startswith(core) for name in entities if name
         ):
             return True
-        if any(core == _SOURCE_SUFFIX.sub("", _meaning(alias)) for alias in table.get("search_aliases") or ()):
+        if (any(core == _SOURCE_SUFFIX.sub("", _meaning(alias)) for alias in table.get("search_aliases") or ())
+                or len(core) >= 2 and _term(core, table.get("description") or "")):
             # 表的搜索词也可能来自字段及枚举。这类要求仍须由实际分组、筛选或度量证明。
             enums = catalog._data["values"]["enums"]
             if not any(
@@ -1137,6 +1237,8 @@ def _clear_mapped_terms(checklist, metrics, fields, tables, catalog, question):
                    for operator in (None, exp.Sum, exp.Avg)}
 
     def covered_term(term):
+        if _unfiltered_scope(term, catalog) or _is_query_framing(term, question):
+            return True
         field_term, operator = _measure_requirement(_meaning(term), wording)
         if operator is None and (any(_term(term, name or "") for name in covered)
                                  or _source_covers_term(catalog, term, sources, cards)):
@@ -1398,6 +1500,10 @@ def _check_omissions(question, checklist, catalog, scope, time_coverage):
     terms.update(term for group in synonyms for term in group)
     terms = {term for term in terms if len(term) >= 2}
     def covered_term(term, explicit_group):
+        if _is_query_framing(term, question):
+            return True
+        if _unfiltered_scope(term, catalog) and not explicit_group:
+            return True
         if directional_words and re.fullmatch(directional_words, term):
             return True
         related = {term}
@@ -1776,6 +1882,9 @@ def _time_events(checklist, question, metric_by_id, tables, catalog, *, mentione
     all_cards = [metric_by_id[item["metric_id"]] for item in mapped_metrics]
     event_text = _time_evidence_text(question, mapped_metrics, all_cards, fields)
     for condition in checklist["time_conditions"]:
+        if condition.get("user_confirmed"):
+            conditions.append(condition)
+            continue
         chosen = [(item, metric_by_id[item["metric_id"]]) for item in mapped_metrics
                   if _applies(item, condition) and (item.get("match") in _EXACT or not mentioned_table
                   or mentioned_table in _metric_tables(metric_by_id[item["metric_id"]], include_source=True)
@@ -2065,8 +2174,10 @@ def _merge_supplement(original, additions):
     return merged
 
 
-def _map_checklist(checklist, question, coverage, as_of, catalog, scope, fields, tables, metric_list, metric_by_id):
+def _map_checklist(checklist, question, coverage, as_of, catalog, scope, fields, tables, metric_list, metric_by_id,
+                   restore_followup_choices=None):
     checklist["requested_source"] = _source(question, catalog, scope)
+    needs_clarification = checklist["intent"] == "clarify_needed"
     model_ambiguities = [item for item in checklist["ambiguities"]
                          if item.get("ambiguity_type") == "dimension_ambiguous"]
     checklist["ambiguities"] = []
@@ -2079,6 +2190,8 @@ def _map_checklist(checklist, question, coverage, as_of, catalog, scope, fields,
         mentioned_table = _mentioned_table(question, tables, fields)
     for index, item in enumerate(checklist["metrics"], 1):
         item["id"] = item.get("id") or f"m{index}"
+        if item.get("user_confirmed"):
+            continue
         evidence = item.get("evidence_text")
         negated = _negated_evidence_spans(question, evidence)
         raw = item.get("raw_text") or ""
@@ -2123,6 +2236,8 @@ def _map_checklist(checklist, question, coverage, as_of, catalog, scope, fields,
             ):
                 match = "alias"
         item.update(metric_id=chosen["metric_id"] if chosen else None, match=match)
+    if restore_followup_choices:
+        restore_followup_choices(checklist, "metric_conflict")
     _dates(checklist, coverage, as_of, question, (
         metric_by_id[item["metric_id"]] for item in checklist["metrics"]
         if item.get("match") in _EXACT and item["metric_id"] in metric_by_id
@@ -2149,6 +2264,10 @@ def _map_checklist(checklist, question, coverage, as_of, catalog, scope, fields,
     _map_dimensions(checklist, catalog, fields, primary_metric or inferred_metric, question,
                     mentioned_table=mentioned_table if not bound else None, inferred=bool(inferred_metric))
     _time_events(checklist, question, metric_by_id, tables, catalog, mentioned_table=mentioned_table if not bound else None)
+    if restore_followup_choices:
+        restore_followup_choices(checklist, "time_field_conflict")
+        if needs_clarification and model_ambiguities:
+            checklist["intent"] = "clarify_needed"
     _bind_time_groups(checklist, metric_by_id, fields, question)
     for condition in checklist["exists_conditions"]:
         target = condition.get("target_table")
@@ -2166,7 +2285,7 @@ def _map_checklist(checklist, question, coverage, as_of, catalog, scope, fields,
             condition["temporal_evidence"] = _TEMPORAL_RELATIONS[explicit].search(evidence_text).group()
         for item in condition.get("filters") or ():
             hint = item.get("field")
-            field, match = _field_match(item.get("raw_text") or "", hint, subfields, catalog)
+            field, match = _field_match(_dimension_text(item.get("raw_text") or ""), hint, subfields, catalog)
             if not field:
                 field = next((candidate for candidate in subfields if candidate["column"] == hint), None)
             if field:
@@ -2220,17 +2339,21 @@ def _map_checklist(checklist, question, coverage, as_of, catalog, scope, fields,
 
 def analyze_and_route(
     question: str, catalog: CatalogStore, *, as_of: str = DEFAULT_AS_OF, scope: str | None = None,
-    config: dict | None = None, llm_caller=None, recorder=None,
+    config: dict | None = None, llm_caller=None, recorder=None, confirmed_checklist=None,
+    original_question=None, use_verified_qa=False, restore_followup_choices=None,
 ) -> dict:
     if __package__:
         from .flow_definition import INTAKE_RETRY_LIMIT, SUPPLEMENT_LIMIT
+        from .session_store import preserve_user_confirmed
     else:
         from flow_definition import INTAKE_RETRY_LIMIT, SUPPLEMENT_LIMIT
+        from session_store import preserve_user_confirmed
+    resuming = confirmed_checklist is not None
     if recorder:
-        time_step = recorder.start_step("time")
+        first_step = recorder.start_step("map") if resuming else recorder.start_step("time")
     coverage = extract_time_coverage(question, as_of)
-    if recorder:
-        recorder.finish_step(time_step, output_summary=coverage, exit_edge="time_to_guard")
+    if recorder and not resuming:
+        recorder.finish_step(first_step, output_summary=coverage, exit_edge="time_to_guard")
         guard_step = recorder.start_step("guard")
     guard = _guardrails(catalog)
     rules = guard.get("security_rules", ())
@@ -2244,20 +2367,19 @@ def analyze_and_route(
         checklist.update({"intent": "reject", _REJECTION_KEY: reason})
         return result("reject", "触发目录安全规则。", rejection=security_rejection(catalog, as_of, reason))
 
-    hard_reason = next((rule["id"] for rule in rules if rule["kind"] != "sensitive_column"
-                        and _patterns(rule, "hard_patterns", question)), None)
-    if recorder:
+    hard_reason = hard_rejection_reason(catalog, question, original_question)
+    if recorder and not resuming:
         recorder.finish_step(guard_step, output_summary="命中安全规则" if hard_reason else "安全硬规则放行",
                              exit_edge="guard_to_present_rejected" if hard_reason else "guard_to_split",
                              raw_output=hard_reason)
-    if hard_reason:
+    if hard_reason and not resuming:
         _dates(checklist, coverage, as_of, question)
         return reject(hard_reason)
 
     caller = llm_caller or call_llm_audited
-    messages = _intake_messages(question, as_of, catalog, scope, guard)
+    messages = [] if resuming else _intake_messages(question, as_of, catalog, scope, guard)
     raw = None
-    for attempt in range(INTAKE_RETRY_LIMIT + 1):
+    for attempt in range(0 if resuming else INTAKE_RETRY_LIMIT + 1):
         if recorder:
             split_step = recorder.start_step("split")
         calls += 1
@@ -2286,12 +2408,25 @@ def analyze_and_route(
     metric_list = catalog.list_metrics(scope)
     metric_by_id = {metric["metric_id"]: metric for metric in metric_list}
     sensitive_reason, mentions, exclusions = _sensitive_context(question, catalog, guard)
+    if original_question and original_question != question:
+        sensitive_reason = sensitive_reason or _sensitive_context(original_question, catalog, guard)[0]
     only_exclusions = bool(mentions) and all(_within_spans(left, right, exclusions) for left, right in mentions)
     sensitive_reasons = {value for rule in rules if rule["kind"] == "sensitive_column"
                          for value in (rule["id"], rule.get("semantic_action")) if value}
 
     def normalize_checklist(payload):
         normalized = _checklist(payload)
+        if not resuming:
+            for item in (*normalized["metrics"], *normalized["time_conditions"]):
+                for key in ("user_confirmed", "confirmed_label", "confirmed_conflict_group"):
+                    item.pop(key, None)
+        if resuming:
+            normalized = preserve_user_confirmed(normalized, confirmed_checklist)
+            available = {"metric_id": metric_by_id, "time_event": {_qualified(item) for item in _temporal_fields(tables)}}
+            for section, key in (("metrics", "metric_id"), ("time_conditions", "time_event")):
+                if any(item.get("user_confirmed") and item.get(key) not in available[key]
+                       for item in normalized[section]):
+                    raise ValueError("已确认的口径在当前查询范围内不可用，请重新提问")
         if only_exclusions:
             _remove_excluded_sensitive(normalized, catalog, guard)
             if normalized["intent"] == "reject" and normalized.get(_REJECTION_KEY) in sensitive_reasons:
@@ -2306,22 +2441,32 @@ def analyze_and_route(
         data_coverage = coverage if data_question == question else extract_time_coverage(data_question, as_of)
         primary_metric, model_ambiguities = _map_checklist(
             normalized, data_question, data_coverage, as_of, catalog, scope, fields, tables, metric_list, metric_by_id,
+            restore_followup_choices=restore_followup_choices,
         )
+        if resuming:
+            pending = confirmed_checklist.get("ambiguities") or []
+            identities = {tuple(item.get(key) for key in ("ambiguity_type", "conflict_group", "raw_text"))
+                          for item in normalized["ambiguities"]}
+            normalized["ambiguities"].extend(
+                item for item in pending
+                if tuple(item.get(key) for key in ("ambiguity_type", "conflict_group", "raw_text")) not in identities
+            )
+            normalized = preserve_user_confirmed(normalized, confirmed_checklist)
         return normalized, primary_metric, model_ambiguities
 
-    payload = raw
+    payload = confirmed_checklist if resuming else raw
     supplements = 0
     while True:
         if recorder:
-            mapping_step = recorder.start_step("map")
+            mapping_step = first_step if resuming else recorder.start_step("map")
         checklist, primary_metric, model_ambiguities = normalize_checklist(payload)
-        if raw is None:
+        if raw is None and not resuming:
             checklist["intake_failed"] = True
         if recorder:
             recorder.finish_step(mapping_step, exit_edge="map_to_recheck", raw_output=checklist,
                                  output_summary="已完成指标、字段和时间映射")
             recheck_step = recorder.start_step("recheck")
-        reason = sensitive_reason or _semantic_rejection(question, checklist, guard, rules, coverage["resolved"])
+        reason = hard_reason or sensitive_reason or _semantic_rejection(question, checklist, guard, rules, coverage["resolved"])
         ambiguous = bool(checklist["ambiguities"] or checklist["intent"] == "clarify_needed")
         if recorder:
             recorder.finish_step(
@@ -2411,7 +2556,7 @@ def analyze_and_route(
                          if attribution else (normal_route, normal_reason))
     if recorder:
         exits = {
-            "tool_loop": "route_to_decide", "direct_metric": "route_to_compile",
+            "tool_loop": "route_to_vqa" if use_verified_qa else "route_to_decide", "direct_metric": "route_to_compile",
             "attribution_loop": "route_to_attr_ctx", "policy_qa": "route_to_psearch",
         }
         edges = [exits[route], "route_to_psearch"] if checklist["intent"] == "hybrid_query" else exits[route]

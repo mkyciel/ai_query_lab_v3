@@ -1,9 +1,12 @@
 """阶段一问数入口，统一路由、执行、核对与呈现。"""
 from __future__ import annotations
 
+import logging
 import re
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from contextlib import nullcontext
+from copy import deepcopy
 from threading import Event
 from dataclasses import dataclass, field
 from time import monotonic
@@ -17,7 +20,12 @@ if __package__ == "src":
     from .model_config import load_config
     from .project_paths import DEFAULT_AS_OF
     from .security_policy import SQLExecutionError
+    from .session_store import (
+        SessionStore, apply_clarification_choice, preserve_user_confirmed, previous_unverified_notice, rewrite_followup_question,
+        update_session_snapshot,
+    )
     from .toolbox import UnifiedToolbox
+    from .verified_qa_store import VerifiedQAStore, review_reference_signature
 else:
     import flow_definition as flow
     import intake_router
@@ -30,10 +38,16 @@ else:
     from model_config import load_config
     from project_paths import DEFAULT_AS_OF
     from security_policy import SQLExecutionError
+    from session_store import (
+        SessionStore, apply_clarification_choice, preserve_user_confirmed, previous_unverified_notice, rewrite_followup_question,
+        update_session_snapshot,
+    )
     from toolbox import UnifiedToolbox
+    from verified_qa_store import VerifiedQAStore, review_reference_signature
 
 
 _DOC_REFERENCE = re.compile(r"\[(DOC-[^\]\n]+)\]")
+_LOG = logging.getLogger(__name__)
 
 
 @dataclass
@@ -62,6 +76,67 @@ def _scope_catalog(catalog, connector, scope):
                         db_connector=connector if catalog._check_physical or connector is not catalog.db_connector else None,
                         scope=scope, distractor_tables=catalog._distractors,
                         distractor_relations=catalog._distractor_relations, distractor_metrics=catalog._distractor_metrics)
+
+
+def _confirmed_caliber(catalog, key, value):
+    if key == "metric_id":
+        return catalog.get_metric(value)
+    table, _, column = (value or "").rpartition(".")
+    return catalog.get_field(table, column) if table else None
+
+
+def _with_confirmed_labels(checklist, catalog):
+    saved = deepcopy(checklist)
+    for section, key in (("metrics", "metric_id"), ("time_conditions", "time_event")):
+        for item in saved.get(section) or ():
+            if item.get("user_confirmed") is True and (card := _confirmed_caliber(catalog, key, item.get(key))):
+                item["confirmed_label"] = card.get("name") or card.get("business_name") or item[key]
+    return saved
+
+
+def _followup_choices(turns, catalog, original_question):
+    selections = {"metric_conflict": ("metrics", "metric_id"), "time_field_conflict": ("time_conditions", "time_event")}
+
+    def locked_value(section, key, group, offered):
+        newer_questions = [original_question]
+        for turn in reversed(turns):
+            for item in (turn.get("checklist") or {}).get(section) or ():
+                value = item.get(key)
+                if (item.get("user_confirmed") is not True or value not in offered
+                        or not (card := _confirmed_caliber(catalog, key, value))):
+                    continue
+                old_group = item.get("confirmed_conflict_group") or (
+                    card.get("conflict_group") if key == "metric_id" else value.rpartition(".")[0]
+                )
+                if not old_group or group != old_group:
+                    continue
+                if not any(intake_router.explicit_caliber_change(
+                    question, offered, value, catalog, time_field=key == "time_event",
+                ) for question in newer_questions):
+                    return value
+                return None
+            if turn.get("question"):
+                newer_questions.append(turn["question"])
+        return None
+
+    def restore(checklist, kind):
+        section, key = selections[kind]
+        for ambiguity in checklist.get("ambiguities") or ():
+            if ambiguity.get("ambiguity_type") != kind:
+                continue
+            group = ambiguity.get("conflict_group")
+            offered = {item.get(key) or item.get("field") for item in ambiguity.get("candidates") or ()} - {None}
+            value = locked_value(section, key, group, offered)
+            if not value:
+                continue
+            try:
+                choice = {key: value, "conflict_group": group, "raw_text": ambiguity.get("raw_text")}
+                selected = apply_clarification_choice({"checklist": checklist}, choice)["checklist"]
+            except ValueError:
+                continue
+            checklist.update(preserve_user_confirmed(checklist, selected))
+
+    return restore
 
 
 def _policy_chunks(question, checklist, catalog):
@@ -117,7 +192,7 @@ def _answer_policy(question, checklist, chunks, data, deadline, caller, config, 
 
 
 def _run_data(state, catalog, connector, context, as_of, config, thinking_mode, shadow_fallback, caller, deadline,
-              recorder):
+              recorder, *, eval_mode, verified_qa_store):
     if state.route == "attribution_loop":
         return attribution_loop.run_attribution_loop(
             state.question, state.checklist, catalog, connector, as_of=as_of, context=context,
@@ -129,7 +204,8 @@ def _run_data(state, catalog, connector, context, as_of, config, thinking_mode, 
         try:
             direct_sql = direct_compiler.compile_direct_metric(checklist, catalog, as_of=as_of)["sql"]
         except direct_compiler.DirectCompilationError as error:
-            recorder.finish_step(compiling, exit_edge="compile_to_decide", output_summary="编译不支持，转工具循环",
+            recorder.finish_step(compiling, exit_edge="compile_to_decide" if eval_mode else "compile_to_vqa",
+                                 output_summary="编译不支持，转工具循环",
                                  raw_output=str(error))
             state.trace("direct_compile", "标准指标编译", "转工具循环", reason=str(error))
         else:
@@ -144,7 +220,8 @@ def _run_data(state, catalog, connector, context, as_of, config, thinking_mode, 
             except SQLExecutionError as error:
                 verification = tool_loop.execution_verification(error)
                 blocked = verification["level"] == "security_blocked"
-                recorder.finish_step(executing, exit_edge="exec_to_present_rejected" if blocked else "exec_to_decide",
+                recorder.finish_step(executing, exit_edge=("exec_to_present_rejected" if blocked else
+                                                          "exec_to_decide" if eval_mode else "exec_to_vqa"),
                                      checks=verifier.flow_verification_checks(verification) if blocked else None,
                                      output_summary="查询安全拦截" if blocked else "执行失败，转工具循环",
                                      raw_output=verification)
@@ -165,7 +242,8 @@ def _run_data(state, catalog, connector, context, as_of, config, thinking_mode, 
                 label = "通过" if passed else "安全拦截" if blocked else "待修改"
                 recorder.finish_step(verifying, output_summary=label, checks=verifier.flow_verification_checks(verification),
                                      raw_output=verification, exit_edge=(
-                                         "dcheck_to_present_rejected" if blocked else None if passed else "dcheck_to_decide"
+                                         "dcheck_to_present_rejected" if blocked else None if passed else
+                                         "dcheck_to_decide" if eval_mode else "dcheck_to_vqa"
                                      ))
                 state.trace("direct_verify", "直算程序核对", label, llm_calls=0, total_tokens=0,
                             issues=verification.get("issues", []))
@@ -185,7 +263,7 @@ def _run_data(state, catalog, connector, context, as_of, config, thinking_mode, 
         state.question, checklist, catalog, connector, as_of=as_of, config=config,
         thinking_mode=thinking_mode, context=context, llm_caller=caller,
         soft_timeout_sec=min(25, max(0, deadline - monotonic())), verification_checklist=verification_checklist,
-        recorder=recorder,
+        recorder=recorder, eval_mode=eval_mode, verified_qa_store=verified_qa_store,
     )
     status_labels = {"rejected": "安全拦截", "unverified_fallback": "结果未核实"}
     state.trace("tool_loop", "模型工具循环", "转兜底" if loop["needs_fallback"] else
@@ -209,39 +287,83 @@ def _run_data(state, catalog, connector, context, as_of, config, thinking_mode, 
                 "已返回试跑结果" if result["status"] == "unverified_fallback" else "无可用结果",
                 reason=result.get("unverified_reason"))
     result["tool_trace"] = loop.get("tool_trace") or []
+    result["verified_qa_references"] = loop["verified_qa_references"]
     for key in ("tool_calls_total", "tool_calls_valid"):
         result[key] = loop.get(key, 0)
     return result
 
 
 def run_query_v3(
-    question: str, *, scope: str = "all", as_of: str | None = None,
+    question: str, *, scope: str | None = None, as_of: str | None = None,
     context: QueryContext | None = None, config: dict | None = None, thinking_mode: str | None = None,
     eval_mode: bool = False, shadow_fallback: bool = False, catalog: CatalogStore | None = None,
     connector: SQLiteConnector | None = None, llm_caller=None,
+    session_id=None, clarification_choice=None, turn_id=None, session=None, session_store=None, verified_qa_store=None,
 ) -> dict:
+    if turn_id is not None and clarification_choice is None:
+        raise ValueError("指定澄清轮次时必须提供澄清选项")
+    if eval_mode:
+        # 评测入口在任何查询、目录回调或工具执行前解除磁盘存储引用。
+        session_store = verified_qa_store = None
+        previous = deepcopy(session)
+    else:
+        session_store = SessionStore() if session_store is None else session_store
+        verified_qa_store = VerifiedQAStore() if verified_qa_store is None else verified_qa_store
+        previous = session_store.get_session(session_id) if session_id else None
+        if session_id and previous is None and turn_id is None:
+            raise ValueError("未找到该会话，请新建对话")
+    is_conversation = previous is not None or session_id is not None
+    turns = (previous or {}).get("turns") or []
+    resumed = pending_turn = None
+    if clarification_choice is not None:
+        if turn_id is not None:
+            pending_turn = next((turn for turn in turns if turn.get("turn_id") == turn_id), None)
+            if not pending_turn or pending_turn.get("status") != "clarified":
+                raise ValueError("澄清轮次已失效或已处理，发生会话冲突，请刷新后重新选择")
+        else:
+            pending_turn = next((turn for turn in reversed(turns) if turn.get("status") == "clarified"), None)
+            if not pending_turn:
+                raise ValueError("当前会话没有待确认的口径")
+        resumed = apply_clarification_choice(pending_turn, clarification_choice)
+        question = resumed.get("rewritten_question") or resumed["question"]
+        scope = scope or resumed.get("scope")
+        as_of = as_of or resumed.get("as_of")
+    scope = scope or "all"
+    original_question = resumed["question"] if resumed else question
+    rewrite = {"standalone_question": question, "is_followup": False}
+    if resumed:
+        earlier_answer = resumed.get("answer") or {}
+        rewrite.update(is_followup=earlier_answer.get("is_followup", question != original_question),
+                       fallback_notice=earlier_answer.get("rewrite_fallback_notice"))
+    earlier_turns = turns[:turns.index(pending_turn)] if resumed else turns
+    previous_notice = previous_unverified_notice({"turns": earlier_turns})
     started = monotonic()
     deadline = started + flow.QUESTION_TIMEOUT_SECONDS
     connector = connector or (catalog.db_connector if catalog is not None else SQLiteConnector())
     catalog = _scope_catalog(catalog, connector, scope)
+    if catalog.reload_if_changed() and not eval_mode:
+        try:
+            verified_qa_store.refresh_compatibility(_scope_catalog(catalog, connector, "all"))
+        except (sqlite3.Error, OSError, ValueError, KeyError, TypeError) as error:
+            _LOG.warning("无法刷新已验证问答的目录兼容性（%s）。", type(error).__name__)
     if as_of is None:
-        catalog.reload_if_changed()
         as_of = catalog._data["policies"].get("default_as_of", DEFAULT_AS_OF)
     settings = load_config() if config is None and llm_caller is None else config
     actual_caller = llm_caller or call_llm_audited
     state = QueryState(question)
     recorder = flow.FlowRecorder(eval_mode=eval_mode, config=settings or {}, catalog=catalog)
     recorder.record_step("ask", input_summary=question, raw_input={"question": question, "scope": scope, "as_of": as_of},
-                         output_summary="已接收提问", exit_edge="ask_to_time")
+                         output_summary="已接收提问", exit_edge="ask_to_rewrite" if is_conversation else "ask_to_time")
     data_parent = policy_parent = None
     attempts = 0
+    rewrite_calls = 0
     data_limit = 9
     with associate_flow_trace(recorder.trace_id), capture_llm_calls() as captured, (
         suppress_audit_disk_logging() if eval_mode else nullcontext()
     ):
         def caller(stage, request_question, messages, **kwargs):
             nonlocal attempts
-            if stage not in {"入口判定", "制度解读", "相关表重生成"} and attempts >= data_limit:
+            if stage not in {"入口判定", "制度解读", "相关表重生成", "追问改写"} and attempts - rewrite_calls >= data_limit:
                 raise TimeoutError("已达到本次查询的模型调用上限")
             attempts += 1
             offset = len(captured)
@@ -258,8 +380,36 @@ def run_query_v3(
                 if len(captured) == offset:
                     captured.append({"stage": stage, "usage": (response or {}).get("usage") or {}})
 
+        if is_conversation:
+            rewrite_step = recorder.start_step("rewrite", raw_input=clarification_choice)
+            rewrite_summary = "已确定本轮独立问句"
+            if resumed:
+                rewrite_summary = "已应用用户确认的口径"
+            elif turns:
+                if intake_router.hard_rejection_reason(catalog, question):
+                    rewrite_summary = "安全规则命中，保留原问句"
+                else:
+                    rewrite_started = monotonic()
+                    rewrite_context = {**previous, "turns": [
+                        {**turn, "checklist": _with_confirmed_labels(turn.get("checklist") or {}, catalog)}
+                        for turn in turns[-3:]
+                    ]}
+                    rewrite = rewrite_followup_question(
+                        question, rewrite_context, llm_caller=caller, config=settings or {},
+                    )
+                    deadline += min(monotonic() - rewrite_started, 5)
+                    rewrite_calls = attempts
+                    question = state.question = rewrite["standalone_question"]
+                    rewrite_summary = rewrite.get("fallback_notice") or rewrite_summary
+            recorder.finish_step(rewrite_step, llm_call_count=rewrite_calls,
+                                 exit_edge="rewrite_to_map" if resumed else "rewrite_to_time",
+                                 output_summary=rewrite_summary, raw_output=resumed["checklist"] if resumed else rewrite)
         intake = intake_router.analyze_and_route(
             question, catalog, as_of=as_of, config=settings, llm_caller=caller, recorder=recorder,
+            confirmed_checklist=resumed["checklist"] if resumed else None, original_question=original_question,
+            use_verified_qa=not eval_mode,
+            restore_followup_choices=_followup_choices(turns, catalog, original_question)
+            if rewrite["is_followup"] and not resumed else None,
         )
         state.checklist = intake["checklist"]
         state.route = intake["route"]
@@ -279,7 +429,7 @@ def run_query_v3(
             if state.route == "direct_metric":
                 data_limit = 8
             if state.route == "attribution_loop":
-                deadline = started + flow.ATTRIBUTION_TIMEOUT_SECONDS
+                deadline += flow.ATTRIBUTION_TIMEOUT_SECONDS - flow.QUESTION_TIMEOUT_SECONDS
                 data_limit = flow.ATTRIBUTION_MAX_ROUNDS + intake["llm_calls"]
 
             policy_cancelled = Event() if hybrid else None
@@ -307,7 +457,8 @@ def run_query_v3(
                     recorder.finish_step(policy_parent, output_summary=f"找到 {len(chunks)} 个相关章节", raw_output=chunks)
                 else:
                     state.result = _run_data(state, catalog, connector, context, as_of, settings, thinking_mode,
-                                             shadow_fallback, caller, deadline, recorder)
+                                             shadow_fallback, caller, deadline, recorder, eval_mode=eval_mode,
+                                             verified_qa_store=verified_qa_store)
                     data_parent = recorder.last_seq()
                     if future:
                         try:
@@ -363,14 +514,54 @@ def run_query_v3(
         latency_ms=round((monotonic() - started) * 1000, 2), verified_qa_cache_disabled=eval_mode,
     )
     parents = [seq for seq in (data_parent, policy_parent) if seq is not None]
-    present_step = recorder.start_step("present", previous_seq=parents or None, input_summary="整理查询结果")
-    response = presenter.present_result(state.response_state(), catalog, as_of=as_of)
+    recorder.start_step("present", previous_seq=parents or None, input_summary="整理查询结果")
+    response = presenter.present_result(state.response_state(), catalog, as_of=as_of, recorder=recorder)
     end = {"answered": "verified", "no_data": "no_data", "unverified_fallback": "unverified",
            "clarified": "clarify", "rejected": "rejected"}.get(response["status"], "error")
-    recorder.finish_step(present_step, output_summary={"状态": flow.get_end_label(end), "核对标记": response["verification_badge"]})
-    recorder.link(present_step, end)
+    recorder.link(recorder.last_seq(), end)
     recorder.finish(end)
-    recorder.summarize(question=question, route=state.route, status=response["status"],
+    recorder.summarize(route=state.route, status=response["status"],
                        answer_text=response["answer_text"], latency_ms=response["latency_ms"], llm_call_count=attempts)
+    recorder.retain_review_data(question=original_question, rewritten_question=question,
+                                sql=response["sql"], checklist=response["checklist"],
+                                verification_badge=response["verification_badge"],
+                                catalog_revision=response["catalog_revision"])
+    if (not eval_mode and recorder.metadata.get("sql") and response["status"] == "answered"
+            and response["verification_badge"] == "已核实"):
+        recorder.metadata["reference_signature"] = review_reference_signature(
+            recorder.metadata["sql"], recorder.metadata["checklist"], catalog,
+        )
+    response.update(rewritten_question=question, is_followup=rewrite["is_followup"],
+                    rewrite_fallback_notice=rewrite.get("fallback_notice"),
+                    previous_unverified_notice=previous_notice)
+    turn = {
+        "question": original_question, "rewritten_question": question,
+        "scope": scope, "as_of": as_of,
+        "checklist": _with_confirmed_labels(response["checklist"], catalog), "route": response["route"], "sql": response["sql"],
+        "result_summary": {"row_count": len(response["rows"]), "columns": response["columns"],
+                           "summary": response["answer_text"][:300]},
+        "status": response["status"], "verification_badge": response["verification_badge"],
+        "pending_ambiguity": (response.get("clarification") or {}).get("ambiguities") or None,
+    }
+    if resumed:
+        turn["turn_id"] = resumed["turn_id"]
+    if eval_mode:
+        updated = update_session_snapshot(previous, turn, session_id=session_id)
+        response["session"] = updated
+    else:
+        turn["answer"] = {key: response[key] for key in (
+            "answer_text", "unverified_reason", "query_conditions_summary", "chosen_caliber_notice",
+            "data_cutoff_notice", "chart_spec", "caliber_card", "columns", "rows", "display_columns",
+            "formatted_rows", "truncated", "attribution_report", "metric_summary", "citations",
+            "clarification", "is_followup", "rewrite_fallback_notice", "previous_unverified_notice",
+        )}
+        turn["answer"].update(trace_id=recorder.trace_id, verified_qa_references=[
+            {key: reference[key] for key in ("qa_id", "question")}
+            for reference in response["verified_qa_references"]
+        ])
+        updated = session_store.create_or_append_turn(session_id, turn, require_existing=bool(session_id),
+                                                        expected_previous=pending_turn)
+    turn_id = turn["turn_id"] if resumed else updated["turns"][-1]["turn_id"]
+    response.update(session_id=updated["session_id"], turn_id=turn_id)
     flow.FLOW_TRACE_STORE.save(recorder, eval_mode=eval_mode)
     return {**response, "trace_id": recorder.trace_id, "flow_trace": recorder.flow_trace}

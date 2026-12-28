@@ -136,6 +136,21 @@ class TestTimeCoverage(unittest.TestCase):
         }, mode="as_of_snapshot")
         self.assertFalse(normalize_period_bounds("截止到目前")["crosses_as_of"])
 
+    def test_calendar_cutoffs_accept_optional_whitespace(self):
+        self.assert_periods({
+            "截至2025年末": (None, "2026-01-01"),
+            "截至 2025 年末": (None, "2026-01-01"),
+            "截止到 2025\t年底": (None, "2026-01-01"),
+            "截至 2025 年初": (None, "2025-01-02"),
+            "截至 2024 年 2 月底": (None, "2024-03-01"),
+            "截至2024年2月末": (None, "2024-03-01"),
+        }, mode="up_to_as_of")
+        self.assert_periods({
+            "2025 年末": ("2025-12-31", "2026-01-01"),
+            "2025年初": ("2025-01-01", "2025-01-02"),
+            "2024 年 2 月末": ("2024-02-29", "2024-03-01"),
+        })
+
     def test_future_periods_start_tomorrow(self):
         self.assert_periods({
             "接下来3天": ("2027-01-16", "2027-01-19"),
@@ -145,6 +160,21 @@ class TestTimeCoverage(unittest.TestCase):
         self.assert_periods({
             "接下来1个月": ("2024-01-31", "2024-02-29"),
         }, as_of="2024-01-30", future=True)
+
+    def test_year_followed_by_a_non_calendar_quantity(self):
+        for quantity in ("12期", "12 笔", "123条", "12人", "12元", "12万", "12.5%", "12％"):
+            with self.subTest(quantity=quantity):
+                coverage = extract_time_coverage(f"2026 年 {quantity}合计多少？", "2027-01-15")
+                self.assertEqual(coverage["unrecognized"], [])
+                item, = coverage["resolved"]
+                self.assertEqual((item["raw_text"], item["start"], item["end_exclusive"]),
+                                 ("2026 年", "2026-01-01", "2027-01-01"))
+        self.assert_periods({
+            "2026 年 12 月": ("2026-12-01", "2027-01-01"),
+            "2026-12": ("2026-12-01", "2027-01-01"),
+            "2026 年 12 月 5 日": ("2026-12-05", "2026-12-06"),
+        })
+        self.assertTrue(extract_time_coverage("2026 年 12")["unrecognized"])
 
     def test_incomplete_or_invalid_periods_cover_the_whole_fragment(self):
         for fragment in (
