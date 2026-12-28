@@ -257,12 +257,50 @@
       return card;
     });
 
+    const funnel = report.funnel_conversion_table;
+    const stageCard = new Map();
+    function funnelView() {
+      const effect = funnel.volume_effect;
+      const unit = funnel.stage_unit || "";
+      const amount = value => value.toLocaleString("zh-CN", {maximumFractionDigits: 2});
+      const percent = value => value.toLocaleString("zh-CN", {style: "percent", maximumFractionDigits: 2});
+      const stages = records(funnel.rows).map(stage => {
+        const mark = stage.row_key === funnel.top_drag_stage?.row_key ? badge("最大拖累", "bad") :
+          stage.row_key === funnel.secondary_drag_stage?.row_key ? badge("次要拖累", "warn") : null;
+        const queries = (stage.source_ids || []).map(id => evidence.find(item => evidenceId(item) === id)).filter(Boolean);
+        const card = el("details", {class: "funnel-stage"},
+          el("summary", {}, el("strong", {}, stage.stage_label), mark,
+            el("span", {}, `转化率 ${percent(stage.baseline_value)} → ${percent(stage.target_value)}`),
+            el("span", {class: "muted"}, `对整体转化率的影响 ${amount(stage.rate_effect * 100)} 个百分点`)),
+          el("div", {class: "stack"},
+            table(["取数项", "基准期", "目标期"], [
+              [`${stage.from_label}${unit ? `（${unit}）` : ""}`, ...(stage.from_values || []).map(amount)],
+              [`${stage.to_label}${unit ? `（${unit}）` : ""}`, ...(stage.to_values || []).map(amount)],
+              ["环节转化率", percent(stage.baseline_value), percent(stage.target_value)]
+            ], "attribution-table"),
+            queries.length ? queries.map(item => fold(`来源 SQL · ${item.label}`, el("div", {class: "stack"},
+              el("pre", {}, item.sql),
+              item.params && Object.keys(item.params).length ? el("pre", {}, show(item.params)) : null))) :
+              empty("未返回该环节的来源 SQL")));
+        stageCard.set(stage.row_key, card);
+        return card;
+      });
+      return el("section", {class: "stack"}, el("h3", {}, "转化漏斗"),
+        el("p", {class: "muted"}, "点击环节可查看两期取数和来源 SQL。", funnel.notice),
+        el("div", {class: "evidence-list"}, stages),
+        effect ? el("p", {class: "notice blue"}, `${effect.end_label}变化 ${amount(effect.end_delta)} ${unit}，其中`
+          + `${effect.entry_label}的规模变化影响 ${amount(effect.entry_effect)} ${unit}，`
+          + `整体转化率变化影响 ${amount(effect.conversion_effect)} ${unit}。`) : null);
+    }
+    const funnelCard = funnel?.rows?.length ? funnelView() : null;
+
     function citation(item) {
       const source = typeof item === "string" ? item : item.source_id ?? evidenceId(item);
       const label = typeof item === "string" ? item : item.label ?? item.ref_id ?? source;
       const value = item.formatted_value ?? item.value;
       const text = [label, value].filter(part => part != null).join(" · ");
-      const target = evidenceCard.get(source) || varianceCard.get(source);
+      const target = source === funnel?.table_id ? stageCard.get(item.row_key) :
+        evidenceCard.get(source) || varianceCard.get(source);
       if (!target) return badge(text || "程序引用", "blue");
       return el("button", {type: "button", class: "evidence-ref", onclick: () => {
         if (target.tagName === "DETAILS") target.open = true;
@@ -287,6 +325,7 @@
             finding.contribution_summary ? el("p", {class: "muted"}, show(finding.contribution_summary)) : null,
             el("div", {class: "actions"}, (finding.citations ?? finding.metrics_cited ?? []).map(citation)))))) : null,
       report.citations?.length ? el("div", {class: "actions"}, el("strong", {}, "报告引用"), report.citations.map(citation)) : null,
+      funnelCard,
       varianceCards.length ? el("section", {class: "stack"}, el("h3", {}, "程序计算的变化拆解表"), varianceCards) : null,
       boundaries ? el("section", {class: "notice blue"}, el("h4", {}, "数据边界说明"),
         Array.isArray(boundaries) ? el("ul", {class: "trace-items"}, boundaries.map(note => el("li", {}, show(note)))) :

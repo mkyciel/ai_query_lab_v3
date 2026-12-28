@@ -329,6 +329,9 @@ dialog.flow-dialog { width: min(1250px, calc(100% - 1.5rem)); }
 .finding-list p { overflow-wrap: anywhere; white-space: pre-wrap; }
 .finding-list .actions { margin-top: .4rem; }
 .evidence-list { display: grid; gap: .5rem; }
+.funnel-stage { background: #f7faff; border: 1px solid #dce7fc; border-radius: 9px; padding: .72rem .88rem; }
+.funnel-stage > summary > * + * { margin-left: .6rem; }
+.funnel-stage > summary > span { font-weight: 400; }
 .evidence-ref { font-size: .78rem; padding: .15rem .45rem; border-radius: 99px; }
 .attribution-table th { white-space: normal; }
 .attribution-table td { font-variant-numeric: tabular-nums; }
