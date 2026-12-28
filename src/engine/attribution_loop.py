@@ -151,12 +151,15 @@ _ROW_COLUMNS = {
 }
 
 
-def _table_summary(table, *, compact=False, max_rows=6):
+def _table_summary(table, *, compact=False, max_rows=6, time_field=None, show_total=True):
     rows = sorted(table["rows"], key=lambda row: abs(
         row["total_effect"] if row.get("total_effect") is not None else row.get("delta") or 0
     ), reverse=True)[:max_rows]
     columns = _ROW_COLUMNS[table["kind"]]
     total = {key: table["total"][key] for key in columns if table["total"].get(key) is not None}
+    if compact:
+        # 总体自身的贡献占比恒为一，提示里不重复。
+        total.pop("contribution_share", None)
 
     def preview(value):
         return float(format(value, ".8g")) if isinstance(value, float) else value
@@ -164,9 +167,11 @@ def _table_summary(table, *, compact=False, max_rows=6):
     return {
         "variance_table_id": table["variance_table_id"], "metric_id": table["metric_id"], "metric_name": table["metric_name"],
         "dimension_label": table["dimension_label"], "kind": table["kind"],
-        "total": {key: preview(value) for key, value in total.items()} if compact else table["total"],
+        **({} if time_field == table["time_field"] else {"time_label": table["time_label"]}),
+        **({"total": {key: preview(value) for key, value in total.items()} if compact else table["total"]}
+           if not compact or show_total else {}),
         "rows": [[preview(row.get(key)) for key in columns] for row in rows] if compact else rows,
-        **{key: table[key] for key in ("non_additive_notice", "decomposition_notice") if key in table},
+        **{key: table[key] for key in ("non_additive_notice", "decomposition_notice") if key in table and (rows or not compact)},
     }
 
 
@@ -175,7 +180,8 @@ def _evidence(tables, calls):
     for source, table in tables.items():
         rows = [table["total"], *table["rows"]]
         columns = list(dict.fromkeys(column for row in rows for column in row))
-        evidence.append({"source_id": source, "label": f"{table['metric_name']} · {table['dimension_label']}",
+        evidence.append({"source_id": source,
+                         "label": f"{table['metric_name']} · {table['dimension_label']}（按{table['time_label']}）",
                          "sql": table["sql"], "params": table["params"], "columns": columns,
                          "rows": [[row.get(column) for column in columns] for row in rows], "row_count": len(rows)})
     for source, call in calls.items():
@@ -217,7 +223,8 @@ def run_attribution_loop(question, checklist, catalog, connector, *, as_of, cont
         recorder.finish_step(ctx_step, output_summary="部分筛选无法安全绑定到归因查询")
         return {"status": "no_data", "answer_text": "当前口径包含无法安全绑定的归因筛选，暂时无法给出归因结论。"}
 
-    def add_table(metric_id, dimension_field, target_period=None, baseline_period=None, extra_filters=None, *, identifier=None):
+    def add_table(metric_id, dimension_field, target_period=None, baseline_period=None, extra_filters=None, *,
+                  identifier=None, shared_time=False):
         identifier = identifier or f"vt_{1 + sum(key.startswith('vt_') and key[3:].isdigit() for key in tables)}"
         if extra_filters is not None and not isinstance(extra_filters, list):
             raise ValueError("额外筛选须为结构化条件列表")
@@ -226,7 +233,7 @@ def run_attribution_loop(question, checklist, catalog, connector, *, as_of, cont
             resolved["target_period"] if target_period is None else target_period,
             resolved["baseline_period"] if baseline_period is None else baseline_period,
             as_of=as_of, context=query_context, extra_filters=[*filters, *(extra_filters or ())], table_id=identifier,
-            time_field=time_field if metric_id == target_metric_id else None,
+            time_field=time_field if metric_id == target_metric_id or shared_time else None,
         )
         tables[identifier] = table
         return table
@@ -247,6 +254,7 @@ def run_attribution_loop(question, checklist, catalog, connector, *, as_of, cont
         main = add_table(metric_id, None, identifier="vt_funnel")
         if not main["matched_rows"] or main["total"]["delta"] is None:
             raise ValueError("两个期间无可比较的指标数据")
+        time_field = main["time_field"]
         def component_ids(node):
             for child in node["children"]:
                 yield child["metric_id"]
@@ -262,9 +270,11 @@ def run_attribution_loop(question, checklist, catalog, connector, *, as_of, cont
             item["metric_id"] not in requested_metrics, item["candidate_basis"] != "共享主表",
         ))
         stage_ids = attribution.funnel_stage_ids(catalog, tree)
-        funnel_ids = dict.fromkeys([*(stage for stage in stage_ids if stage != metric_id), *requested_metrics, *components, *(
-            item["metric_id"] for item in candidates if item["candidate_basis"] == "共享主表"
-        )])
+        funnel_ids = dict.fromkeys([
+            *requested_metrics, *components,
+            *(item for item in attribution.conversion_metric_ids(catalog, metric_id) if item in active),
+            *(item["metric_id"] for item in candidates if item["candidate_basis"] == "共享主表"),
+        ])
         def dimension_order(item):
             hint = item.get("cardinality_hint")
             preferred = type(hint) is int and 2 <= hint <= 20
@@ -272,16 +282,27 @@ def run_attribution_loop(question, checklist, catalog, connector, *, as_of, cont
 
         dimensions_to_compute = [(metric_id, item["field"])
                                  for item in sorted(dimensions, key=dimension_order)[:6]]
-        funnel_to_compute = [(identifier, None) for identifier in
-                             list(funnel_ids)[:max(6, len(set((*stage_ids, *requested_metrics))))]]
-        for identifier, dimension in funnel_to_compute + dimensions_to_compute:
-            try:
-                add_table(identifier, dimension)
-            except SecurityViolationError:
-                raise
-            except (SQLExecutionError, ValueError):
-                if monotonic() >= deadline:
-                    break
+        def fill(requests):
+            for identifier, dimension, options in requests:
+                try:
+                    add_table(identifier, dimension, **options)
+                except SecurityViolationError:
+                    raise
+                except (SQLExecutionError, ValueError):
+                    if monotonic() >= deadline:
+                        return
+
+        # 漏斗各环节沿用主指标本次实际使用的时间字段，不回到各自的默认时间。
+        stages = {f"vt_stage_{chr(ord('a') + index)}": identifier
+                  for index, identifier in enumerate(stage_ids) if identifier != metric_id}
+        fill((identifier, None, {"identifier": key, "shared_time": True}) for key, identifier in stages.items())
+        funnel = attribution.compute_funnel_conversion_table(stage_ids, tables, main)
+        if not funnel:
+            # 环节换用目标的时间后可能失去原有含义，不能组成漏斗时不保留这些取数。
+            for key in stages:
+                tables.pop(key, None)
+        fill([*((identifier, None, {}) for identifier in list(funnel_ids)[:max(8, len(requested_metrics))]),
+              *((identifier, dimension, {}) for identifier, dimension in dimensions_to_compute)])
     except SecurityViolationError as error:
         recorder.finish_step(ctx_step, exit_edge="attr_ctx_to_present_rejected", output_summary="归因取数触发安全拦截")
         return rejected_result(catalog, as_of, execution_verification(error))
@@ -294,11 +315,13 @@ def run_attribution_loop(question, checklist, catalog, connector, *, as_of, cont
     base = {"target_metric_id": metric_id, "target_metric_name": metric.get("name") or metric_id,
             "decomposition_kind": main["kind"], "baseline_vs_target_period": periods,
             "decomposition_tree": tree, "candidate_dimensions": dimensions}
-    funnel = attribution.compute_funnel_conversion_table(stage_ids, tables)
     if funnel:
         base.update(funnel_conversion_table=funnel, top_drag_stage=funnel["top_drag_stage"],
                     secondary_drag_stage=funnel["secondary_drag_stage"])
-    summaries = [_table_summary(table, compact=True, max_rows=3 if funnel else 6) for table in tables.values()]
+    shown = [table for key, table in tables.items() if key not in stages and (
+        table["dimension_field"] or table["total"].get("delta") or table["metric_id"] in {metric_id, *requested_metrics})]
+    summaries = [_table_summary(table, compact=True, max_rows=3 if funnel else 5, time_field=main["time_field"],
+                                show_total=table is main or table["metric_id"] != metric_id) for table in shown]
     recorder.finish_step(ctx_step,
                          output_summary=f"已计算 {len(summaries)} 张变化表",
                          raw_output={**base, "分组行字段顺序": _ROW_COLUMNS, "变化表": summaries})
@@ -316,6 +339,7 @@ def run_attribution_loop(question, checklist, catalog, connector, *, as_of, cont
             prompt_base[key] = funnel[key]["row_key"] if funnel[key] else None
         prompt_base["funnel_conversion_table"] = {
             "table_id": funnel["table_id"], "overall_delta_pp": funnel["overall_delta_pp"],
+            "time_label": funnel["time_label"], "volume_effect": funnel["volume_effect"],
             "rows": [{key: row[key] for key in ("row_key", "stage_label", "baseline_value", "target_value",
                                                "delta_pp", "rate_effect", "contribution_share")}
                      for row in funnel["rows"]],
@@ -339,6 +363,9 @@ def run_attribution_loop(question, checklist, catalog, connector, *, as_of, cont
             "初始上下文提供各单维拆解和候选指标的两期变化。若有 funnel_conversion_table，"
             "整体漏斗的最大拖累环节以程序给出的 top_drag_stage 为准，提交时直接填写该 row_key。"
             "漏斗算表可使用其 table_id 和 row_key 作证据，次要拖累见 secondary_drag_stage。"
+            "正文写环节的 stage_label，不要写 row_key。volume_effect 把终点数量的变化拆成入口规模与整体转化两部分，"
+            "判断是来的人少了还是转化变差时以它为准。没有 funnel_conversion_table 时，用同主表的入口量和转化率变化表判断。"
+            "变化表带有 time_label 时，表示它按另一个时间统计，不能与目标指标直接相减或相除，引用时说明统计时间。"
             "分组行按指标类型使用对应的字段顺序，预览数值仅用于定位，提交时引用原始结果。"
             "最多再用一至两轮追查：用 compute_variance_table 的 extra_filters 做交叉下钻，"
             "或用 dry_run_sql 试跑交叉客群的漏斗环节和两期表现，随后立即调用 submit_attribution_report。"
@@ -353,6 +380,7 @@ def run_attribution_loop(question, checklist, catalog, connector, *, as_of, cont
     ]) + [_COMPUTE, _SUBMIT]
     soft_deadline = min(deadline - flow.FALLBACK_TIMEOUT_SECONDS, monotonic() + flow.ATTRIBUTION_SOFT_TIMEOUT_SECONDS)
     tokens = retries = 0
+    reason = "部分分析已达预算上限，以下结论基于已执行查询整理"
     reminded = False
     last_prompt_tokens = previous_chars = 0
 
@@ -487,6 +515,7 @@ def run_attribution_loop(question, checklist, catalog, connector, *, as_of, cont
                 level = "partial_evidence" if report["unverified_evidence_ids"] else "passed"
                 return output(report, "answered", {"passed": True, "level": level, "issues": []})
             if retries >= flow.ATTRIBUTION_VERIFY_RETRIES:
+                reason = "归因报告没有通过证据核对，以下仅列出已执行查询的结果"
                 break
             retries += 1
             for submission in submissions:
@@ -496,7 +525,6 @@ def run_attribution_loop(question, checklist, catalog, connector, *, as_of, cont
 
     recorder.link(recorder.last_seq(), "fallback")
     fallback = recorder.start_step("fallback")
-    reason = "部分分析已达预算上限，以下结论基于已执行查询整理"
     result = output(_fallback(tables), "unverified_fallback", {"passed": False, "level": "unverified"}, reason)
     recorder.finish_step(fallback, output_summary=reason)
     return result

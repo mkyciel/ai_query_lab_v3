@@ -1,17 +1,19 @@
 """用公开问句与真实 SQLite 数据核对第二批改造。"""
 
 import json
+import shutil
 import sqlite3
 import unittest
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from catalog.editor import CatalogEditor
 from catalog.store import CatalogStore
 from db_connector import SQLiteConnector
 from intake_router import analyze_and_route, execution_checklist
 from presenter import present_result
-from project_paths import DEFAULT_AS_OF
+from project_paths import CATALOG_DIR, DEFAULT_AS_OF
 from time_resolver import resolve_time_expression
 from verifier import verify_before_delivery
 
@@ -211,6 +213,115 @@ class Batch2ReviewFixTests(unittest.TestCase):
                            f"WHERE {fixed} GROUP BY h.{field}")
                     self.verify(routed, question, sql)
                     self.assert_rule(routed, question, sql.replace(f"AND date(e.{event}) < h.valid_to", ""), "V5")
+
+    def test_wrong_field_choice_is_dropped_and_wrong_grouping_is_rejected(self):
+        question = "2026年按产品类别统计放款本金。"
+        table = "dwd_loan_application"
+        wrong = self.route(question, metrics=[_metric("放款本金", key="loan_suc_amt")],
+                           time_conditions=[{"raw_text": "2026年", "time_event": f"{table}.disbursement_time"}],
+                           group_by=[{"raw_text": "按产品类别", "field": f"{table}.term_months", "grain": "raw"}])
+        group, = wrong["checklist"]["group_by"]
+        self.assertEqual((wrong["route"], group["field"], group["match"]), ("tool_loop", None, "unmapped"))
+        self.assertIn("不一致", group["selection_conflict"])
+        sql = (f"SELECT {{0}}, SUM(disbursed_amount) FROM {table} WHERE loan_status = 'disbursed' "
+               "AND disbursement_time >= '2026-01-01' AND disbursement_time < '2027-01-01' GROUP BY {0}")
+        self.verify(wrong, question, sql.format("product_type"))
+        self.assert_rule(wrong, question, sql.format("term_months"), "V5")
+        right = self.route(question, metrics=[_metric("放款本金", key="loan_suc_amt")],
+                           group_by=[{"raw_text": "按产品类别", "field": f"{table}.product_type", "grain": "raw"}])
+        self.assertEqual(right["route"], "direct_metric")
+
+    def test_wrong_measure_kind_is_dropped_and_amount_sql_is_rejected(self):
+        question = "2026年放款笔数是多少？"
+        routed = self.route(question, metrics=[_metric("放款笔数", key="loan_suc_amt")],
+                            time_conditions=[{"raw_text": "2026年", "time_event": "dwd_loan_application.disbursement_time"}])
+        metric, = routed["checklist"]["metrics"]
+        self.assertEqual((metric["metric_id"], metric["match"]), (None, "unmapped"))
+        self.assertNotIn("chosen_caliber_notes", routed["checklist"])
+        sql = ("SELECT {} FROM dwd_loan_application WHERE loan_status = 'disbursed' "
+               "AND disbursement_time >= '2026-01-01' AND disbursement_time < '2027-01-01'")
+        self.verify(routed, question, sql.format("COUNT(*)"))
+        self.assert_rule(routed, question, sql.format("SUM(disbursed_amount)"), "V4")
+        kept = self.route(question, metrics=[_metric("放款笔数", key="loan_suc_order_cnt")])
+        self.assertEqual(kept["checklist"]["metrics"][0]["metric_id"], "loan_suc_order_cnt")
+
+    def test_narrower_metric_does_not_skip_time_clarification(self):
+        question = "2026 年 9 月一共有多少笔 PTP？"
+        for key in ("coll_ptp_mature_cnt", None):
+            with self.subTest(指标=key):
+                routed = _route(question, self.catalog, metrics=[
+                    _metric("多少笔 PTP", key=key, expression=None if key else "COUNT(dwd_coll_ptp.ptp_id)")])
+                self.assertEqual(routed["route"], "clarify", routed)
+                ambiguity, = routed["checklist"]["ambiguities"]
+                self.assertEqual({item["field"] for item in ambiguity["candidates"]},
+                                 {"dwd_coll_ptp.promise_date", "dwd_coll_ptp.promise_due_date"})
+        explicit = self.route("2026 年 9 月到期已定果的 PTP 一共有多少笔？",
+                              metrics=[_metric("到期已定果的 PTP", key="coll_ptp_mature_cnt")])
+        self.assertEqual(explicit["checklist"]["metrics"][0]["metric_id"], "coll_ptp_mature_cnt")
+
+    def test_history_grouping_binds_the_named_event(self):
+        table, history = "dwd_repay_loan_extension", "dwd_user_risk_level_hist"
+        sql = (f"SELECT h.risk_level, SUM(e.extended_principal) FROM {table} e JOIN {history} h ON e.user_id = h.user_id "
+               "AND date(e.{0}) >= h.valid_from AND date(e.{0}) < h.valid_to "
+               "WHERE e.extension_status = 'effective' GROUP BY h.risk_level")
+        results = {event: self.connector.execute_readonly(sql.format(event))["rows"]
+                   for event in ("request_time", "effective_time")}
+        self.assertNotEqual(sorted(results["request_time"]), sorted(results["effective_time"]))
+        for phrase, event, other in (("展期申请当天", "request_time", "effective_time"),
+                                     ("展期生效当天", "effective_time", "request_time")):
+            for point in (f"{table}.{event}", "当时", None):
+                with self.subTest(事件=phrase, 模型时点=point):
+                    question = f"按{phrase}的风险等级统计展期金额。"
+                    routed = self.route(question, metrics=[_metric("展期金额", key="repay_extension_amt")], group_by=[
+                        {"raw_text": f"{phrase}的风险等级", "field": f"{history}.risk_level", "grain": "raw",
+                         "point_in_time": point}])
+                    self.assertEqual(routed["checklist"]["group_by"][0]["point_in_time"], f"{table}.{event}")
+                    self.verify(routed, question, sql.format(event))
+                    self.assert_rule(routed, question, sql.format(other), "V5")
+
+    def test_validity_boundary_operators_follow_the_catalog(self):
+        question = "2026年1月1日有效的定价配置一共有多少条？"
+        routed = self.route(question, metrics=[
+            _metric("定价配置一共有多少条", expression="COUNT(dim_loan_pricing_tier.pricing_id)"),
+        ], time_conditions=[{"raw_text": "2026年1月1日", "time_mode": "as_of_snapshot", "as_of": "2026-01-01"}])
+        sql = ("SELECT COUNT(*) FROM dim_loan_pricing_tier WHERE effective_from {} '2026-01-01' "
+               "AND effective_to {} '2026-01-01'")
+        self.verify(routed, question, sql.format("<=", ">"), 24)
+        self.assertEqual(self.connector.execute_readonly(sql.format("<=", ">="))["rows"], [[48]])
+        for operators in (("<=", ">="), ("<", ">")):
+            with self.subTest(比较符=operators):
+                checked = verify_before_delivery(routed["checklist"], sql.format(*operators), None, self.catalog,
+                                                 self.connector, question=question)
+                message, = [issue["message_for_model"] for issue in checked["issues"] if issue["rule_id"] == "V3"]
+                self.assertIn("有效期条件与目录登记不符", message)
+
+    def test_validity_definition_is_validated_and_editable(self):
+        interval = self.catalog.get_table("dim_loan_pricing_tier")["validity_interval"]
+        relations = self.catalog._data["relations"]["relations"]
+        for relation in relations:
+            if registered := relation.get("valid_interval"):
+                table = self.catalog.get_table(relation["to_table"])["validity_interval"]
+                self.assertEqual({key: table[key] for key in registered}, registered, relation["relation_id"])
+        with TemporaryDirectory() as directory:
+            root = Path(directory) / "catalog"
+            shutil.copytree(CATALOG_DIR, root, ignore=shutil.ignore_patterns("rev_00[1-9]*", ".*"))
+            editor = CatalogEditor(root)
+            for broken in ({**interval, "to_inclusive": "false"}, {**interval, "valid_to": "missing"},
+                           {**interval, "valid_to": interval["valid_from"]}, {"valid_from": "effective_from"}):
+                with self.subTest(登记=broken), self.assertRaisesRegex(ValueError, "有效期"):
+                    editor.update_table_meta("dim_loan_pricing_tier", {"validity_interval": broken})
+            editor.update_table_meta("dim_loan_pricing_tier", {"validity_interval": {**interval, "to_inclusive": True}})
+            self.assertIs(CatalogStore(root, self.connector).get_table("dim_loan_pricing_tier")[
+                "validity_interval"]["to_inclusive"], True)
+
+    def test_unique_child_row_is_not_reported_as_duplicate_risk(self):
+        question = "放款本金一共是多少？"
+        routed = self.route(question, metrics=[_metric("放款本金", key="loan_suc_amt")])
+        sql = ("SELECT SUM(l.disbursed_amount) FROM dwd_loan_application l JOIN dwd_repay_schedule p "
+               "ON l.loan_apply_id = p.loan_apply_id WHERE l.loan_status = 'disbursed'")
+        self.assert_rule(routed, question, sql, "V6")
+        self.assert_rule(routed, question, sql + " AND p.installment_no <= 2", "V6")
+        self.verify(routed, question, sql + " AND p.installment_no = 1")
 
     def test_new_catalog_without_forecast_rules_does_not_reject(self):
         with TemporaryDirectory() as directory:

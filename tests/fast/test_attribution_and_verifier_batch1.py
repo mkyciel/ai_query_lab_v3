@@ -6,6 +6,9 @@ from datetime import date, timedelta
 from time import monotonic
 from unittest.mock import Mock
 
+import sqlglot
+from sqlglot import exp
+
 from attribution_engine import (
     FUNNEL_TABLE_ID,
     PARTIAL_EVIDENCE_BADGE,
@@ -120,6 +123,167 @@ class AttributionAndVerifierBatchTests(unittest.TestCase):
             checked = render_and_verify_attribution_report(wrong, tables, {}, self.catalog, funnel_conversion_table=table)
             self.assertFalse(checked["ok"])
             self.assertIn(top["stage_label"], checked["instructions"][0])
+
+    def test_period_value_after_directional_wording_is_rejected(self):
+        tables = {"total": self._table("user_reg_cnt", 120, 96)}
+        for text in ("比基期少了 {{ref:change}}", "较基期减少近 {{ref:change}}", "比上期多了 {{ref:change}}", "下降了 {{ref:change}}",
+                     "提升了 {{ref:change}}", "缩小了 {{ref:change}}", "扩大了 {{ref:change}}", "增幅 {{ref:change}}",
+                     "出现 {{ref:change}} 的降幅"):
+            with self.subTest(写法=text):
+                checked = render_and_verify_attribution_report(_report(text=text + "。"), tables, {}, self.catalog)
+                self.assertFalse(checked["ok"])
+                self.assertIn("不能作为变化量", checked["instructions"][0])
+        for text in ("期末为 {{ref:change}}", "由较高水平降至 {{ref:change}}", "占比较高的分组期末为 {{ref:change}}"):
+            with self.subTest(写法=text):
+                checked = render_and_verify_attribution_report(_report(text=text + "。"), tables, {}, self.catalog)
+                self.assertTrue(checked["ok"], checked["issues"])
+
+    def test_split_lines_cannot_mislabel_the_largest_drag(self):
+        stages = ("credit_apply_order_cnt", "credit_audit_order_cnt", "credit_suc_order_cnt")
+        tables = {stage: self._table(stage, before, after)
+                  for stage, before, after in zip(stages, (100, 80, 60), (100, 75, 30))}
+        table = compute_funnel_conversion_table(stages, tables)
+        for title, conclusion in (("最大拖累环节", "转化率由 {{ref:change}} 走低。"), ("本次最大拖累", "见下。\n{stage}，{{ref:change}}。"),
+                                  ("最大拖累环节", "{stage}。期末为 {{ref:change}}。")):
+            for key, accepted in (("top_drag_stage", True), ("secondary_drag_stage", False)):
+                with self.subTest(标题=title, 正文=conclusion, 环节=key):
+                    stage = table[key]
+                    draft = _report(FUNNEL_TABLE_ID, "target_value", "value", "概况见下。")
+                    draft["citations"][0]["row_key"] = stage["row_key"]
+                    draft["key_findings"] = [{"title": title, "conclusion": "转化走弱。",
+                                              "contribution_summary": conclusion.replace("{stage}", stage["stage_label"])}]
+                    checked = render_and_verify_attribution_report(draft, tables, {}, self.catalog,
+                                                                   funnel_conversion_table=table)
+                    self.assertEqual(checked["ok"], accepted, checked["issues"])
+                    if not accepted:
+                        self.assertIn(table["top_drag_stage"]["stage_label"], checked["instructions"][0])
+
+    def test_stage_keys_are_shown_as_names_and_never_count_as_numbers(self):
+        stages = ("credit_apply_order_cnt", "credit_audit_order_cnt")
+        tables = {stage: self._table(stage, before, after) for stage, before, after in zip(stages, (100, 80), (100, 75))}
+        table = compute_funnel_conversion_table(stages, tables)
+        row, = table["rows"]
+        self.assertNotRegex(row["row_key"], r"\d")
+        draft = _report(FUNNEL_TABLE_ID, "target_value", "transition", f"最大拖累环节是 {row['row_key']}，{{{{ref:change}}}}。")
+        draft["citations"][0]["row_key"] = row["row_key"]
+        checked = render_and_verify_attribution_report(draft, tables, {}, self.catalog, funnel_conversion_table=table)
+        self.assertTrue(checked["ok"], checked["issues"])
+        self.assertNotIn(row["row_key"], checked["report"]["summary"])
+        self.assertIn(f"最大拖累环节是 {row['stage_label']}", checked["report"]["summary"])
+
+    def test_causality_check_separates_internal_changes_from_outside_events(self):
+        tables = {"total": self._table("user_reg_cnt", 120, 96)}
+        cases = {
+            True: ("并非进件量减少所致，而是审批通过后的转化走弱", "整体下降由该渠道通过率下滑带来", "该分组笔数减少是总体下降的主要原因",
+                   "外部原因（政策、竞品、系统故障等）均未经证实", "是否受政策影响，当前数据无法判断",
+                   "规则变更、合作方故障等外部成因需另行核实"),
+            False: ("规则变更导致通过率下降", "因为合作方系统异常，转化走弱", "竞品降价造成客户流失", "系统故障，导致订单减少",
+                    "由于标准收紧，通过率下降", "主因是市场环境变差"),
+        }
+        for accepted, sentences in cases.items():
+            for sentence in sentences:
+                with self.subTest(句子=sentence):
+                    checked = render_and_verify_attribution_report(
+                        _report(op="transition", text=f"{sentence}。{{{{ref:change}}}}。"), tables, {}, self.catalog)
+                    self.assertEqual(checked["ok"], accepted, checked["issues"])
+                    if not accepted:
+                        self.assertEqual({issue["code"] for issue in checked["issues"]}, {"V-ATTR-3"})
+
+    def test_funnel_stays_on_one_table_and_ends_at_the_target(self):
+        for metric, expected in (
+            ("loan_suc_amt", ()), ("rev_coupon_subsidy_rate", ()), ("rev_coupon_subsidy_amt", ()),
+            ("credit_apply_order_cnt", ()), ("credit_audit_order_cnt", ("credit_apply_order_cnt", "credit_audit_order_cnt")),
+        ):
+            with self.subTest(指标=metric):
+                tree = build_decomposition_tree(self.catalog, metric)
+                self.assertEqual(funnel_stage_ids(self.catalog, tree), expected)
+        metrics = {item["metric_id"]: item for item in self.catalog.list_metrics()}
+        for metric in metrics:
+            stages = funnel_stage_ids(self.catalog, build_decomposition_tree(self.catalog, metric))
+            self.assertLessEqual(len({metrics[stage]["source_table"] for stage in stages}), 1, metric)
+
+    def _loop(self, question, metric, event, *, start, end):
+        checklist = {"metrics": [{"id": "m1", "metric_id": metric, "match": "exact"}], "time_conditions": [
+            {"time_event": event, "time_event_explicit": True, "time_mode": "range", "start": start, "end_exclusive": end}]}
+        prompts = []
+
+        def caller(_stage, _question, messages, **_options):
+            prompts.append(json.loads(messages[1]["content"]))
+            return _model_call("submit_attribution_report", _report("vt_funnel", op="transition"), "report")
+
+        state = run_attribution_loop(question, checklist, self.catalog, self.connector, as_of=DEFAULT_AS_OF, context=None,
+                                     config=None, caller=caller, thinking_mode="disabled", deadline=monotonic() + 60,
+                                     recorder=Mock())
+        self.assertEqual(state["status"], "answered", state)
+        return state["attribution_report"], prompts[0]
+
+    def test_funnel_uses_the_target_time_field_and_reconciles(self):
+        window = {"start": "2026-05-01", "end": "2026-06-01"}
+        report, _ = self._loop("2026年5月优惠券核销率为什么变化？", "mkt_coupon_redeem_rate",
+                               "dwd_mkt_coupon_grant.redeem_time", **window)
+        # 按核销时间统计时两期核销率都是百分之百，漏斗没有可解释的变化。
+        self.assertNotIn("funnel_conversion_table", report)
+        report, prompt = self._loop("2026年5月放款通过率为什么变化？", "loan_suc_order_rate",
+                                    "dwd_loan_application.apply_time", **window)
+        funnel = report["funnel_conversion_table"]
+        stages = [table for table in report["variance_tables"] if table["table_id"] in funnel["source_ids"]]
+        self.assertEqual({table["time_field"] for table in stages}, {"dwd_loan_application.apply_time"})
+        target = next(table for table in report["variance_tables"] if table["table_id"] == "vt_funnel")
+        self.assertAlmostEqual(funnel["overall_delta_pp"], target["total"]["delta"] * 100)
+        effect = funnel["volume_effect"]
+        self.assertAlmostEqual(effect["entry_effect"] + effect["conversion_effect"], effect["end_delta"])
+        self.assertEqual(prompt["funnel_conversion_table"]["volume_effect"], effect)
+
+    def test_amount_target_receives_same_table_conversion_evidence(self):
+        report, prompt = self._loop("2025年10月放款本金为什么下降？", "loan_suc_amt",
+                                    "dwd_loan_application.disbursement_time", start="2025-10-01", end="2025-11-01")
+        self.assertNotIn("funnel_conversion_table", report)
+        shown = {item["metric_id"] for item in prompt["变化表"]}
+        self.assertTrue({"loan_apply_order_cnt", "loan_audit_suc_order_rate", "loan_suc_order_rate"} <= shown, shown)
+        self.assertNotIn("rev_coupon_subsidy_amt", shown)
+
+    def test_aggregate_thresholds_must_match_the_catalog(self):
+        metric = "risk_fpd7_order_rate"
+        sql = self._metric_sql(metric)
+        self.assertIn("p.overdue_days > 7", sql)
+        rewritten = "SELECT {} FROM" + sql.split("FROM", 1)[1]
+        for measure in ("AVG(CASE WHEN p.overdue_days >= 8 THEN 1.0 ELSE 0 END)",
+                        "SUM(CASE WHEN p.overdue_days <= 7 THEN 0 ELSE 1 END) * 1.0 / COUNT(*)",
+                        "COUNT(*) FILTER (WHERE p.overdue_days > 7) * 1.0 / COUNT(*)",
+                        "SUM(p.overdue_days > 7) * 1.0 / COUNT(*)"):
+            with self.subTest(等价写法=measure):
+                self._assert_passed(metric, rewritten.format(measure))
+                self.assertAlmostEqual(self.connector.execute_readonly(rewritten.format(measure))["rows"][0][0],
+                                       self.connector.execute_readonly(sql)["rows"][0][0])
+        for wrong in ("> 30", ">= 7", "> 0"):
+            with self.subTest(改动=wrong):
+                self._assert_fixed_condition_missing(metric, sql.replace("overdue_days > 7", f"overdue_days {wrong}"),
+                                                     "overdue_days > 7")
+        self._assert_fixed_condition_missing(metric, rewritten.format("COUNT(CASE WHEN p.overdue_days > 7 THEN 1 ELSE 0 END)"
+                                                                      " * 1.0 / COUNT(*)"), "overdue_days > 7")
+        amount = "SELECT SUM(CASE WHEN overdue_days > {} THEN principal_due - paid_principal ELSE 0 END) FROM dwd_repay_schedule"
+        self._assert_passed("risk_m1_overdue_amt", amount.format(30))
+        self._assert_fixed_condition_missing("risk_m1_overdue_amt", amount.format(60), "overdue_days > 30")
+
+    def test_every_catalog_metric_keeps_its_own_sql_and_rejects_changed_thresholds(self):
+        changed = 0
+        for card in self.catalog.list_metrics():
+            metric = card["metric_id"]
+            sql = compile_direct_metric({"metrics": [{"metric_id": metric}]}, self.catalog, as_of=DEFAULT_AS_OF)["sql"]
+            with self.subTest(指标=metric):
+                issues = [issue["message_for_user"] for issue in self._verify(metric, sql)["issues"]]
+                self.assertFalse([text for text in issues if "固定口径条件" in text])
+                tree = sqlglot.parse_one(sql, read="sqlite")
+                for index, node in enumerate(tree.find_all(exp.GT)):
+                    if not isinstance(node.expression, exp.Literal) or not node.find_ancestor(exp.AggFunc):
+                        continue
+                    altered = tree.copy()
+                    target = list(altered.find_all(exp.GT))[index].expression
+                    target.replace(exp.Literal.number(int(target.name) + 23))
+                    issues = [issue["message_for_user"] for issue in self._verify(metric, altered.sql("sqlite"))["issues"]]
+                    self.assertTrue([text for text in issues if "固定口径条件" in text], altered.sql("sqlite"))
+                    changed += 1
+        self.assertGreaterEqual(changed, 9)
 
     def test_dry_run_evidence_downgrades_both_reference_paths(self):
         sql = "SELECT COUNT(*) AS seen FROM dwd_user_info"

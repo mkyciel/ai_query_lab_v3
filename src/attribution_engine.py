@@ -57,6 +57,24 @@ _QUANTITY_CONTEXT = re.compile(
 )
 _EXTERNAL = re.compile(r"外部|政策|竞品|系统宕机|系统故障|监管|天气|舆情|宏观|节假日|第三方|"
                        r"policy change|competitor|outage|external", re.I)
+_DIRECTION = r"变化|变动|减少|增加|下降|增长|降低|上升|提升|提高|回升|回落|缩小|扩大|下滑|上涨|下跌|缩减|收窄"
+_CAUSE_NOUN = "原因|主因|根因"
+_INCIDENT = re.compile(
+    r"(?:规则|策略|制度|标准|系统|接口|流程|模型|人员|服务|合作方|市场|环境|活动|预算)[^，。；、\s]{0,4}"
+    r"(?:变更|调整|切换|升级|改版|异常|故障|中断|收紧|放宽|放松|变差|恶化|停[投用止运办]|下线|不足|维护)"
+    r"|故障|宕机|停机|(?<!环节)(?<!阶段)收紧"
+)
+_MEASURED_CHANGE = re.compile(
+    rf"(?:[量率数额]|本金|占比|转化|规模|环节|阶段|贡献)[^，。；]{{0,8}}(?:{_DIRECTION}|走[弱低高]|收缩|萎缩|塌陷|变差|偏[低高])"
+)
+_CAUSE_LINK = re.compile(
+    rf"(?P<after>由于|因为|系因|源于|归因(?:于|为)|归咎于|(?:{_CAUSE_NOUN})(?:是|为|在于|来自)|受|due\s+to|caused\s+by|because)"
+    rf"|导致|造成|引起|引发|带来|所致|驱动|使得|致使|是[^，。；]{{0,8}}(?:{_CAUSE_NOUN})|(?:的)?影响", re.I)
+_PENDING = re.compile(
+    r"是否|(?:未经|尚未|并未|未能|无法|不能|难以|不作|未作|不做|不对|没有)[^，。；]{0,20}"
+    r"(?:证实|验证|判断|确认|归因|推断|认定|核实|支持|覆盖|说明|取证|区分)"
+    r"|(?<![无不])(?:需|待|须)[^，。；]{0,12}(?:核实|确认|验证|取证|排查)|不在[^，。；]{0,10}范围"
+)
 _CAUSE = re.compile(r"由于|因为|系因|源于|原因|导致|造成|引起|归因|驱动|所致|带来|证实|主因|根因|影响|排除|推断|"
                     r"due\s+to|caused\s+by|because", re.I)
 _UNCERTAIN_CAUSE = re.compile(r"(?:可能|或许|疑似|尚不能)(?:是|会|由)?\s*(?:" + _CAUSE.pattern + r")"
@@ -73,12 +91,15 @@ _OPS = frozenset({"value", "delta", "pct_change", "contribution_share", "rate_ef
 _RATIO_UNITS = {"%", "％", "百分比", "小数比例", "比例"}
 _RATIO_VALUE_COLUMNS = {"baseline_value", "target_value", "value"}
 _DELTA_PREFIX = re.compile(
-    r"(?:变化量|变化率|变化|变动量|减少|增加|下降|增长|降低|上升|净减|净增|降幅|增幅|相差)"
-    r"(?:了|为|是|约|达到|近|至今)*[\s：:“‘「（(]*$"
+    rf"(?:(?:{_DIRECTION})(?:[量率值额])?|净[增减]|[降增跌涨]幅|差[额距值]|相差|"
+    r"(?:(?<!占)比|较)[^，。；\n]{2,12}[少多高低]|[少多](?=[了出])|高出)"
+    r"(?:了|出|为|是|约|达到|达|近|将近|大约|至今|共|合计|整整)*[\s：:“‘「（(]*$"
 )
+_DELTA_SUFFIX = re.compile(rf"^[ \t]*(?:元|笔|人|次|件|张|期|%|％)?\s*的(?:{_DIRECTION}|[降增跌涨]幅|差[额距值])")
 _MAIN_DRAG = re.compile(
     r"(?:最大|首要|主要|核心|最主要)(?:的)?(?:拖累(?:环节|阶段|因素)?|负向贡献)|拖累(?:程度)?(?:最大|最明显)"
 )
+_STAGE_MARK = "〔{}〕"
 PARTIAL_EVIDENCE_BADGE = "部分证据未核实"
 FUNNEL_TABLE_ID = "funnel_conversion_table"
 
@@ -221,43 +242,55 @@ def build_decomposition_tree(catalog, metric_id, *, scope=None) -> dict:
     return tree
 
 
+def _same_table_edges(metrics, source):
+    """目录已登记且两端都取自同一主表的分母到分子关系。"""
+    for metric in metrics.values():
+        start, end = metrics.get(metric.get("denominator_id")), metrics.get(metric.get("numerator_id"))
+        if (start and end and start is not end and start.get("source_table") == end.get("source_table") == source
+                and start.get("metric_type") == end.get("metric_type") == "atomic"
+                and start.get("unit") and start["unit"] == end.get("unit") and start["unit"] not in _RATIO_UNITS):
+            yield metric["metric_id"], start["metric_id"], end["metric_id"]
+
+
+def conversion_metric_ids(catalog, metric_id):
+    """与目标指标同主表的入口量和转化率，供模型判断变化来自规模还是转化。"""
+    metrics = _metric_index(catalog)
+    sources = _metric_sources(metrics[metric_id], metrics)
+    edges = list(_same_table_edges(metrics, sources[0])) if len(sources) == 1 else []
+    unit = metrics[metric_id].get("unit")
+    edges.sort(key=lambda edge: metrics[edge[1]]["unit"] != unit)
+    ends = {end for _, _, end in edges}
+    entries = [start for _, start, _ in edges if start not in ends]
+    return [item for item in dict.fromkeys([*entries, *(identifier for identifier, _, _ in edges)]) if item != metric_id]
+
+
 def funnel_stage_ids(catalog, tree):
-    """用目录已登记的分母到分子关系排序，同域候选本身不代表先后。"""
+    """沿同一主表的分母到分子关系，取通向目标指标的唯一转化链路。目标之后的环节不能解释目标变化。"""
     metrics = _metric_index(catalog)
     root = metrics[tree["metric_id"]]
+    sources = _metric_sources(root, metrics)
     edges = {}
-    for item in (tree, *tree["funnel_candidates"]):
-        card = metrics[item["metric_id"]]
-        start, end = card.get("denominator_id"), card.get("numerator_id")
-        if start not in metrics or end not in metrics or start == end:
-            continue
-        upstream, downstream = metrics[start], metrics[end]
-        if (upstream.get("unit") and upstream["unit"] == downstream.get("unit")
-                and upstream["unit"] not in _RATIO_UNITS
-                and upstream.get("metric_type") == downstream.get("metric_type") == "atomic"):
-            edges.setdefault(start, set()).add(end)
+    for _, start, end in _same_table_edges(metrics, sources[0]) if len(sources) == 1 else ():
+        edges.setdefault(start, set()).add(end)
+    beginning, goal = root.get("denominator_id"), root.get("numerator_id")
+    if not (beginning and goal):
+        beginning, goal = None, root["metric_id"]
+    elif goal not in edges.get(beginning, ()):
+        return ()
 
-    def paths(start, end, path=()):
+    def paths(start, path=()):
         if start in path:
             return
         path = (*path, start)
-        if start == end:
+        if start == goal:
             yield path
             return
         for following in sorted(edges.get(start, ())):
-            yield from paths(following, end, path)
-        if end is None:
-            yield path
+            yield from paths(following, path)
 
-    start, end = root.get("denominator_id"), root.get("numerator_id")
-    if start and end and end in edges.get(start, ()):
-        candidates = paths(start, end)
-    else:
-        anchor = root["metric_id"]
-        candidates = (path for beginning in edges for path in paths(beginning, None) if anchor in path)
     # 只有存在唯一的最长有序路径时才报告整体漏斗，避免混用并列的统计口径。
     longest = []
-    for path in candidates:
+    for path in (path for start in ([beginning] if beginning else edges) for path in paths(start)):
         if not longest or len(path) > len(longest[0]):
             longest = [path]
         elif len(path) == len(longest[0]):
@@ -265,8 +298,12 @@ def funnel_stage_ids(catalog, tree):
     return longest[0] if len(longest) == 1 and len(longest[0]) > 1 else ()
 
 
-def compute_funnel_conversion_table(stage_ids, tables):
+def compute_funnel_conversion_table(stage_ids, tables, target=None):
     """沿两期转化率的直线路径分摊整体变化，各环节影响之和等于整体变化。"""
+    if target:
+        # 各环节须与目标指标使用同一时间字段和两期窗口，否则转化率没有共同的统计范围。
+        tables = {source: table for source, table in tables.items() if all(
+            table.get(key) == target.get(key) for key in ("time_field", "target_period", "baseline_period"))}
     by_metric = {table["metric_id"]: (source, table) for source, table in tables.items()
                  if not table.get("dimension_field") and table.get("ok") is True}
     if len(stage_ids) < 2 or any(stage not in by_metric for stage in stage_ids):
@@ -278,17 +315,25 @@ def compute_funnel_conversion_table(stage_ids, tables):
         if any(value is None for values in values_by_period for value in values):
             return None
         counts = [tuple(_fraction(value) for value in values) for values in values_by_period]
+        goals = [_fraction(target["total"][column]) for column in ("baseline_value", "target_value")] if target else None
     except (ValueError, TypeError):
         return None
     if any(not (previous > 0 and 0 <= following <= previous) for values in counts
            for previous, following in zip(values, values[1:])):
         return None
-    baseline, target = [tuple(following / previous for previous, following in zip(values, values[1:]))
-                        for values in counts]
-    deltas = [after - before for before, after in zip(baseline, target)]
-    overall_delta = counts[1][-1] / counts[1][0] - counts[0][-1] / counts[0][0]
+    overall = [values[-1] / values[0] for values in counts]
+    baseline, target_rates = [tuple(following / previous for previous, following in zip(values, values[1:]))
+                              for values in counts]
+    deltas = [after - before for before, after in zip(baseline, target_rates)]
+    # 链路终点须能还原目标指标的两期数值。各环节都没有变化时，漏斗不提供任何解释。
+    if not any(deltas) or goals and not any(
+        all(abs(goal - scale * value) <= abs(goal) * Fraction(1, 10 ** 9) for goal, value in zip(goals, reached))
+        for reached, scale in ((overall, 1), (overall, 100), ([values[-1] for values in counts], 1))
+    ):
+        return None
+    overall_delta = overall[1] - overall[0]
     rows = []
-    for index, (before, after, delta) in enumerate(zip(baseline, target, deltas)):
+    for index, (before, after, delta) in enumerate(zip(baseline, target_rates, deltas)):
         # 积分其余环节转化率的乘积，按相同方式分配各环节之间的交互影响。
         coefficients = [Fraction(1)]
         for other, (rate, change) in enumerate(zip(baseline, deltas)):
@@ -300,21 +345,35 @@ def compute_funnel_conversion_table(stage_ids, tables):
                 expanded[degree + 1] += coefficient * change
             coefficients = expanded
         effect = delta * sum(coefficient / (degree + 1) for degree, coefficient in enumerate(coefficients))
-        upstream, downstream = stages[index][1], stages[index + 1][1]
+        (source, upstream), (following_source, downstream) = stages[index], stages[index + 1]
         rows.append({
-            "row_key": f"stage_{index + 1}", "stage_label": f"{upstream['metric_name']} → {downstream['metric_name']}",
+            # 用字母编号，正文引用环节标识时不会被当成手写的统计数字。
+            "row_key": f"stage_{chr(ord('a') + index)}", "stage_label": f"{upstream['metric_name']} → {downstream['metric_name']}",
             "from_metric_id": stage_ids[index], "to_metric_id": stage_ids[index + 1],
             "from_label": upstream["metric_name"], "to_label": downstream["metric_name"],
+            "source_ids": [source, following_source],
+            "from_values": [_number(values[index]) for values in counts],
+            "to_values": [_number(values[index + 1]) for values in counts],
             "baseline_value": _number(before), "target_value": _number(after), "delta": _number(delta),
             "delta_pp": _number(delta * 100), "rate_effect": _number(effect),
             "contribution_share": _number(effect / overall_delta) if overall_delta else None,
         })
     ranked = sorted(rows, key=lambda row: row["rate_effect"])
     drags = [row for row in ranked if row["rate_effect"] < 0]
+    entry, reached = [values[0] for values in counts], [values[-1] for values in counts]
     return {"table_id": FUNNEL_TABLE_ID, "unit": "小数比例", "kind": "ratio_or_composite", "rows": ranked,
             "source_ids": [source for source, _ in stages], "overall_delta_pp": _number(overall_delta * 100),
+            "stage_unit": stages[0][1].get("unit"), "time_label": stages[0][1].get("time_label"),
+            # 终点数量的变化拆成入口规模与整体转化两部分，两者之和等于终点变化。
+            "volume_effect": {
+                "entry_label": stages[0][1]["metric_name"], "end_label": stages[-1][1]["metric_name"],
+                "end_delta": _number(reached[1] - reached[0]),
+                "entry_effect": _number((entry[1] - entry[0]) * (overall[0] + overall[1]) / 2),
+                "conversion_effect": _number(overall_delta * (entry[0] + entry[1]) / 2),
+            },
             "top_drag_stage": drags[0] if drags else None, "secondary_drag_stage": drags[1] if len(drags) > 1 else None,
-            "notice": "各环节取自目录口径下的两期汇总，转化率按相邻环节汇总值相除。"}
+            "notice": "各环节取自目录口径下的两期汇总，转化率按相邻环节汇总值相除。"
+                      + (f"所有环节统一按「{stages[0][1]['time_label']}」统计。" if stages[0][1].get("time_label") else "")}
 
 
 def infer_drilldown_dimensions(catalog, metric_id, *, max_hops=1, scope=None) -> list[dict]:
@@ -960,6 +1019,8 @@ def compute_dimension_variance_table(catalog, connector, metric_id, dimension_fi
     return {
         "variance_table_id": table_id, "table_id": table_id, "ok": True, "metric_id": metric_id,
         "unit": metric.get("unit"), "metric_name": metric.get("name") or metric_id,
+        "time_field": f"{time_table}.{time_metadata['column']}",
+        "time_label": time_metadata.get("business_name") or time_metadata["column"],
         "dimension_field": dimension_field, "dimension_label": dimension_label, "matched_rows": matched_rows, "kind": kind, **resolved, "rows": serialized,
         "total": overall,
         "group_count": len(groups), "sql": sql, "params": params,
@@ -1109,27 +1170,40 @@ def _render_transition(source, row, *, dry_run):
             f"（变化 {change}{f'，变化率 {rate}' if rate else ''}）")
 
 
+def _named_stages(text, stages, catalog):
+    """按出现位置列出文本提到的漏斗环节。环节标识和起止名称优先，其次才按下游指标名称识别。"""
+    found = {}
+    for stage in stages:
+        left, right = re.escape(stage["from_label"]), re.escape(stage["to_label"])
+        for match in re.finditer(left + r"\s*(?:→|到|至|转|->)\s*" + right + "|" + re.escape(stage["row_key"]), text):
+            found.setdefault(match.start(), stage["row_key"])
+    if not found:
+        names = []
+        for stage in stages:
+            card = catalog.get_metric(stage["to_metric_id"]) or {}
+            names.extend((len(label), text.index(label), stage["row_key"])
+                         for label in (stage["to_label"], *(card.get("aliases") or ())) if label and label in text)
+        longest = max(names, default=(0,))[0]
+        found = {position: key for length, position, key in names if length == longest}
+    return [found[position] for position in sorted(found)]
+
+
 def _conflicting_funnel_claim(text, table, catalog):
+    """判断文本是否把其他环节说成最大拖累。判断语没有带环节名称时，取其后最先提到的环节，没有再向前找。"""
     stages = table["rows"]
     top = table["top_drag_stage"]
-    for clause in re.split(r"[\n。；;!?！？、，,]", text):
+    clauses = re.split(r"[\n。；;!?！？、，,]", text)
+    for index, clause in enumerate(clauses):
         marker = _MAIN_DRAG.search(clause)
         if not marker or re.search(r"(?:并非|不是|不构成|未发现|没有|无明显)(?:是|为|各环节的)?\s*$", clause[:marker.start()]):
             continue
-        named = set()
-        for stage in stages:
-            left, right = re.escape(stage["from_label"]), re.escape(stage["to_label"])
-            if re.search(left + r"\s*(?:→|到|至|转|->)\s*" + right, clause) or stage["row_key"] in clause:
-                named.add(stage["row_key"])
-        if not named:
-            names = []
-            for stage in stages:
-                card = catalog.get_metric(stage["to_metric_id"]) or {}
-                labels = [stage["to_label"], *(card.get("aliases") or ())]
-                names.extend((len(label), stage["row_key"]) for label in labels if label and label in clause)
-            if names:
-                named = {key for length, key in names if length == max(names)[0]}
-        if named and (top is None or named != {top["row_key"]}):
+        named = _named_stages(clause, stages, catalog)
+        subject = re.sub(r"[\s*#：:「」“”（）()]|本次|整体|漏斗|程序|确认|定位|环节|阶段|[是为的在]", "",
+                         clause[:marker.start()] + clause[marker.end():])
+        if not named and not subject:
+            named = (_named_stages("，".join(clauses[index + 1:]), stages, catalog)
+                     or _named_stages("，".join(clauses[:index]), stages, catalog))[:1]
+        if named and (top is None or set(named) != {top["row_key"]}):
             return True
     return False
 
@@ -1232,18 +1306,41 @@ def _has_unbound_number(text, *, allowed_literals=(), periods=()):
     return False
 
 
-def _has_unqualified_causality(text):
+def _has_unqualified_causality(text, literals=()):
+    """只拦把数据以外的事件写成成因的说法。指标、分组和环节自身的变化属于数据内部观察。"""
     normalized = normalize("NFKC", _REF.sub("若干", text))
-    clauses = re.split(r"[\n。；;!?！？、，,]|(?:但是|然而|但|不过|因此|所以|由此可见)", normalized)
-    for clause in clauses:
-        clause = clause.strip(" \t，,。-*#")
-        if not (_EXTERNAL.search(clause) and _CAUSE.search(clause)):
+    for literal in sorted((item for item in literals if isinstance(item, str) and len(item) > 2), key=len, reverse=True):
+        if literal in normalized and (_EXTERNAL.search(literal) or _INCIDENT.search(literal)):
+            normalized = normalized.replace(literal, "该分组")
+    # 括号常用来列举待核实的例子，是否成立由括号外的整句决定。
+    outside = re.sub(r"\([^()]*\)", "", normalized)
+    inside = "\n".join(part for part in re.findall(r"\(([^()]*)\)", normalized) if _CAUSE.search(part))
+    previous = ""
+    for clause in re.split(r"[\n。；;!?！？，,]|(?:但是|然而|但|不过|因此|所以|由此可见)", outside + "\n" + inside):
+        clause = clause.strip(" \t-*#")
+        context, previous = previous, clause
+        if _QUALIFIER.match(clause) or _UNCERTAIN_CAUSE.search(clause) or _PENDING.search(clause) or re.search(
+            r"\bnot\s+(?:established|proven)\b", clause, re.I
+        ):
+            previous = ""
             continue
-        if (_QUALIFIER.match(clause) or _UNCERTAIN_CAUSE.search(clause)
-                or re.search(r"\bnot\s+(?:established|proven)\b", clause, re.I)
-                or any(_QUALIFIER.match(clause[match.end():]) for match in _EXTERNAL.finditer(clause))):
+        outside_event = [match for pattern in (_EXTERNAL, _INCIDENT) for match in pattern.finditer(clause)]
+        if any(_QUALIFIER.match(clause[match.end():]) for match in outside_event):
             continue
-        return True
+        if not _CAUSE.search(clause):
+            continue
+        causes = []
+        last = 0
+        for marker in _CAUSE_LINK.finditer(clause):
+            if marker["after"]:
+                following = _CAUSE_LINK.search(clause, marker.end())
+                causes.append(clause[marker.end():following.start() if following else len(clause)])
+            else:
+                causes.append(clause[last:marker.start()] or context)
+            last = marker.end()
+        for cause in causes or [clause]:
+            if (_EXTERNAL.search(cause) or _INCIDENT.search(cause)) and not _MEASURED_CHANGE.search(cause):
+                return True
     return False
 
 
@@ -1330,7 +1427,7 @@ def render_and_verify_attribution_report(report_draft, executed_tables_by_id, ex
         top_key = top["row_key"] if top else None
         drag_message = (f"程序算表的最大拖累环节为「{top['stage_label']}」，请按该环节重写归因结论。"
                         if top else "程序算表中没有拖累环节，请移除主要拖累的判断。")
-        if report.get("top_drag_stage") is not None and report["top_drag_stage"] != top_key:
+        if report.get("top_drag_stage") not in {None, top_key, top and top["stage_label"]}:
             issue("V-ATTR-2", drag_message)
     if "summary_template" in report:
         report["summary"] = report.pop("summary_template")
@@ -1411,24 +1508,53 @@ def render_and_verify_attribution_report(report_draft, executed_tables_by_id, ex
         value = refs[reference]
         citation = rendered_citations[reference]
         operation, column = citation["op"], citation["column"]
-        if operation == "value" and column in {"baseline_value", "target_value"} and _DELTA_PREFIX.search(
-            match.string[:match.start()]
+        if operation == "value" and column in {"baseline_value", "target_value"} and (
+            _DELTA_PREFIX.search(match.string[:match.start()]) or _DELTA_SUFFIX.search(match.string[match.end():])
         ):
-            issue("V-ATTR-2", "基期值或期末值不能作为变化量或变化率，请改用 transition、delta 或 pct_change 引用。")
+            issue("V-ATTR-2", f"基期值或期末值不能作为变化量或变化率（引用「{reference}」），请改用 transition、delta 或 pct_change 引用。")
         if operation == "transition":
             return value
         return value if value.endswith(("%", "个百分点")) else value + (match[2] or "")
+
+    def name_stages(text):
+        """环节标识只供引用定位，正文统一显示环节名称。"""
+        for stage in funnel["rows"] if funnel and isinstance(text, str) else ():
+            key, label = re.escape(stage["row_key"]), re.escape(stage["stage_label"])
+            text = re.sub(rf"(?<![A-Za-z0-9_])(?:{key}\s*[（(:：]?\s*{label}[)）]?|{label}\s*[（(]\s*{key}\s*[)）]|{key})"
+                          r"(?![A-Za-z0-9_])", lambda _: stage["stage_label"], text)
+        return text
+
+    def mark_stages(text):
+        """引用漏斗算表时附上所引环节，核对拖累结论时按真实证据判断。"""
+        def mark(match):
+            citation = rendered_citations.get(match[1], {})
+            return _STAGE_MARK.format(citation["row_key"]) if citation.get("source_id") == FUNNEL_TABLE_ID else match[0]
+
+        return _REF.sub(mark, text)
 
     def render_text(text, refs):
         if not isinstance(text, str):
             issue("V-ATTR-2", "结论须使用文本模板，统计数字须以引用令牌表达。")
             return text
-        if _has_unbound_number(text, allowed_literals=literals, periods=periods) or "{{ref:" in _REF.sub("", text):
-            issue("V-ATTR-2", "结论含未绑定的数字或无效令牌，请将统计数字改为 {{ref:引用编号}} 并提交证据。")
-        if _has_unqualified_causality(text):
-            issue("V-ATTR-3", "结论把未经数据证实的外部原因当作事实，请明确标注待核实。")
+        text = name_stages(text)
+
+        def quoted(problem):
+            """指出具体句子，重写时不必猜是哪一处。"""
+            sentence = next((part for part in re.split(r"(?<=[。；！？\n])", text) if problem(part)), text).strip()
+            return f"「{sentence if len(sentence) <= 60 else sentence[:60] + '…'}」"
+
+        def unbound(part):
+            return _has_unbound_number(part, allowed_literals=literals, periods=periods) or "{{ref:" in _REF.sub("", part)
+
+        def outside_cause(part):
+            return _has_unqualified_causality(part, literals)
+
+        if unbound(text):
+            issue("V-ATTR-2", f"结论含未绑定的数字或无效令牌，见{quoted(unbound)}。请将统计数字改为 {{{{ref:引用编号}}}} 并提交证据。")
+        if outside_cause(text):
+            issue("V-ATTR-3", f"结论把未经数据证实的外部原因当作事实，见{quoted(outside_cause)}。请明确标注待核实。")
         rendered = _REF_WITH_PERCENT.sub(lambda match: replace_token(match, refs), text)
-        if funnel and _conflicting_funnel_claim(rendered, funnel, catalog):
+        if funnel and _conflicting_funnel_claim(mark_stages(text), funnel, catalog):
             issue("V-ATTR-2", drag_message)
         return rendered
 
@@ -1447,15 +1573,15 @@ def render_and_verify_attribution_report(report_draft, executed_tables_by_id, ex
                    if isinstance(finding.get(key), str) for reference in _REF.findall(finding[key])):
             issue("V-ATTR-2", f"第 {index + 1} 条发现的结论或贡献说明至少须使用一个本次证据的有效引用令牌。")
         finding_refs = {}
+        # 标题和正文分开书写时仍是同一条结论，须合在一起判断它把哪个环节说成最大拖累。
+        merged = "\n".join(mark_stages(name_stages(finding[key])) for key in (
+            "title", "label", "conclusion", "contribution_summary") if isinstance(finding.get(key), str))
         for key in ("title", "label", "conclusion", "contribution_summary", "limitations"):
             if key in finding:
                 if isinstance(finding[key], str):
                     finding_refs.update(dict.fromkeys(_REF.findall(finding[key])))
                 finding[key] = render_text(finding[key], local_values)
-        if funnel and _conflicting_funnel_claim(" ".join(
-            finding[key] for key in ("title", "label", "conclusion", "contribution_summary")
-            if isinstance(finding.get(key), str)
-        ), funnel, catalog):
+        if funnel and _conflicting_funnel_claim(merged, funnel, catalog):
             issue("V-ATTR-2", drag_message)
         finding["citations"] = [rendered_citations[ref] for ref in finding_refs if ref in rendered_citations]
         if any(reference not in used_refs for reference in local_values.keys() - global_values.keys()):
