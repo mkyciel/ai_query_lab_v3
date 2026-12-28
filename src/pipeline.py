@@ -20,7 +20,7 @@ if __package__ == "src":
     from .llm_audit import associate_flow_trace, call_llm_audited, capture_llm_calls, suppress_audit_disk_logging
     from .model_config import load_config
     from .project_paths import DEFAULT_AS_OF
-    from .security_policy import SQLExecutionError
+    from .security_policy import SQLExecutionError, hard_rejection_reason
     from .session_store import (
         SessionStore, apply_clarification_choice, preserve_user_confirmed, previous_unverified_notice, rewrite_followup_question,
         update_session_snapshot,
@@ -39,7 +39,7 @@ else:
     from llm_audit import associate_flow_trace, call_llm_audited, capture_llm_calls, suppress_audit_disk_logging
     from model_config import load_config
     from project_paths import DEFAULT_AS_OF
-    from security_policy import SQLExecutionError
+    from security_policy import SQLExecutionError, hard_rejection_reason
     from session_store import (
         SessionStore, apply_clarification_choice, preserve_user_confirmed, previous_unverified_notice, rewrite_followup_question,
         update_session_snapshot,
@@ -388,7 +388,7 @@ def run_query_v3(
             if resumed:
                 rewrite_summary = "已应用用户确认的口径"
             elif turns:
-                if intake_router.hard_rejection_reason(catalog, question):
+                if hard_rejection_reason(catalog, question):
                     rewrite_summary = "安全规则命中，保留原问句"
                 else:
                     rewrite_started = monotonic()

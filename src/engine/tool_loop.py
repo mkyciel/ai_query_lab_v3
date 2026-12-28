@@ -17,22 +17,22 @@ from sqlglot.optimizer.scope import traverse_scope
 if __package__ == "src.engine":
     from ..catalog.store import CatalogStore
     from ..db_connector import QueryContext, QueryTimeoutError, SQLiteConnector
-    from ..intake_router import dump_json, security_rejection
+    from ..intake_router import dump_json
     from ..llm_audit import call_llm_audited, cancel_chat_requests_on
     from ..model_config import load_config, parse_json
     from ..project_paths import DEFAULT_AS_OF
-    from ..security_policy import SQLExecutionError, SecurityViolationError, _validate_readonly_sql
+    from ..security_policy import SQLExecutionError, SecurityViolationError, _validate_readonly_sql, security_rejection
     from ..time_resolver import resolve_time_expression
     from ..toolbox import UnifiedToolbox, _matches_type, _reject_constant, _strict_json_object
     from ..verifier import VerificationResult, flow_verification_checks, verify_before_delivery
 else:
     from catalog.store import CatalogStore
     from db_connector import QueryContext, QueryTimeoutError, SQLiteConnector
-    from intake_router import dump_json, security_rejection
+    from intake_router import dump_json
     from llm_audit import call_llm_audited, cancel_chat_requests_on
     from model_config import load_config, parse_json
     from project_paths import DEFAULT_AS_OF
-    from security_policy import SQLExecutionError, SecurityViolationError, _validate_readonly_sql
+    from security_policy import SQLExecutionError, SecurityViolationError, _validate_readonly_sql, security_rejection
     from time_resolver import resolve_time_expression
     from toolbox import UnifiedToolbox, _matches_type, _reject_constant, _strict_json_object
     from verifier import VerificationResult, flow_verification_checks, verify_before_delivery

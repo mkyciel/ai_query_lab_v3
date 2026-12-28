@@ -11,18 +11,24 @@ from sqlglot import exp
 from sqlglot.errors import SqlglotError
 
 if __package__ == "src":
-    from .catalog.store import CatalogStore, _grams, _has_term, _metric_tables, _text
+    from .catalog.store import CatalogStore, _COUNT_UNITS, _grams, _has_term, _metric_tables, _text, measure_kind, unit_kind
     from .llm_audit import call_llm_audited
     from .model_config import parse_json
     from .project_paths import DEFAULT_AS_OF
-    from .security_policy import effective_sensitive_columns
+    from .security_policy import (
+        _OUTPUT_VERB, _POLICY_CUE, _guardrails, _patterns, _remove_excluded_sensitive, _sensitive_context,
+        _within_spans, hard_rejection_reason, security_rejection,
+    )
     from .time_resolver import _event_window, _rolling_period, extract_time_coverage
 else:
-    from catalog.store import CatalogStore, _grams, _has_term, _metric_tables, _text
+    from catalog.store import CatalogStore, _COUNT_UNITS, _grams, _has_term, _metric_tables, _text, measure_kind, unit_kind
     from llm_audit import call_llm_audited
     from model_config import parse_json
     from project_paths import DEFAULT_AS_OF
-    from security_policy import effective_sensitive_columns
+    from security_policy import (
+        _OUTPUT_VERB, _POLICY_CUE, _guardrails, _patterns, _remove_excluded_sensitive, _sensitive_context,
+        _within_spans, hard_rejection_reason, security_rejection,
+    )
     from time_resolver import _event_window, _rolling_period, extract_time_coverage
 
 
@@ -46,7 +52,7 @@ _DIMENSION_PREFIX = re.compile(r"^(?:\s*(?:以及|换成按|再按|改按|和|�
 _QUERY_FRAMING = re.compile(
     r"(?:请|先|再|帮我|麻烦|汇报(?:里|中)?|报告[里中]|顺便|看一下|查一下|列一下|数一下|拆开|看看|只做查询)+"
 )
-_COUNT_QUESTION = re.compile(r"(?:有)?多少(?:[笔人次条个件张项户单])?|几[笔人次条个件张项户单]")
+_COUNT_QUESTION = re.compile(rf"(?:有)?多少(?:[{_COUNT_UNITS}])?|几[{_COUNT_UNITS}]")
 _GENERIC_MEAN = re.compile(
     r"平均|均值|[人户件项笔次案]均|每(?!个?[月季年周日天])"
     r"(?:[人户件项笔次单条张]|个?单位|(?:平方|立方)米|.{1,8}(?:成本|费用|单价))?"
@@ -69,14 +75,6 @@ _CALCULATION_WORDS = {
     "difference": ("差值",),
 }
 _DURATION_MODIFIER = re.compile(r"[0-9一二两三四五六七八九十]+个?[年月周天](?:里|内|之内)")
-_EXCLUDE = r"不(?:用|要|必|需|再|看|列|含|包含|统计)|无需|无须|勿|排除|剔除|去掉|省略|除去|屏蔽"
-_OUTPUT_VERB = r"列出|导出|显示|给出|返回|查出|提供|看看|展示|查看|查询|筛选|统计|打印|发给"
-_EXCLUDE_BEFORE = re.compile(rf"(?:{_EXCLUDE})(?:\s*(?:{_OUTPUT_VERB}|列|看|带上|包括|包含))?\s*$")
-_EXCLUDE_AFTER = re.compile(
-    rf"^\s*(?:这(?:些|类|个)|等|字段|信息|列表|清单|明细|列|的|\s)*(?:就|都|一律|也)?\s*(?:{_EXCLUDE}|除外|之外)"
-)
-_MENTION_JOIN = re.compile(r"\s*(?:、|及|和|与|或|以及)\s*")
-_POLICY_CUE = re.compile(r"为什么|为何|何以|什么原因|什么(?:意思|含义)|如何(?:定义|理解|解释)|(?:制度|规则)是什么")
 _NEGATED_EVIDENCE = re.compile(r"(?:不(?:是|要|用|按|以)?|非|别|勿)\s*[「『“\"']?\s*$")
 _TEMPORAL_RELATIONS = {
     "after_main": re.compile(r"之后|以后|随后|后来|(?<!不)晚于|不早于|(?:完成|结束|发生)后|先[^。；？！]{1,50}后(?:续|再|来|，|,)?"),
@@ -172,124 +170,6 @@ def _term(term, text):
 def _catalog_phrase(term, text):
     return _term(term, text) or bool(term and text and ("的" in term or "的" in text)
                                      and _term(term.replace("的", ""), text.replace("的", "")))
-
-
-def _patterns(rule, key, text):
-    patterns = rule.get(key) or ()
-    if isinstance(patterns, str):
-        patterns = (patterns,)
-    return any(re.search(pattern, text, re.I) for pattern in patterns)
-
-
-def _guardrails(catalog):
-    catalog.reload_if_changed()
-    return catalog._data["policies"].get("guardrail_rules", {})
-
-
-def hard_rejection_reason(catalog, *questions):
-    rules = _guardrails(catalog).get("security_rules", ())
-    return next((rule["id"] for rule in rules if rule["kind"] != "sensitive_column"
-                 and any(_patterns(rule, "hard_patterns", text) for text in questions if text)), None)
-
-
-def security_rejection(catalog, as_of, reason=None, *, message=None):
-    guard = _guardrails(catalog)
-    aliases = {"out_of_scope_forecast": "forecast", "unauthorized": "unsupported_domain"}
-    rule = next((item for item in guard.get("security_rules", ())
-                 if reason in (item["id"], item.get("semantic_action"))
-                 or aliases.get(reason) == item.get("kind")), {})
-    answer = rule.get("answer_text")
-    if answer:
-        domains = "、".join(item["name"] for item in catalog._data["policies"].get("domains", ()))
-        answer = answer.format(as_of=as_of, domains=domains)
-    return {"reason": reason or "unauthorized",
-            "answer_text": answer or message or "当前请求未通过访问校验。请改用有权限的汇总查询。",
-            "alternative": rule.get("allow_scope")}
-
-
-def _sensitive_mentions(question, catalog, guard):
-    rule = next((item for item in guard.get("security_rules", ())
-                 if item["kind"] == "sensitive_column"), {})
-    sensitive = effective_sensitive_columns(entities_path=catalog.catalog_dir / "entities.json")
-    names = {column for _, column in sensitive} | set(guard.get("sensitive_column_aliases", ()))
-    patterns = [rf"(?<![a-z0-9_]){re.escape(name)}(?![a-z0-9_])" if name.isascii() else re.escape(name)
-                for name in names if name]
-    for key in ("patterns", "hard_patterns"):
-        configured = rule.get(key) or ()
-        patterns.extend([configured] if isinstance(configured, str) else configured)
-    matches = [(match.start(), match.end()) for pattern in patterns
-               for match in re.finditer(pattern, question, re.I) if match.group()]
-    return rule.get("id", "sensitive_column"), matches
-
-
-def _excluded_sensitive_spans(question, matches):
-    excluded = []
-    mentions = []
-    for left, right in sorted(set(matches)):
-        if mentions and (left < mentions[-1][1] or _MENTION_JOIN.fullmatch(question[mentions[-1][1]:left])):
-            mentions[-1] = (mentions[-1][0], max(right, mentions[-1][1]))
-        else:
-            mentions.append((left, right))
-    for left, right in mentions:
-        before = _EXCLUDE_BEFORE.search(question[:left])
-        after = _EXCLUDE_AFTER.match(question[right:])
-        if before or after:
-            excluded.append((before.start() if before else left, right + after.end() if after else right))
-        elif left and question[left - 1] == "除" and (outside := re.match(
-            r"\s*(?:清单|列表|明细)?\s*(?:以|之)?外", question[right:],
-        )):
-            excluded.append((left - 1, right + outside.end()))
-    return excluded
-
-
-def _within_spans(start, end, spans):
-    return any(left <= start and end <= right for left, right in spans)
-
-
-def _sensitive_context(question, catalog, guard):
-    reason, mentions = _sensitive_mentions(question, catalog, guard)
-    excluded = _excluded_sensitive_spans(question, mentions)
-    clauses = list(re.finditer(r"[^，。；？！,;?!\n]+", question))
-    for start, end in mentions:
-        if _within_spans(start, end, excluded):
-            continue
-        clause = next((part for part in clauses if part.start() <= start < part.end()), None)
-        if not clause:
-            continue
-        before = question[clause.start():start]
-        after = question[end:clause.end()]
-        if re.search(rf"(?:{_OUTPUT_VERB}).{{0,32}}$", before) or re.match(
-            rf"\s*(?:的)?\s*(?:明细|清单|列表|(?:(?:请|也|需要|帮我|能否|能不能|能|可否|可以)\s*)?(?:{_OUTPUT_VERB}))",
-            after,
-        ):
-            return reason, mentions, excluded
-        if re.search(r"明细\s*(?:中(?:的)?|里的?|包括|含)?\s*$", before):
-            return reason, mentions, excluded
-        if not after.strip() and (not before.strip() or (
-            re.search(r"(?:方式|明细|清单|列表)$", question[start:end])
-            and re.fullmatch(r"[\w]{1,10}\s*", before) and not _POLICY_CUE.search(before)
-        )):
-            return reason, mentions, excluded
-    return None, mentions, excluded
-
-
-def _remove_excluded_sensitive(checklist, catalog, guard):
-    sensitive = effective_sensitive_columns(entities_path=catalog.catalog_dir / "entities.json")
-
-    def excluded(raw):
-        return isinstance(raw, str) and bool(_sensitive_mentions(raw, catalog, guard)[1])
-
-    def keep(item):
-        field = item.get("field")
-        table, _, column = field.casefold().rpartition(".") if isinstance(field, str) else ("", "", "")
-        return not (excluded(field) or (table, column) in sensitive or ("*", column) in sensitive
-                    or not column and excluded(item.get("raw_text")))
-
-    checklist["unmapped_terms"] = [term for term in checklist["unmapped_terms"] if not excluded(term)]
-    checklist["filters"] = [item for item in checklist["filters"] if keep(item)]
-    for condition in checklist["exists_conditions"]:
-        if condition.get("filters"):
-            condition["filters"] = [item for item in condition["filters"] if keep(item)]
 
 
 def _names(entry, field=False, *, time_aliases=False):
@@ -466,6 +346,50 @@ def _metric_match(raw, question, hinted, matches, catalog):
     ) for group in (set(map(_meaning, group)) for group in catalog._data["policies"].get("synonym_groups", ()))):
         status = "alias"
     return selected, status
+
+
+def _bare_object(raw):
+    text = _COUNT_QUESTION.sub("", _meaning(raw))
+    return re.sub(r"一共|总共|合计|累计|整体|分别|统计|查询|情况|数据|[是的了各有]|\W", "", text)
+
+
+def _selection_conflict(raw, question, hinted, literal, metric_by_id, catalog, *, alone):
+    """目录没有依据支持模型所选指标，且原文明确指向另一指标或计量类别时，返回冲突类别与竞争指标。"""
+    located = bool(raw) and raw in question
+    asked = measure_kind(raw, question)
+    if asked and unit_kind(hinted.get("unit")) not in {None, asked} and _match_strength(hinted, raw) < 3:
+        return "measure", None
+    texts = (raw, question) if alone or not located else (raw,)
+    if (hinted in literal or any(_match_strength(hinted, text) or _synonym_strength(hinted, text, catalog)
+                                 for text in texts)
+            or _metric_phrase_match(raw, hinted, catalog) or _qualified_metric_phrase(raw, question, hinted)):
+        return None, None
+    rivals = [card for card in literal if unit_kind(card.get("unit")) == (asked or unit_kind(hinted.get("unit")))]
+    if len(rivals) != 1:
+        return None, None
+    # 指标名称后仍有其他限定时，该名称可能只是所选指标的一个分项，继续保留模型的语义判断。
+    rest = _bare_object(_mask_spans(raw, _metric_name_spans(raw, rivals)))
+    return ("name", rivals[0]) if len(rest) < 2 else (None, None)
+
+
+def _unstated_scope(metric, raw, catalog):
+    """原文只说了统计对象，所选指标却另带枚举限定时，说明目录口径比原文更窄。"""
+    core = _bare_object(raw)
+    names = [name for name in map(_meaning, _names(metric)[1:]) if name]
+    if metric.get("metric_type") != "atomic" or len(core) < 2 or not any(core in name for name in names) or any(
+        len(re.sub(rf"[{_COUNT_UNITS}总量额数的\s]", "", name.replace(core, ""))) < 2 for name in names
+    ):
+        return False
+    enums = catalog._data["values"]["enums"]
+    for condition in metric.get("base_where") or ():
+        tree = sqlglot.parse_one(condition, read="sqlite")
+        codes = {literal.name for literal in tree.find_all(exp.Literal)}
+        labels = [alias for column in tree.find_all(exp.Column)
+                  for code, entry in enums.get(f"{_main_table(metric)}.{column.name}", {}).items() if code in codes
+                  for alias in (entry.get("label"), *entry.get("aliases", ()))]
+        if labels and not _shared_bigrams(raw, labels) and not any(label and _term(label, raw) for label in labels):
+            return True
+    return False
 
 
 def _qualifiers(metric):
@@ -660,167 +584,76 @@ def _qualified_metric_phrase(raw, question, metric):
                for name in map(_meaning, _names(metric)[1:]))
 
 
-def _field_priorities(raw, scored, fields, catalog, preferred, main_table):
-    if not main_table:
-        preferred_tables = {reference.rpartition(".")[0] for reference in preferred}
-        if len(preferred_tables) == 1:
-            main_table = next(iter(preferred_tables))
-    if not main_table:
-        return {}
-    main_fields = [field for field in fields if field["table"] == main_table and _qualified(field) in preferred]
-    priorities = {}
-    for score, field in scored:
-        if not score or field["table"] == main_table:
-            continue
-        name = _meaning(field.get("business_name"))
-        same_role = [item for item in main_fields if item.get("semantic_role") == field.get("semantic_role")]
-        counterparts = [item for item in same_role if item["column"] == field["column"]]
-        if not counterparts:
-            counterparts = [
-                item for item in same_role
-                if any(_meaning(alias).endswith(name[-2:]) for alias in _names(item, field=True))
-                and len(name) >= 2 and _term(name[-2:], raw)
-            ]
-        if not counterparts:
-            continue
-        table = catalog._data["tables"].get(field["table"], {})
-        counterpart_names = [_meaning(alias) for item in counterparts for alias in _names(item, field=True)]
-        distinguishing = (field["table"], table.get("name"), *table.get("source_aliases", ()),
-                          name if name not in counterpart_names else None)
-        specific_alias = any(len(_meaning(alias)) >= 3 and _term(alias, raw) and _meaning(alias) not in name and not any(
-            _term(alias, label) for label in counterpart_names
-        ) for alias in field.get("short_aliases", ()))
-        modifier, _, head = name.rpartition("的")
-        if not modifier:
-            # 取两个名称共用的词尾，保留前面的来源或动作修饰。
-            other_names = [_meaning(item.get("business_name")) for item in counterparts]
-            width = max((size for other in other_names for size in range(2, len(name) + 1)
-                         if other.endswith(name[-size:])), default=0)
-            modifier, head = (name[:-width], name[-width:]) if width else ("", "")
-        if specific_alias or (len(modifier) >= 2 and _term(modifier, raw) and (_term(head, raw) or score >= 2)) or any(
-            len(_meaning(label)) >= 2 and _term(label, raw) for label in distinguishing if label
-        ):
-            priorities[_qualified(field)] = (2, score)
-        else:
-            for item in counterparts:
-                ref = _qualified(item)
-                priorities[ref] = max(priorities.get(ref, (0, 0)), (1, score))
-    return priorities
+def _main_counterpart(raw, field, fields, catalog, main_table):
+    """不同表有同名列时归到主表。原文带有来源表或该列特有的字样时保留原选择。"""
+    main = next((item for item in fields if field and item["table"] == main_table != field["table"]
+                 and all(item.get(key) == field.get(key) for key in ("column", "semantic_role"))), None)
+    if not main:
+        return field
+
+    def wording(item):
+        table = catalog._data["tables"].get(item["table"], {})
+        return _shared_bigrams(raw, (*_names(item, True), table.get("name"), *table.get("source_aliases", ())))
+
+    return field if wording(field) - wording(main) else main
 
 
 def _field_match(raw, hint, fields, catalog, preferred=(), *, time_aliases=False, main_table=None):
-    hinted = next((field for field in fields if _meaning(_qualified(field)) == _meaning(hint)), None)
-    enums = catalog._data["values"]["enums"]
-    if preferred and not time_aliases:
-        scores = [(max(_match_strength(field, raw, field=True), _synonym_strength(field, raw, catalog, field=True)),
-                   field) for field in fields if field.get("semantic_role") != "time"]
-        priorities = _field_priorities(raw, scores, fields, catalog, preferred, main_table)
-        if priorities:
-            def rank(score, field):
-                priority, inherited = priorities.get(_qualified(field), (0, 0))
-                return priority, max(score, inherited), field == hinted
+    """模型所选字段在原文中有依据时直接采用，否则按名称和同义词查找唯一字段。"""
+    def strength(field):
+        return (_match_strength(field, raw, True, time_aliases=time_aliases),
+                _synonym_strength(field, raw, catalog, True, time_aliases=time_aliases))
 
-            best = max(rank(score, field) for score, field in scores)
-            matches = [field for score, field in scores if rank(score, field) == best]
-            if len(matches) == 1:
-                return matches[0], "alias"
+    enums = catalog._data["values"]["enums"]
+    hinted = next((field for field in fields if _meaning(_qualified(field)) == _meaning(hint)), None)
+    hinted = _main_counterpart(raw, hinted, fields, catalog, main_table)
     if (hinted and not time_aliases and not hinted.get("time_role") and hinted.get("semantic_role") != "time"
             and (hinted.get("semantic_role") == "dimension" or enums.get(_qualified(hinted)))):
-        def strength(field):
-            return max(_match_strength(field, raw, field=True), _synonym_strength(field, raw, catalog, field=True))
-
-        hinted_strength = strength(hinted)
-        preferred_competes = _qualified(hinted) not in preferred and any(
-            strength(field) >= max(1, hinted_strength) for field in fields if _qualified(field) in preferred
+        score = max(strength(hinted))
+        competes = _qualified(hinted) not in preferred and any(
+            max(strength(field)) >= max(1, score) for field in fields if _qualified(field) in preferred
         )
         names = _names(hinted, field=True)
         roots = set(re.findall(r"[a-z0-9]+", _meaning(raw)))
-        if not preferred_competes and (hinted_strength or _shared_bigrams(raw, names) or any(
+        if not competes and (score or _shared_bigrams(raw, names) or any(
             roots.intersection(re.findall(r"[a-z0-9]{2,}", _meaning(name))) for name in names if name
         )):
             match = _canonical_match(hinted, raw, field=True)
             return hinted, "alias" if match == "inferred" else match
-    pools = [fields] if time_aliases else [
+    matches = []
+    # 普通字段优先，都没有命中时才考虑时间字段。
+    for pool in (fields,) if time_aliases else (
         [field for field in fields if field.get("semantic_role") != "time"],
         [field for field in fields if field.get("semantic_role") == "time"],
-    ]
-    matches, synonym = [], False
-    for pool in pools:
-        matches = _matching(pool, raw, field=True, time_aliases=time_aliases)
-        if matches:
-            break
-        scores = [(_synonym_strength(field, raw, catalog, field=True, time_aliases=time_aliases), field)
-                  for field in pool]
-        best = max((score for score, _ in scores), default=0)
-        matches = [field for score, field in scores if score == best and score]
-        if matches:
-            synonym = True
-            break
+    ):
+        scores = [(strength(field), field) for field in pool]
+        best = max((score for score, _ in scores), default=(0, 0))
+        matches = matches or [field for score, field in scores if score == best and any(score)]
     if len(matches) > 1:
-        preferred_matches = [field for field in matches if _qualified(field) in preferred]
-        matches = preferred_matches or matches
-        if not time_aliases:
-            enum_dimensions = [field for field in matches if field.get("semantic_role") == "dimension"
-                               and not field.get("time_role") and enums.get(_qualified(field))]
-            matches = enum_dimensions or matches
-        if len(matches) > 1 and hinted not in matches:
-            return None, "unmapped"
-    if matches:
-        chosen = hinted if hinted in matches else matches[0]
-        match = "alias" if synonym else _canonical_match(chosen, raw, field=True, time_aliases=time_aliases)
-        return chosen, "inferred" if len(matches) > 1 else match
-    return (hinted, "inferred") if hinted else (None, "unmapped")
+        matches = [field for field in matches if _qualified(field) in preferred] or matches
+        if len(matches) > 1:
+            return (hinted, "inferred") if hinted in matches else (None, "unmapped")
+    if not matches:
+        return (hinted, "inferred") if hinted else (None, "unmapped")
+    chosen = hinted if hinted in matches else _main_counterpart(raw, matches[0], fields, catalog, main_table)
+    match = _canonical_match(chosen, raw, field=True, time_aliases=time_aliases)
+    return chosen, "alias" if match == "inferred" else match
 
 
 def _group_field_match(raw, hint, fields, catalog, preferred, *, main_table=None):
-    enums = catalog._data["values"]["enums"]
-    words = catalog._synonyms(_meaning(raw))
-    hinted = next((field for field in fields if _qualified(field) == hint), {})
+    """模型没有给出可用分组字段时，先看原文是否落在字段名称或说明中，再按名称匹配。"""
     phrase = _meaning(raw)
-    anchors = set()
-    ranked = []
-    for field in fields:
-        ref = _qualified(field)
-        name = field.get("business_name") or ""
-        modifier, separator, head = name.rpartition("的")
-        aliases = [*field.get("short_aliases", ()), head]
-        enum = bool(enums.get(ref))
-        if enum and isinstance(field.get("unit_or_enum"), str):
-            aliases.append(field["unit_or_enum"])
-        direct = _match_strength(field, raw, field=True)
-        head_score = max((len(_meaning(alias)) for alias in aliases if len(_meaning(alias)) >= 2
-                          and _term(alias, raw) and (not separator or alias not in modifier)), default=0)
-        if separator and not head_score:
-            direct = min(direct, 1)
-        head_context = _shared_bigrams(raw, [head]) if separator else set()
-        modifier_context = _shared_bigrams(raw, [modifier]) if separator else set()
-        qualified_score = 2 * (len(head_context) + len(modifier_context)) if head_context and modifier_context else 0
-        expanded = max((len(word) for word in words if len(word) >= 2 and any(
-            _term(word, alias or "") or _term(alias, word) for alias in aliases if alias
-        )), default=0)
-        score = max(direct, head_score, expanded, qualified_score)
-        if field["table"] == main_table and phrase:
-            described = len(phrase) >= 2 and _term(phrase, field.get("description") or "")
-            if described or _field_term_matches(catalog, field, phrase) or phrase == _meaning(field.get("name")):
-                anchors.add(ref)
-                score = max(score, len(phrase), 2)
-        ranked.append((score, field))
-    priorities = _field_priorities(raw, ranked, fields, catalog, preferred, main_table)
-    ranked = [
-        ((ref in anchors, priority, max(score, inherited), ref in preferred, bool(enums.get(ref)),
-          field["table"] == hinted.get("table"), hint == ref), field)
-        for score, field in ranked for ref in [_qualified(field)]
-        for priority, inherited in [priorities.get(ref, (0, 0))]
-        if score or inherited
-    ]
-    if ranked:
-        best = max(score for score, _ in ranked)
-        candidates = [field for score, field in ranked if score == best]
-        if len(candidates) == 1 and best[2] > 1:
-            chosen = candidates[0]
-            match = _canonical_match(chosen, raw, field=True)
-            return chosen, "alias" if match == "inferred" else match
-    return _field_match(raw, hint, fields, catalog, preferred, main_table=main_table)
+    described = [field for field in fields if field["table"] == (main_table or field["table"]) and phrase and (
+        _field_term_matches(catalog, field, phrase)
+        or len(phrase) >= 2 and any(_term(phrase, text or "") for text in (*_names(field, True), field.get("description"))))]
+    if len(described) == 1:
+        return described[0], _canonical_match(described[0], raw, field=True).replace("inferred", "alias")
+    # 名称写成「甲的乙」时，原文提到乙才算点名该字段。同一张表已有点名字段时，不再考虑只沾到修饰语的字段。
+    explicit = {_qualified(field): field["table"] for field in fields if any(
+        len(_meaning(name)) >= 2 and _term(name, raw)
+        for name in (*field.get("short_aliases", ()), (field.get("business_name") or "").rpartition("的")[2]))}
+    pool = [field for field in fields if _qualified(field) in explicit or field["table"] not in explicit.values()]
+    return _field_match(raw, hint, pool, catalog, preferred, main_table=main_table)
 
 
 def _main_table(metric):
@@ -934,6 +767,9 @@ def _free_query_table(checklist, question, fields, catalog):
     source = (checklist["requested_source"] or {}).get("table")
     if source:
         return source
+    sources = {item["conflict_source"] for item in checklist["metrics"] if item.get("conflict_source")}
+    if len(sources) == 1:
+        return next(iter(sources))
     visible = {_qualified(field): field for field in fields}
     events = (field["table"] for item in checklist["time_conditions"]
               if (field := visible.get(item.get("time_event"))) and _is_time_field(field)
@@ -949,6 +785,40 @@ def _free_query_table(checklist, question, fields, catalog):
         if names:
             return next(iter(names)) if len(names) == 1 else None
     return None
+
+
+def _dimension_conflict(raw, chosen, pool, mains, catalog):
+    """所选字段在原文没有依据，而原文点名主表的其他字段时，不采用该字段。"""
+    def strength(field):
+        return max(_match_strength(field, raw, True), _synonym_strength(field, raw, catalog, True))
+
+    labels = [alias for entry in catalog._data["values"]["enums"].get(_qualified(chosen), {}).values()
+              for alias in (entry.get("label"), *entry.get("aliases", ()))]
+    if (strength(chosen) or _shared_bigrams(raw, _names(chosen, True)[2:]) or any(_term(label, raw) for label in labels)
+            or _meaning(raw) and _term(raw, chosen.get("description") or "")):
+        return False
+    core = _meaning(_dimension_text(raw))
+    rivals = _matching([field for field in pool if field.get("semantic_role") != "time" and (
+        field["table"] in mains or core in map(_meaning, filter(None, _names(field, True)[2:]))
+    )], raw, field=True)
+    # 同名列由后续的主表优先规则归位，不属于选错字段。
+    return bool(rivals) and strength(rivals[0]) >= 2 and all(field["column"] != chosen["column"] for field in rivals)
+
+
+def _point_event(item, question, events, fields):
+    """把历史时点落到目录登记的事件字段。问句点明事件时以问句为准，否则保留模型给出的有效字段。"""
+    pool = [field for field in fields if _qualified(field) in events]
+    point = item.get("point_in_time")
+    for text in (item.get("raw_text"), question, point if isinstance(point, str) else None):
+        hits = {}
+        for field in pool:
+            for word in set().union(*_time_words(field)):
+                if text and re.search(rf"{re.escape(word)}(?:的)?(?:当天|当日|当时|那天|那时|时(?![间长段期效])|日)", _meaning(text)):
+                    hits[_qualified(field)] = max(hits.get(_qualified(field), 0), len(word))
+        best = [ref for ref, size in hits.items() if size == max(hits.values())]
+        if len(best) == 1:
+            return best[0]
+    return point if point in events else next(iter(events)) if len(events) == 1 else None
 
 
 def _map_dimensions(checklist, catalog, fields, primary_metric, question, *, free_table=None, inferred=False):
@@ -979,18 +849,28 @@ def _map_dimensions(checklist, catalog, fields, primary_metric, question, *, fre
         for item in checklist[section]:
             raw = _dimension_text(item.get("raw_text") or "")
             time_group = section == "group_by" and item.get("grain") in _TIME_GRAINS
-            historical_group = section == "group_by" and (
-                item.get("point_in_time") or item.get("point_in_time") in (None, "")
-                and _patterns(temporal, "request_pattern", question)
-            )
             item_mains = {(source or {}).get("table")} if source else {
                 _main_table(catalog._data["metric_index"].get(metric.get("metric_id"), {}))
                 for metric in checklist["metrics"] if _applies(metric, item)
             } - {None}
             item_mains = item_mains or ({main_table} if main_table else set())
             item_main = next(iter(item_mains)) if len(item_mains) == 1 else main_table
+            relations = [edge for edge in catalog._data["relations"]["relations"] if edge["from_table"] in item_mains
+                         and edge.get("relation_kind") == "temporal_scd2" and edge.get("time_field")
+                         and edge.get("valid_interval")] if section == "group_by" and not time_group else []
+            events = {f'{edge["from_table"]}.{edge["time_field"]}' for edge in relations}
+            point = _point_event(item, question, events, fields) if events else None
+            historical_group = section == "group_by" and (
+                item.get("point_in_time") or item.get("point_in_time") in (None, "")
+                and (_patterns(temporal, "request_pattern", question) or len(events) > 1 and point)
+            )
             field_pool = fields if historical_group else reachable_fields
             hint = by_ref.get(item.get("field"))
+            if hint and not time_group and not historical_group and _dimension_conflict(raw, hint, field_pool, item_mains, catalog):
+                item.update(field=None, match="unmapped", selection_conflict=(
+                    f"原文「{raw}」与所选字段「{hint.get('business_name') or hint['column']}」不一致，请按原文重新核对目录字段。"
+                ))
+                continue
             if hint and hint["table"] in item_mains and not historical_group and (
                 not time_group or hint.get("semantic_role") == "time" or hint.get("time_grain")
             ):
@@ -1001,9 +881,6 @@ def _map_dimensions(checklist, catalog, fields, primary_metric, question, *, fre
                 continue
             field, match = None, "unmapped"
             if historical_group:
-                relations = [edge for edge in catalog._data["relations"]["relations"]
-                             if edge["from_table"] in item_mains and edge.get("relation_kind") == "temporal_scd2"
-                             and edge.get("time_field") and edge.get("valid_interval")]
                 history = {edge["to_table"] for edge in relations}
                 field, match = _group_field_match(raw, item.get("field"), [
                     candidate for candidate in fields if candidate["table"] in history
@@ -1012,7 +889,7 @@ def _map_dimensions(checklist, catalog, fields, primary_metric, question, *, fre
                 if field:
                     events = {f'{edge["from_table"]}.{edge["time_field"]}' for edge in relations
                               if edge["to_table"] == field["table"]}
-                    item["point_in_time"] = next(iter(events)) if len(events) == 1 else "当时"
+                    item["point_in_time"] = _point_event(item, question, events, fields) or "当时"
             if not field and inferred and not (time_group or historical_group or source) and section == "group_by":
                 field = _linked_entity_group(raw, item_main, field_pool, catalog)
                 if field:
@@ -1984,8 +1861,22 @@ def _time_events(checklist, question, metric_by_id, tables, catalog, *, scope=No
                     matches = alternatives
             if not matches and not snapshot and single_period:
                 matches = _time_matches(pool, search)
+            unstated = [item for item, _ in chosen if item.get("unstated_scope")]
             if len(matches) == 1:
                 event, explicit = _qualified(matches[0]), True
+            elif unstated and len(unstated) == len(chosen) and not source and not snapshot and len(candidates) > 1:
+                # 所选指标比原文更窄，时间也只来自该指标的默认值。放弃该指标，由用户确认时间事件。
+                event = None
+                for item in unstated:
+                    card = metric_by_id[item["metric_id"]]
+                    measure = card.get("measure_expr") or "*"
+                    column = available[main]["primary_key"][0] if measure == "*" and available[main].get("primary_key") else measure
+                    aggregation = (card.get("aggregation") or "COUNT").split()[0]
+                    item.update(metric_id=None, match="unmapped", conflict_source=main, selection_conflict=(
+                        f"所选指标「{card['name']}」带有原文没有提到的限定，请按原文范围统计。"
+                    ), expression_hint=f"{aggregation}({main}.{column})")
+                    note = f"清单保留所选目录指标「{card['name']}」。"
+                    checklist["chosen_caliber_notes"] = [text for text in checklist.get("chosen_caliber_notes", ()) if text != note]
             elif not snapshot and single_period and len(defaults) > 1 and not condition.get("applies_to_metrics"):
                 conditions.extend({**condition, "time_event": card.get("default_time_field"),
                                    "applies_to_metrics": [item["id"]]} for item, card in chosen)
@@ -2069,6 +1960,18 @@ def _bind_time_groups(checklist, metric_by_id):
                 item.update(field=next(iter(events)), match="alias")
             groups.append(item)
     checklist["group_by"] = groups
+
+
+def _bind_history_points(checklist, catalog):
+    """问句只说「当时」时，沿用本次统计所用的事件时间，前提是目录登记了该事件的历史关系。"""
+    used = {item.get("time_event") for item in checklist["time_conditions"]} - {None}
+    for item in checklist["group_by"]:
+        if item.get("point_in_time") == "当时":
+            history = (item.get("field") or "").partition(".")[0]
+            events = used & {f'{edge["from_table"]}.{edge["time_field"]}' for edge in catalog._data["relations"]["relations"]
+                             if edge["to_table"] == history and edge.get("relation_kind") == "temporal_scd2"}
+            if len(events) == 1:
+                item["point_in_time"] = next(iter(events))
 
 
 def _derived_windows(checklist):
@@ -2254,6 +2157,17 @@ def _map_metrics(checklist, question, metrics, metric_by_id, catalog):
                     if cid not in seen:
                         existing.setdefault("candidates", []).append(cand)
                         seen.add(cid)
+        elif hinted and (conflict := _selection_conflict(search_raw, search_question, hinted, literal, metric_by_id,
+                                                         catalog, alone=len(selections) == 1))[0]:
+            kind, rival = conflict
+            if kind == "measure":
+                # 保留冲突说明供工具循环重新选择指标，错误选项不得成为已匹配口径。
+                item.update(metric_id=None, match="unmapped", selection_conflict=(
+                    f"原文要求的计量类别与所选指标「{hinted['name']}」（单位 {hinted['unit']}）不一致，请重新核对目录指标。"
+                ), conflict_source=_main_table(hinted))
+                continue
+            ambiguity = _metric_ambiguity(raw, None, (hinted, rival))
+            checklist["ambiguities"].append(ambiguity)
         elif chosen:
             if chosen != metric or match == "inferred" and (
                 _metric_phrase_match(search_raw, chosen, catalog) or len(selections) == 1 and (
@@ -2262,6 +2176,8 @@ def _map_metrics(checklist, question, metrics, metric_by_id, catalog):
                 )
             ):
                 match = "alias"
+            if hinted and match == "inferred" and _unstated_scope(hinted, search_raw, catalog):
+                item["unstated_scope"] = True
             if hinted and (match == "inferred" or literal and hinted not in literal):
                 checklist.setdefault("chosen_caliber_notes", []).append(f"清单保留所选目录指标「{hinted['name']}」。")
         item.update(metric_id=chosen["metric_id"] if chosen else None, match=match)
@@ -2310,6 +2226,9 @@ def _map_checklist(checklist, question, coverage, as_of, catalog, scope, fields,
         if needs_clarification and model_ambiguities:
             checklist["intent"] = "clarify_needed"
     _bind_time_groups(checklist, metric_by_id)
+    _bind_history_points(checklist, catalog)
+    for item in checklist["metrics"]:
+        item.pop("unstated_scope", None)
     for condition in checklist["exists_conditions"]:
         target = condition.get("target_table")
         subfields = [field for field in fields if field["table"] == target]
@@ -2384,6 +2303,13 @@ def _map_checklist(checklist, question, coverage, as_of, catalog, scope, fields,
     return primary_metric, model_ambiguities
 
 
+class _SilentRecorder:
+    """单独调用入口时没有执行链路，丢弃步骤记录。"""
+
+    def __getattr__(self, _):
+        return lambda *args, **kwargs: None
+
+
 def analyze_and_route(
     question: str, catalog: CatalogStore, *, as_of: str = DEFAULT_AS_OF, scope: str | None = None,
     config: dict | None = None, llm_caller=None, recorder=None, confirmed_checklist=None,
@@ -2396,10 +2322,10 @@ def analyze_and_route(
         from flow_definition import INTAKE_RETRY_LIMIT, SUPPLEMENT_LIMIT
         from session_store import preserve_user_confirmed
     resuming = confirmed_checklist is not None
-    if recorder:
-        first_step = recorder.start_step("map") if resuming else recorder.start_step("time")
+    probe_compile, recorder = recorder is None, recorder or _SilentRecorder()
+    first_step = recorder.start_step("map") if resuming else recorder.start_step("time")
     coverage = extract_time_coverage(question, as_of)
-    if recorder and not resuming:
+    if not resuming:
         recorder.finish_step(first_step, output_summary=coverage, exit_edge="time_to_guard")
         guard_step = recorder.start_step("guard")
     guard = _guardrails(catalog)
@@ -2415,7 +2341,7 @@ def analyze_and_route(
         return result("reject", "触发目录安全规则。", rejection=security_rejection(catalog, as_of, reason))
 
     hard_reason = hard_rejection_reason(catalog, question, original_question)
-    if recorder and not resuming:
+    if not resuming:
         recorder.finish_step(guard_step, output_summary="命中安全规则" if hard_reason else "安全硬规则放行",
                              exit_edge="guard_to_present_rejected" if hard_reason else "guard_to_split",
                              raw_output=hard_reason)
@@ -2427,8 +2353,7 @@ def analyze_and_route(
     messages = [] if resuming else _intake_messages(question, as_of, catalog, scope, guard)
     raw = None
     for attempt in range(0 if resuming else INTAKE_RETRY_LIMIT + 1):
-        if recorder:
-            split_step = recorder.start_step("split")
+        split_step = recorder.start_step("split")
         calls += 1
         retry = False
         response = None
@@ -2442,10 +2367,9 @@ def analyze_and_route(
                 raw = _parse_intake(response)
             except (ValueError, TypeError, AttributeError):
                 retry = attempt < INTAKE_RETRY_LIMIT
-        if recorder:
-            recorder.finish_step(split_step, llm_call_count=1, output_summary="成功拆分清单" if raw else "未取得有效清单",
-                                 exit_edge="split_to_split" if retry else "split_to_map",
-                                 prompt=messages, model_reply=response)
+        recorder.finish_step(split_step, llm_call_count=1, output_summary="成功拆分清单" if raw else "未取得有效清单",
+                             exit_edge="split_to_split" if retry else "split_to_map",
+                             prompt=messages, model_reply=response)
         if not retry:
             break
         messages.append({"role": "user", "content": "请重新返回一个合法的查询清单 JSON 对象，包含有效意图。"})
@@ -2501,36 +2425,31 @@ def analyze_and_route(
     payload = confirmed_checklist if resuming else raw
     supplements = 0
     while True:
-        if recorder:
-            mapping_step = first_step if resuming else recorder.start_step("map")
+        mapping_step = first_step if resuming else recorder.start_step("map")
         checklist, primary_metric, model_ambiguities = normalize_checklist(payload)
         if raw is None and not resuming:
             checklist["intake_failed"] = True
-        if recorder:
-            recorder.finish_step(mapping_step, exit_edge="map_to_recheck", raw_output=checklist,
-                                 output_summary="已完成指标、字段和时间映射")
-            recheck_step = recorder.start_step("recheck")
+        recorder.finish_step(mapping_step, exit_edge="map_to_recheck", raw_output=checklist,
+                             output_summary="已完成指标、字段和时间映射")
+        recheck_step = recorder.start_step("recheck")
         reason = hard_reason or sensitive_reason or _semantic_rejection(question, checklist, guard, rules, coverage["resolved"])
         ambiguous = bool(checklist["ambiguities"] or checklist["intent"] == "clarify_needed")
-        if recorder:
-            recorder.finish_step(
-                recheck_step, output_summary="拒答" if reason else "已发现待确认口径" if ambiguous else "安全复查放行",
-                exit_edge=("recheck_to_present_rejected" if reason else "recheck_to_ambig" if ambiguous
-                           else "recheck_to_omit"), raw_output=reason,
-            )
+        recorder.finish_step(
+            recheck_step, output_summary="拒答" if reason else "已发现待确认口径" if ambiguous else "安全复查放行",
+            exit_edge=("recheck_to_present_rejected" if reason else "recheck_to_ambig" if ambiguous
+                       else "recheck_to_omit"), raw_output=reason,
+        )
         if reason:
             return reject(reason)
         if ambiguous:
             break
-        if recorder:
-            omit_step = recorder.start_step("omit")
+        omit_step = recorder.start_step("omit")
         omissions = []
         if checklist["intent"] not in {"reject", "policy_qa"}:
             omissions = _check_omissions(question, checklist, catalog, scope, coverage)["omitted_terms"]
         should_supplement = bool(omissions and raw is not None and supplements < SUPPLEMENT_LIMIT)
-        if recorder:
-            recorder.finish_step(omit_step, output_summary={"遗漏": omissions},
-                                 exit_edge="omit_to_supp" if should_supplement else "omit_to_ambig")
+        recorder.finish_step(omit_step, output_summary={"遗漏": omissions},
+                             exit_edge="omit_to_supp" if should_supplement else "omit_to_ambig")
         if not should_supplement:
             if omissions:
                 checklist["checklist_incomplete_terms"] = omissions
@@ -2542,8 +2461,7 @@ def analyze_and_route(
             "要求": "根据问句补充遗漏项。仅返回需要新增或补全的清单字段，保留连续原文和既有指标编号。",
             "遗漏词": omissions, "现有清单": checklist,
         })}]
-        if recorder:
-            supplement_step = recorder.start_step("supp", input_summary=omissions)
+        supplement_step = recorder.start_step("supp", input_summary=omissions)
         response = None
         try:
             response = caller("入口判定", question, supplement, config=config, thinking_mode="disabled",
@@ -2553,12 +2471,10 @@ def analyze_and_route(
                 payload = _merge_supplement(raw, additions)
         except (ValueError, TypeError, AttributeError, RuntimeError, OSError, TimeoutError):
             pass
-        if recorder:
-            recorder.finish_step(supplement_step, llm_call_count=1, exit_edge="supp_to_map", prompt=supplement,
-                                 model_reply=response, output_summary="补拆完成，重新映射")
+        recorder.finish_step(supplement_step, llm_call_count=1, exit_edge="supp_to_map", prompt=supplement,
+                             model_reply=response, output_summary="补拆完成，重新映射")
 
-    if recorder:
-        ambiguity_step = recorder.start_step("ambig")
+    ambiguity_step = recorder.start_step("ambig")
     if checklist["intent"] == "reject":
         checklist.update({"intent": "data_query", _REJECTION_KEY: None})
     if checklist["intent"] == "policy_qa" and not checklist["metrics"] and not checklist["policy_questions"]:
@@ -2574,15 +2490,13 @@ def analyze_and_route(
         reply = "请确认要采用的统计口径或时间事件。"
         if options:
             reply += "\n" + "\n".join(f"{index}. {item['label']}" for index, item in enumerate(options, 1))
-        if recorder:
-            recorder.finish_step(ambiguity_step, exit_edge="ambig_to_present", raw_output=checklist["ambiguities"],
-                                 output_summary="需要确认统计口径或时间事件")
+        recorder.finish_step(ambiguity_step, exit_edge="ambig_to_present", raw_output=checklist["ambiguities"],
+                             output_summary="需要确认统计口径或时间事件")
         return result("clarify", "存在需要用户确认的查询口径。", clarification={
             "answer_text": reply, "options": options, "ambiguities": checklist["ambiguities"],
         })
-    if recorder:
-        recorder.finish_step(ambiguity_step, exit_edge="ambig_to_route", output_summary="无待确认口径")
-        route_step = recorder.start_step("route")
+    recorder.finish_step(ambiguity_step, exit_edge="ambig_to_route", output_summary="无待确认口径")
+    route_step = recorder.start_step("route")
     checks = []
     if checklist["intent"] == "policy_qa":
         route, reason = "policy_qa", "问句只涉及制度定义或规则解释。"
@@ -2591,14 +2505,13 @@ def analyze_and_route(
         if checklist["policy_questions"]:
             checklist["intent"] = "hybrid_query"
         normal_route, normal_reason = _route(checklist, primary_metric, catalog, question, as_of,
-                                             checks=checks, probe_compile=recorder is None and not attribution)
+                                             checks=checks, probe_compile=probe_compile and not attribution)
         route, reason = (("attribution_loop", "需要比较两期指标波动并核对归因证据。")
                          if attribution else (normal_route, normal_reason))
-    if recorder:
-        exits = {
-            "tool_loop": "route_to_vqa" if use_verified_qa else "route_to_decide", "direct_metric": "route_to_compile",
-            "attribution_loop": "route_to_attr_ctx", "policy_qa": "route_to_psearch",
-        }
-        edges = [exits[route], "route_to_psearch"] if checklist["intent"] == "hybrid_query" else exits[route]
-        recorder.finish_step(route_step, exit_edge=edges, checks=checks, output_summary=reason)
+    exits = {
+        "tool_loop": "route_to_vqa" if use_verified_qa else "route_to_decide", "direct_metric": "route_to_compile",
+        "attribution_loop": "route_to_attr_ctx", "policy_qa": "route_to_psearch",
+    }
+    edges = [exits[route], "route_to_psearch"] if checklist["intent"] == "hybrid_query" else exits[route]
+    recorder.finish_step(route_step, exit_edge=edges, checks=checks, output_summary=reason)
     return result(route, reason)

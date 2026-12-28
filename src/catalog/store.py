@@ -83,6 +83,28 @@ def _grams(value):
             for index in range(len(span) - n + 1)}
 
 
+_COUNT_UNITS = "笔人次条个件张项户单期"
+_MEASURE_CUES = {
+    "count": rf"(?:多少|几)[{_COUNT_UNITS}](?!月)|[{_COUNT_UNITS}]数(?!额|据)",
+    "amount": r"(?:多少|几)[百千万亿]*[钱元]|金额",
+}
+
+
+def measure_kind(raw, question=""):
+    """识别原文要求统计数量还是金额。清单只摘录对象名时，补看问句中紧邻的量词。"""
+    raw, question = _text(raw or ""), _text(question)
+    _, found, after = question.partition(raw) if raw else ("", "", "")
+    if found and (asked := re.match(r"(?:的)?(?:一共|总共|合计)?(?:有|是)?((?:多少|几).{1,3})", after)):
+        raw += asked[1]
+    kinds = [kind for kind, cue in _MEASURE_CUES.items() if re.search(cue, raw)]
+    return kinds[0] if len(kinds) == 1 else None
+
+
+def unit_kind(unit):
+    unit = re.sub(r"^[百千万亿]+", "", unit or "")
+    return "amount" if unit.startswith("元") else "count" if len(unit) == 1 and unit in _COUNT_UNITS else None
+
+
 def _search_text(value):
     normalized = _text(value)
     return normalized, frozenset(_LEXICAL.findall(normalized)), frozenset(_grams(normalized))

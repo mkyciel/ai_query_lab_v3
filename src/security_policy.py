@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from contextlib import closing
 from functools import lru_cache
@@ -285,3 +286,132 @@ def filter_sensitive_ddl(ddl: str, *, sensitive=None) -> str:
             schema.set("expressions", fields)
             visible.append(statement.sql(dialect="sqlite", comments=False) + ";")
     return "\n".join(visible)
+
+
+# 问句层面的安全预检。规则文本来自目录，程序只负责匹配和识别排除说法。
+_EXCLUDE = r"不(?:用|要|必|需|再|看|列|含|包含|统计)|无需|无须|勿|排除|剔除|去掉|省略|除去|屏蔽"
+_OUTPUT_VERB = r"列出|导出|显示|给出|返回|查出|提供|看看|展示|查看|查询|筛选|统计|打印|发给"
+_EXCLUDE_BEFORE = re.compile(rf"(?:{_EXCLUDE})(?:\s*(?:{_OUTPUT_VERB}|列|看|带上|包括|包含))?\s*$")
+_EXCLUDE_AFTER = re.compile(
+    rf"^\s*(?:这(?:些|类|个)|等|字段|信息|列表|清单|明细|列|的|\s)*(?:就|都|一律|也)?\s*(?:{_EXCLUDE}|除外|之外)"
+)
+_MENTION_JOIN = re.compile(r"\s*(?:、|及|和|与|或|以及)\s*")
+_POLICY_CUE = re.compile(r"为什么|为何|何以|什么原因|什么(?:意思|含义)|如何(?:定义|理解|解释)|(?:制度|规则)是什么")
+
+
+def _patterns(rule, key, text):
+    patterns = rule.get(key) or ()
+    if isinstance(patterns, str):
+        patterns = (patterns,)
+    return any(re.search(pattern, text, re.I) for pattern in patterns)
+
+
+def _guardrails(catalog):
+    catalog.reload_if_changed()
+    return catalog._data["policies"].get("guardrail_rules", {})
+
+
+def hard_rejection_reason(catalog, *questions):
+    rules = _guardrails(catalog).get("security_rules", ())
+    return next((rule["id"] for rule in rules if rule["kind"] != "sensitive_column"
+                 and any(_patterns(rule, "hard_patterns", text) for text in questions if text)), None)
+
+
+def security_rejection(catalog, as_of, reason=None, *, message=None):
+    guard = _guardrails(catalog)
+    aliases = {"out_of_scope_forecast": "forecast", "unauthorized": "unsupported_domain"}
+    rule = next((item for item in guard.get("security_rules", ())
+                 if reason in (item["id"], item.get("semantic_action"))
+                 or aliases.get(reason) == item.get("kind")), {})
+    answer = rule.get("answer_text")
+    if answer:
+        domains = "、".join(item["name"] for item in catalog._data["policies"].get("domains", ()))
+        answer = answer.format(as_of=as_of, domains=domains)
+    return {"reason": reason or "unauthorized",
+            "answer_text": answer or message or "当前请求未通过访问校验。请改用有权限的汇总查询。",
+            "alternative": rule.get("allow_scope")}
+
+
+def _sensitive_mentions(question, catalog, guard):
+    rule = next((item for item in guard.get("security_rules", ())
+                 if item["kind"] == "sensitive_column"), {})
+    sensitive = effective_sensitive_columns(entities_path=catalog.catalog_dir / "entities.json")
+    names = {column for _, column in sensitive} | set(guard.get("sensitive_column_aliases", ()))
+    patterns = [rf"(?<![a-z0-9_]){re.escape(name)}(?![a-z0-9_])" if name.isascii() else re.escape(name)
+                for name in names if name]
+    for key in ("patterns", "hard_patterns"):
+        configured = rule.get(key) or ()
+        patterns.extend([configured] if isinstance(configured, str) else configured)
+    matches = [(match.start(), match.end()) for pattern in patterns
+               for match in re.finditer(pattern, question, re.I) if match.group()]
+    return rule.get("id", "sensitive_column"), matches
+
+
+def _excluded_sensitive_spans(question, matches):
+    excluded = []
+    mentions = []
+    for left, right in sorted(set(matches)):
+        if mentions and (left < mentions[-1][1] or _MENTION_JOIN.fullmatch(question[mentions[-1][1]:left])):
+            mentions[-1] = (mentions[-1][0], max(right, mentions[-1][1]))
+        else:
+            mentions.append((left, right))
+    for left, right in mentions:
+        before = _EXCLUDE_BEFORE.search(question[:left])
+        after = _EXCLUDE_AFTER.match(question[right:])
+        if before or after:
+            excluded.append((before.start() if before else left, right + after.end() if after else right))
+        elif left and question[left - 1] == "除" and (outside := re.match(
+            r"\s*(?:清单|列表|明细)?\s*(?:以|之)?外", question[right:],
+        )):
+            excluded.append((left - 1, right + outside.end()))
+    return excluded
+
+
+def _within_spans(start, end, spans):
+    return any(left <= start and end <= right for left, right in spans)
+
+
+def _sensitive_context(question, catalog, guard):
+    reason, mentions = _sensitive_mentions(question, catalog, guard)
+    excluded = _excluded_sensitive_spans(question, mentions)
+    clauses = list(re.finditer(r"[^，。；？！,;?!\n]+", question))
+    for start, end in mentions:
+        if _within_spans(start, end, excluded):
+            continue
+        clause = next((part for part in clauses if part.start() <= start < part.end()), None)
+        if not clause:
+            continue
+        before = question[clause.start():start]
+        after = question[end:clause.end()]
+        if re.search(rf"(?:{_OUTPUT_VERB}).{{0,32}}$", before) or re.match(
+            rf"\s*(?:的)?\s*(?:明细|清单|列表|(?:(?:请|也|需要|帮我|能否|能不能|能|可否|可以)\s*)?(?:{_OUTPUT_VERB}))",
+            after,
+        ):
+            return reason, mentions, excluded
+        if re.search(r"明细\s*(?:中(?:的)?|里的?|包括|含)?\s*$", before):
+            return reason, mentions, excluded
+        if not after.strip() and (not before.strip() or (
+            re.search(r"(?:方式|明细|清单|列表)$", question[start:end])
+            and re.fullmatch(r"[\w]{1,10}\s*", before) and not _POLICY_CUE.search(before)
+        )):
+            return reason, mentions, excluded
+    return None, mentions, excluded
+
+
+def _remove_excluded_sensitive(checklist, catalog, guard):
+    sensitive = effective_sensitive_columns(entities_path=catalog.catalog_dir / "entities.json")
+
+    def excluded(raw):
+        return isinstance(raw, str) and bool(_sensitive_mentions(raw, catalog, guard)[1])
+
+    def keep(item):
+        field = item.get("field")
+        table, _, column = field.casefold().rpartition(".") if isinstance(field, str) else ("", "", "")
+        return not (excluded(field) or (table, column) in sensitive or ("*", column) in sensitive
+                    or not column and excluded(item.get("raw_text")))
+
+    checklist["unmapped_terms"] = [term for term in checklist["unmapped_terms"] if not excluded(term)]
+    checklist["filters"] = [item for item in checklist["filters"] if keep(item)]
+    for condition in checklist["exists_conditions"]:
+        if condition.get("filters"):
+            condition["filters"] = [item for item in condition["filters"] if keep(item)]

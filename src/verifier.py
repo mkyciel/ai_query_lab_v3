@@ -15,7 +15,7 @@ from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.scope import Scope, traverse_scope, walk_in_scope
 
 if __package__ == "src":
-    from .catalog.store import CatalogStore, _grams, _has_term, _metric_tables, _text
+    from .catalog.store import CatalogStore, _grams, _has_term, _metric_tables, _text, measure_kind, unit_kind
     from .db_connector import SQLiteConnector
     from .engine.direct_compiler import (
         DirectCompilationError, _cleaning_rules, _covered_filter, _current_as_of, _current_stock_snapshot,
@@ -33,7 +33,7 @@ if __package__ == "src":
     )
     from .time_resolver import _event_window, _shift_month, extract_time_coverage
 else:
-    from catalog.store import CatalogStore, _grams, _has_term, _metric_tables, _text
+    from catalog.store import CatalogStore, _grams, _has_term, _metric_tables, _text, measure_kind, unit_kind
     from db_connector import SQLiteConnector
     from engine.direct_compiler import (
         DirectCompilationError, _cleaning_rules, _covered_filter, _current_as_of, _current_stock_snapshot,
@@ -2557,35 +2557,41 @@ def _check_group_interval(analysis, result, dimension, ref, group_sources):
     history = ref[0]
     explicit = _field_ref(analysis, point)
     candidates = []
-    for table in {explicit[0]} if explicit else analysis.tables - {history}:
-        relation = _relation(analysis, table, history) or {}
-        interval = relation.get("valid_interval")
-        if not interval or relation.get("valid_interval_table", history) != history:
+    # 同一张事件表可以按多个事件时间关联历史表，逐条读取登记关系，不能只看其中一条。
+    for relation in analysis.catalog._data["relations"]["relations"]:
+        event = (relation["from_table"], relation.get("time_field"))
+        if relation["to_table"] != history or not relation.get("valid_interval") or not analysis.catalog.get_field(*event):
             continue
-        event = explicit or (relation.get("time_table", table), relation["time_field"])
-        if not explicit:
-            field = analysis.catalog.get_field(*event) or {}
-            names = (event[1], *_field_texts(analysis.catalog, event), *field.get("time_aliases", ()))
+        if explicit:
+            if event != explicit:
+                continue
+        else:
+            if event[0] not in analysis.tables:
+                continue
+            names = (event[1], *_field_texts(analysis.catalog, event),
+                     *(analysis.catalog.get_field(*event).get("time_aliases") or ()))
             if not any(name and _has_term(_text(name), _text(point)) for name in names) and not re.fullmatch(
                 r"当时|时点|当日|当期|该时点|该日", point,
             ):
                 continue
-        if analysis.catalog.get_field(*event):
-            candidates.append((event, relation, interval))
-    if len(candidates) == 1:
-        event, relation, interval = candidates[0]
+        candidates.append((event, relation))
+    raw = dimension.get("raw_text") or _physical_field(ref)
+    for event, relation in candidates:
         for scope, bindings in group_sources.items():
-            if not _contains_interval(analysis, analysis.conditions(scopes={scope}), event, history, interval, bindings):
+            if not _contains_interval(analysis, analysis.conditions(scopes={scope}), event, history,
+                                      relation["valid_interval"], bindings):
                 continue
             if scope.is_subquery:
                 boundary, _ = _semijoin_links(analysis, scope.parent, scope, None, {scope})
                 keys = {(pair["from_column"], pair["to_column"]) for pair in relation["join_columns"]}
                 if not keys or not keys <= boundary.get((event[0], history), set()):
                     continue
+            if len(candidates) > 1:
+                result.add("V5", f"历史时点分组「{raw}」没有指明事件，本次按「{_physical_field(event)}」关联历史版本。", "note")
             return
-    raw = dimension.get("raw_text") or _physical_field(ref)
+    events = "」或「".join(_physical_field(event) for event, _ in candidates) or point
     result.add("V5", f"历史时点分组「{raw}」缺少有效版本的生效和失效区间条件，"
-               f"请用「{point}」按目录登记的边界关联历史版本。")
+               f"请用「{events}」按目录登记的边界关联历史版本。")
 
 
 _GROUP_FORMATS = {
@@ -4024,6 +4030,36 @@ def _check_metric_tables(checklist, analysis, result):
                        "当前 SQL 未从该主表取数。请调用 get_metric_detail 并基于标准指标主表重写 SQL。")
 
 
+def _check_measure_kind(checklist, analysis, result, question):
+    """没有标准指标可对照时，至少核对输出统计的是数量还是金额。"""
+    asked = {kind: item.get("raw_text") for item in checklist.get("metrics") or ()
+             if not item.get("metric_id") and (kind := measure_kind(item.get("raw_text"), question))}
+    if not asked or not analysis.scopes:
+        return
+    output = analysis.scopes[-1]
+    returned = []
+    for branch in _set_branches(output) or [output]:
+        for expression in _output_expressions(analysis, branch):
+            kinds = set()
+            for scope, node in _projected_nodes(analysis, [(branch, expression)]):
+                if isinstance(node, exp.Count):
+                    kinds.add("count")
+                elif isinstance(node, exp.AggFunc):
+                    fields = set(_measure_refs(analysis, scope, node.this))
+                    kinds.update(unit_kind((analysis.catalog.get_field(*ref) or {}).get("unit_or_enum")) for ref in fields)
+                    if not fields:
+                        kinds.add("count")
+            if kinds:
+                returned.append(kinds - {None})
+    # 比率、混合计算和没有登记单位的字段无法区分类别，不作判断。
+    if not returned or any(len(kinds) != 1 for kinds in returned):
+        return
+    for kind, raw in asked.items():
+        if {kind} not in returned:
+            wanted, actual = ("数量", "金额") if kind == "count" else ("金额", "数量")
+            result.add("V4", f"原文「{raw}」要求统计{wanted}，当前 SQL 返回的是{actual}，请按原文重新选择计量方式。")
+
+
 def _fixed_signature(analysis, scope, term, as_of):
     """规范化固定谓词，展开单列投影并保留其实际表达式。"""
     def resolve(node, current, seen=frozenset()):
@@ -4645,6 +4681,7 @@ def verify_before_delivery(
         _check_times(checklist, analysis, result, as_of)
         unresolved_groups = _check_groups(checklist, analysis, result, execution_result) if checklist.get("group_by") else []
         _check_metric_tables(checklist, analysis, result)
+        _check_measure_kind(checklist, analysis, result, question or checklist.get("question") or "")
         _check_fixed_metric_conditions(checklist, analysis, result, as_of)
         _check_filters(checklist, sql, analysis, result, semantic_reviewer, unresolved_groups, as_of,
                        question or checklist.get("question") or "")
