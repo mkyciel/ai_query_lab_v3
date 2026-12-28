@@ -85,13 +85,15 @@ def _grams(value):
 
 _COUNT_UNITS = "笔人次条个件张项户单期"
 _MEASURE_CUES = {
-    "count": rf"(?:多少|几)[{_COUNT_UNITS}](?!月)|[{_COUNT_UNITS}]数(?!额|据)",
+    "people": r"(?:多少|几)[人户](?!次)|[人户]数(?!额|据)",
+    "records": r"(?:多少|几)(?:人次|[笔次条件张单期])|[笔次条件张单期]数(?!额|据)",
+    "count": r"(?:多少|几)[个项](?!月)|[个项]数(?!额|据)",
     "amount": r"(?:多少|几)[百千万亿]*[钱元]|金额",
 }
 
 
 def measure_kind(raw, question=""):
-    """识别原文要求统计数量还是金额。清单只摘录对象名时，补看问句中紧邻的量词。"""
+    """识别原文要求统计人数、笔数还是金额。清单只摘录对象名时，补看问句中紧邻的量词。"""
     raw, question = _text(raw or ""), _text(question)
     _, found, after = question.partition(raw) if raw else ("", "", "")
     if found and (asked := re.match(r"(?:的)?(?:一共|总共|合计)?(?:有|是)?((?:多少|几).{1,3})", after)):
@@ -102,7 +104,14 @@ def measure_kind(raw, question=""):
 
 def unit_kind(unit):
     unit = re.sub(r"^[百千万亿]+", "", unit or "")
-    return "amount" if unit.startswith("元") else "count" if len(unit) == 1 and unit in _COUNT_UNITS else None
+    if unit.startswith("元"):
+        return "amount"
+    return ("people" if unit in "人户" else "records" if unit in "笔次条件张单期" else None) if len(unit) == 1 else None
+
+
+def measure_conflict(asked, actual):
+    """金额与数量、人数与笔数不能互相替代。「个」「项」没有指明对象，只与金额冲突。"""
+    return bool(asked and actual and asked != actual and ("count" not in (asked, actual) or "amount" in (asked, actual)))
 
 
 def _search_text(value):

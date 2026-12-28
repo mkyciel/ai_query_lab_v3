@@ -11,7 +11,9 @@ from sqlglot import exp
 from sqlglot.errors import SqlglotError
 
 if __package__ == "src":
-    from .catalog.store import CatalogStore, _COUNT_UNITS, _grams, _has_term, _metric_tables, _text, measure_kind, unit_kind
+    from .catalog.store import (
+        CatalogStore, _COUNT_UNITS, _grams, _has_term, _metric_tables, _text, measure_conflict, measure_kind, unit_kind,
+    )
     from .llm_audit import call_llm_audited
     from .model_config import parse_json
     from .project_paths import DEFAULT_AS_OF
@@ -21,7 +23,9 @@ if __package__ == "src":
     )
     from .time_resolver import _event_window, _rolling_period, extract_time_coverage
 else:
-    from catalog.store import CatalogStore, _COUNT_UNITS, _grams, _has_term, _metric_tables, _text, measure_kind, unit_kind
+    from catalog.store import (
+        CatalogStore, _COUNT_UNITS, _grams, _has_term, _metric_tables, _text, measure_conflict, measure_kind, unit_kind,
+    )
     from llm_audit import call_llm_audited
     from model_config import parse_json
     from project_paths import DEFAULT_AS_OF
@@ -357,14 +361,15 @@ def _selection_conflict(raw, question, hinted, literal, metric_by_id, catalog, *
     """目录没有依据支持模型所选指标，且原文明确指向另一指标或计量类别时，返回冲突类别与竞争指标。"""
     located = bool(raw) and raw in question
     asked = measure_kind(raw, question)
-    if asked and unit_kind(hinted.get("unit")) not in {None, asked} and _match_strength(hinted, raw) < 3:
+    if measure_conflict(asked, unit_kind(hinted.get("unit"))) and _match_strength(hinted, raw) < 3:
         return "measure", None
     texts = (raw, question) if alone or not located else (raw,)
     if (hinted in literal or any(_match_strength(hinted, text) or _synonym_strength(hinted, text, catalog)
                                  for text in texts)
             or _metric_phrase_match(raw, hinted, catalog) or _qualified_metric_phrase(raw, question, hinted)):
         return None, None
-    rivals = [card for card in literal if unit_kind(card.get("unit")) == (asked or unit_kind(hinted.get("unit")))]
+    expected = asked or unit_kind(hinted.get("unit"))
+    rivals = [card for card in literal if (kind := unit_kind(card.get("unit"))) and not measure_conflict(expected, kind)]
     if len(rivals) != 1:
         return None, None
     # 指标名称后仍有其他限定时，该名称可能只是所选指标的一个分项，继续保留模型的语义判断。

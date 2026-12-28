@@ -14,6 +14,7 @@ from db_connector import SQLiteConnector
 from intake_router import analyze_and_route, execution_checklist
 from presenter import present_result
 from project_paths import CATALOG_DIR, DEFAULT_AS_OF
+from session_store import apply_clarification_choice
 from time_resolver import resolve_time_expression
 from verifier import verify_before_delivery
 
@@ -242,8 +243,22 @@ class Batch2ReviewFixTests(unittest.TestCase):
                "AND disbursement_time >= '2026-01-01' AND disbursement_time < '2027-01-01'")
         self.verify(routed, question, sql.format("COUNT(*)"))
         self.assert_rule(routed, question, sql.format("SUM(disbursed_amount)"), "V4")
-        kept = self.route(question, metrics=[_metric("放款笔数", key="loan_suc_order_cnt")])
-        self.assertEqual(kept["checklist"]["metrics"][0]["metric_id"], "loan_suc_order_cnt")
+        for raw, key, accepted in (("放款笔数", "loan_suc_order_cnt", True), ("放款人数", "loan_suc_order_cnt", False),
+                                   ("放款人数", "loan_suc_user_cnt", True), ("用户实际到手多少钱", "loan_net_arrival_amt", True),
+                                   ("借出去多少笔", "loan_suc_order_cnt", True)):
+            with self.subTest(原文=raw, 指标=key):
+                kept = self.route(f"2026年{raw}是多少？", metrics=[_metric(raw, key=key)])
+                self.assertEqual(kept["checklist"]["metrics"][0]["metric_id"], key if accepted else None)
+
+    def test_literal_rival_metric_is_confirmed_by_the_user(self):
+        question = "2026年放款本金是多少？"
+        routed = _route(question, self.catalog, metrics=[_metric("放款本金", key="loan_net_arrival_amt")])
+        self.assertEqual(routed["route"], "clarify", routed)
+        ambiguity, = routed["checklist"]["ambiguities"]
+        self.assertEqual({item["metric_id"] for item in ambiguity["candidates"]}, {"loan_suc_amt", "loan_net_arrival_amt"})
+        resumed = apply_clarification_choice({"checklist": routed["checklist"]}, {"metric_id": "loan_suc_amt"})
+        self.assertEqual(resumed["checklist"]["metrics"][0]["metric_id"], "loan_suc_amt")
+        self.assertFalse(resumed["checklist"]["ambiguities"])
 
     def test_narrower_metric_does_not_skip_time_clarification(self):
         question = "2026 年 9 月一共有多少笔 PTP？"

@@ -4072,7 +4072,8 @@ def _check_metric_tables(checklist, analysis, result):
 
 def _check_measure_kind(checklist, analysis, result, question):
     """没有标准指标可对照时，至少核对输出统计的是数量还是金额。"""
-    asked = {kind: item.get("raw_text") for item in checklist.get("metrics") or ()
+    # 语句只能看出计数或金额，人数与笔数的差别由去重和关联核对负责。
+    asked = {"amount" if kind == "amount" else "count": item.get("raw_text") for item in checklist.get("metrics") or ()
              if not item.get("metric_id") and (kind := measure_kind(item.get("raw_text"), question))}
     if not asked or not analysis.scopes:
         return
@@ -4086,7 +4087,8 @@ def _check_measure_kind(checklist, analysis, result, question):
                     kinds.add("count")
                 elif isinstance(node, exp.AggFunc):
                     fields = set(_measure_refs(analysis, scope, node.this))
-                    kinds.update(unit_kind((analysis.catalog.get_field(*ref) or {}).get("unit_or_enum")) for ref in fields)
+                    kinds.update(kind and ("amount" if kind == "amount" else "count") for ref in fields
+                                 for kind in [unit_kind((analysis.catalog.get_field(*ref) or {}).get("unit_or_enum"))])
                     if not fields:
                         kinds.add("count")
             if kinds:
