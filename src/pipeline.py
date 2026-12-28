@@ -108,7 +108,7 @@ def _followup_choices(turns, catalog, original_question):
                         or not (card := _confirmed_caliber(catalog, key, value))):
                     continue
                 old_group = item.get("confirmed_conflict_group") or (
-                    card.get("conflict_group") if key == "metric_id" else value.rpartition(".")[0]
+                    catalog.metric_conflict_group(value) if key == "metric_id" else value.rpartition(".")[0]
                 )
                 if not old_group or group != old_group:
                     continue
@@ -201,7 +201,7 @@ def _run_data(state, catalog, connector, context, as_of, config, thinking_mode, 
             config=config, caller=caller, thinking_mode=thinking_mode, deadline=deadline, recorder=recorder,
         )
     if state.route == "direct_metric":
-        compiling = recorder.start_step("compile")
+        compiling = recorder.start_step("compile", input_summary=f"直算指标：{', '.join(m.get('metric_id') or m.get('raw_text', '') for m in state.checklist.get('metrics', [])) or '标准指标'}")
         checklist = intake_router.execution_checklist(state.checklist, catalog, state.question, as_of, direct=True)
         try:
             direct_sql = direct_compiler.compile_direct_metric(checklist, catalog, as_of=as_of)["sql"]
@@ -214,7 +214,7 @@ def _run_data(state, catalog, connector, context, as_of, config, thinking_mode, 
             recorder.finish_step(compiling, exit_edge="compile_to_exec", raw_output={"sql": direct_sql},
                                  output_summary="已生成标准指标查询")
             state.trace("direct_compile", "标准指标编译")
-            executing = recorder.start_step("exec", raw_input={"sql": direct_sql})
+            executing = recorder.start_step("exec", input_summary="已编译的标准指标只读 SQL", raw_input={"sql": direct_sql})
             toolbox = UnifiedToolbox(catalog, connector, as_of=as_of, context=context)
             execution_db = tool_loop.ReadonlyExecution(connector, catalog, deadline=deadline)
             try:
@@ -234,7 +234,7 @@ def _run_data(state, catalog, connector, context, as_of, config, thinking_mode, 
                 recorder.finish_step(executing, exit_edge="exec_to_dcheck", raw_output=result,
                                      output_summary=f"查询返回 {len(result['rows'])} 行")
                 state.trace("direct_execute", "只读执行", elapsed_ms=result.get("elapsed_ms"))
-                verifying = recorder.start_step("dcheck")
+                verifying = recorder.start_step("dcheck", input_summary=f"核对标准 SQL 与返回结果（{len(result['rows'])} 行）")
                 verification = verifier.verify_before_delivery(
                     checklist, direct_sql, result, catalog, execution_db, path_type="direct_metric", as_of=as_of,
                     question=state.question,
@@ -383,7 +383,7 @@ def run_query_v3(
                     captured.append({"stage": stage, "usage": (response or {}).get("usage") or {}})
 
         if is_conversation:
-            rewrite_step = recorder.start_step("rewrite", raw_input=clarification_choice)
+            rewrite_step = recorder.start_step("rewrite", input_summary="点选澄清项续跑" if resumed else f"会话第 {len(turns) + 1} 轮提问：{original_question}", raw_input=clarification_choice)
             rewrite_summary = "已确定本轮独立问句"
             if resumed:
                 rewrite_summary = "已应用用户确认的口径"
@@ -451,10 +451,10 @@ def run_query_v3(
             pool = ThreadPoolExecutor(max_workers=1) if hybrid else None
             try:
                 if hybrid:
-                    policy_parent = recorder.start_step("psearch", branch="policy", previous_seq=route_step)
+                    policy_parent = recorder.start_step("psearch", branch="policy", previous_seq=route_step, input_summary=f"检索制度子问：{'; '.join(state.checklist.get('policy_questions') or [question])}")
                 future = pool.submit(search_parallel) if pool else None
                 if is_policy:
-                    policy_parent = recorder.start_step("psearch")
+                    policy_parent = recorder.start_step("psearch", input_summary=f"检索制度问题：{question}")
                     chunks = search_policy()
                     recorder.finish_step(policy_parent, output_summary=f"找到 {len(chunks)} 个相关章节", raw_output=chunks)
                 else:
@@ -475,7 +475,7 @@ def run_query_v3(
                         if data_parent is not None:
                             recorder.link(data_parent, "pread")
                         parents = [seq for seq in (policy_parent, data_parent) if seq is not None]
-                        reading = recorder.start_step("pread", previous_seq=parents)
+                        reading = recorder.start_step("pread", previous_seq=parents, input_summary=f"结合 {len(chunks)} 个制度章节生成解读")
                         before = attempts
                         details = {}
                         answer, citations = _answer_policy(question, state.checklist, chunks, state.result,

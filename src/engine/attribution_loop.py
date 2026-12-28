@@ -209,7 +209,7 @@ def _fallback(tables):
 
 def run_attribution_loop(question, checklist, catalog, connector, *, as_of, context, config, caller,
                          thinking_mode, deadline, recorder):
-    ctx_step = recorder.start_step("attr_ctx")
+    ctx_step = recorder.start_step("attr_ctx", input_summary=f"归因提问：{question}（观测日 {as_of}）")
     execution = ReadonlyExecution(connector, catalog, deadline=deadline - flow.FALLBACK_TIMEOUT_SECONDS)
     toolbox = UnifiedToolbox(catalog, execution, as_of=as_of, context=context, dry_run_row_limit=30)
     query_context = toolbox._query_context()
@@ -354,7 +354,8 @@ def run_attribution_loop(question, checklist, catalog, connector, *, as_of, cont
             "百分比令牌之后也不要重复写 %。"
             "例如直接写「{{ref:r1}}。」并把 r1 绑定到同一行的结构化变化。"
             "op 可用 transition、value、delta、pct_change、contribution_share、rate_effect 或 mix_effect。"
-            "总体的 row_key 为「总体」，试跑结果的行号从字符串「0」起。"
+            "总体的 row_key 为「总体」，试跑结果的行号从字符串「0」起，column 须与该试跑返回的 columns 完全一致。"
+            "勿手写中文概数或含数字的指代词，所有统计结果统一用 {{ref:编号}} 引用。"
             "聚焦 3～5 条最核心发现，使用 r1 至 r16 这样的简短引用编号。"
             "每条发现的 conclusion 或 contribution_summary 必须含至少一个本次证据的引用令牌。"
             "每条发现包括 title、conclusion、contribution_summary、citations。报告必须明确说明数据边界。"
@@ -363,7 +364,7 @@ def run_attribution_loop(question, checklist, catalog, connector, *, as_of, cont
             "初始上下文提供各单维拆解和候选指标的两期变化。若有 funnel_conversion_table，"
             "整体漏斗的最大拖累环节以程序给出的 top_drag_stage 为准，提交时直接填写该 row_key。"
             "漏斗算表可使用其 table_id 和 row_key 作证据，次要拖累见 secondary_drag_stage。"
-            "正文写环节的 stage_label，不要写 row_key。volume_effect 把终点数量的变化拆成入口规模与整体转化两部分，"
+            "正文写环节的 stage_label，不要写 row_key，也不要在正文或局限说明中写 vt_1、call_1 等内部编号。volume_effect 把终点数量的变化拆成入口规模与整体转化两部分，"
             "判断是来的人少了还是转化变差时以它为准。没有 funnel_conversion_table 时，用同主表的入口量和转化率变化表判断。"
             "变化表带有 time_label 时，表示它按另一个时间统计，不能与目标指标直接相减或相除，引用时说明统计时间。"
             "分组行按指标类型使用对应的字段顺序，预览数值仅用于定位，提交时引用原始结果。"
@@ -379,7 +380,7 @@ def run_attribution_loop(question, checklist, catalog, connector, *, as_of, cont
         "resolve_time_expr", "search_policy_docs", "dry_run_sql",
     ]) + [_COMPUTE, _SUBMIT]
     soft_deadline = min(deadline - flow.FALLBACK_TIMEOUT_SECONDS, monotonic() + flow.ATTRIBUTION_SOFT_TIMEOUT_SECONDS)
-    tokens = retries = 0
+    tokens = retries = probe_rounds = 0
     reason = "部分分析已达预算上限，以下结论基于已执行查询整理"
     reminded = False
     last_prompt_tokens = previous_chars = 0
@@ -398,24 +399,26 @@ def run_attribution_loop(question, checklist, catalog, connector, *, as_of, cont
                 "tool_calls_total": tool_total, "tool_calls_valid": tool_valid, "tool_trace": toolbox.tool_trace}
 
     for round_number in range(1, flow.ATTRIBUTION_MAX_ROUNDS + 1):
-        if not reminded and (round_number >= flow.ATTRIBUTION_MAX_ROUNDS - 1
+        submit_only = probe_rounds >= 2
+        if not reminded and (submit_only or round_number >= flow.ATTRIBUTION_MAX_ROUNDS - 1
                              or tokens >= flow.ATTRIBUTION_MAX_TOKENS * 0.65
                              or soft_deadline - monotonic() < 12):
             messages.append({"role": "user", "content":
                              "剩余轮次或预算即将耗尽，请立即停止探查并调用 submit_attribution_report 提交归因报告。"})
             reminded = True
-        prompt_chars = len(dump_json([messages, schemas]))
+        active_schemas = [_SUBMIT] if submit_only else schemas
+        prompt_chars = len(dump_json([messages, active_schemas]))
         prompt_estimate = (max(1, prompt_chars // 2) if last_prompt_tokens == 0 else
                            last_prompt_tokens + max(0, prompt_chars - previous_chars) // 2)
         remaining = flow.ATTRIBUTION_MAX_TOKENS - tokens - prompt_estimate
         if monotonic() >= soft_deadline or remaining <= 0:
             break
         recorder.link(recorder.last_seq(), "attr_decide")
-        decide = recorder.start_step("attr_decide")
+        decide = recorder.start_step("attr_decide", input_summary=f"第 {round_number} 轮归因研判（已有 {len(tables)} 张变化表、{len(calls)} 次试跑）")
         response = None
         request_messages = list(messages)
         try:
-            response = call_before(soft_deadline, caller, "波动归因", question, request_messages, config=config, tools=schemas,
+            response = call_before(soft_deadline, caller, "波动归因", question, request_messages, config=config, tools=active_schemas,
                                    thinking_mode=thinking_mode, max_tokens=min(6000, remaining))
         except (TimeoutError, RuntimeError, OSError, ValueError):
             recorder.finish_step(decide, llm_call_count=1, prompt=request_messages, output_summary="未取得归因决策")
@@ -437,7 +440,9 @@ def run_attribution_loop(question, checklist, catalog, connector, *, as_of, cont
             output_summary="归因模型已返回决策", prompt=request_messages, model_reply=response,
         )
         if probes:
-            tool_step = recorder.start_step("tool")
+            probe_rounds += 1
+            probe_names = "、".join(dict.fromkeys(call["function"]["name"] for call in probes))
+            tool_step = recorder.start_step("tool", input_summary=f"执行归因探查工具：{probe_names}")
             offset = len(toolbox.tool_trace)
             for call in probes:
                 if monotonic() >= soft_deadline:
@@ -485,7 +490,7 @@ def run_attribution_loop(question, checklist, catalog, connector, *, as_of, cont
             recorder.finish_step(tool_step, exit_edge="tool_to_attr_verify" if submissions else None,
                                  output_summary="归因工具执行完毕", raw_output=toolbox.tool_trace[offset:])
         if submissions:
-            checking = recorder.start_step("attr_verify")
+            checking = recorder.start_step("attr_verify", input_summary=f"核对模型提交的归因报告草稿（第 {retries + 1} 次校验）")
             draft = None
             format_error = "提交的归因报告 JSON 被截断或格式不完整，请精简发现条数至 3～5 条后重新提交"
             try:
@@ -524,7 +529,7 @@ def run_attribution_loop(question, checklist, catalog, connector, *, as_of, cont
             messages.append({"role": "user", "content": "请调用归因工具或提交带结构化证据的报告。"})
 
     recorder.link(recorder.last_seq(), "fallback")
-    fallback = recorder.start_step("fallback")
+    fallback = recorder.start_step("fallback", input_summary=f"按已计算的 {len(tables)} 张变化表整理兜底摘要")
     result = output(_fallback(tables), "unverified_fallback", {"passed": False, "level": "unverified"}, reason)
     recorder.finish_step(fallback, output_summary=reason)
     return result

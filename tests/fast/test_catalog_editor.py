@@ -195,9 +195,10 @@ class CatalogEditorTests(unittest.TestCase):
 
     def test_preview_preserves_existing_metric_modes(self):
         metrics = self.read("metrics.json")["metrics"]
+        by_id = {row["metric_id"]: row for row in metrics}
         examples = [
-            next(row for row in metrics if row.get("linked_dimensions")),
-            next(row for row in metrics if row.get("snapshot_config")),
+            by_id["risk_open_principal_amt"],
+            by_id["risk_fpd7_order_rate"],
             next(row for row in metrics if (row.get("custom_sql") or "").startswith("WITH RECURSIVE")),
             next(row for row in metrics if row.get("compose_mode") == "formula"),
         ]
@@ -208,21 +209,27 @@ class CatalogEditorTests(unittest.TestCase):
         self.assertEqual(len(self.editor.list_revisions()), 1)
 
     def test_metric_conflict_groups_dependencies_and_recompile(self):
-        base = self.metric(conflict_group="editor_test_group", is_default=True)
-        with self.assertRaisesRegex(ValueError, "说明"):
-            self.editor.upsert_metric(base)
-        self.editor.upsert_metric({**base, "conflict_group_description": "验收用冲突分组"})
-        with self.assertRaisesRegex(ValueError, "已有默认指标"):
-            self.editor.upsert_metric(self.metric("another_editor_test", conflict_group=base["conflict_group"],
-                                                  is_default=True))
-        with self.assertRaisesRegex(ValueError, "重复"):
-            self.editor.upsert_metric(self.metric("another_editor_test", aliases=[base["name"]]))
+        base = self.metric(aliases=["验收共享别名"])
+        self.editor.upsert_metric(base)
+        # 正式名称重名须拦截；不同正式名称允许共享别名（自动构成冲突组）
+        with self.assertRaisesRegex(ValueError, "正式名称重复"):
+            self.editor.upsert_metric(self.metric("another_editor_test", name=base["name"]))
+        peer = self.metric("another_editor_test", name="验收对比指标", aliases=["验收共享别名"])
+        self.editor.upsert_metric(peer)
+        store = CatalogStore(self.catalog_dir)
+        self.assertEqual(store.metric_conflict_group(base["metric_id"]), store.metric_conflict_group(peer["metric_id"]))
+        self.assertIsNotNone(store.metric_conflict_group(base["metric_id"]))
+        self.editor.delete_metric(peer["metric_id"])
+
         child = self.metric(
             "editor_test_ratio", metric_type="composite", compose_mode="ratio",
             numerator_id=base["metric_id"], denominator_id=base["metric_id"],
         )
         self.assertEqual(self.editor.preview_metric_sql(child)["value"], 1)
         self.editor.upsert_metric(child)
+        saved_child = CatalogStore(self.catalog_dir).get_metric(child["metric_id"])
+        self.assertEqual(saved_child["depends_on"], [base["metric_id"]])
+        self.assertEqual(saved_child["answer_type"], "scalar_rate")
         formula = self.metric("editor_test_formula", metric_type="composite", compose_mode="formula",
                               formula="{" + child["metric_id"] + "} + 1")
         self.editor.upsert_metric(formula)

@@ -355,7 +355,7 @@
       card.metrics.map(metric => el("section", {class: "caliber-metric"},
         el("h4", {}, metric.name || metric.metric_id),
         pairs([["业务定义", metric.business_definition], ["计算备注", metric.calculation_notes],
-          ["单位", metric.unit], ["归属部门", metric.department_owner]]))),
+          ["单位", metric.unit], ...(metric.domain ? [["业务域", metric.domain]] : [])]))),
       card.sources.length ? table(["引用物理表", "最新数据日期"], card.sources.map(source => [
         el("span", {}, source.business_name, source.business_name !== source.table ?
           el("code", {class: "caliber-source-id"}, source.table) : null), source.latest_data_date

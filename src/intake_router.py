@@ -398,9 +398,9 @@ def _unstated_scope(metric, raw, catalog):
 
 
 def _qualifiers(metric):
-    return [metric.get("department_owner"), *(
+    return [
         value for name in _names(metric) for value in re.findall(r"[（(]([^）)]+)[）)]", name or "")
-    )]
+    ]
 
 
 def explicit_caliber_change(question, offered, confirmed, catalog, *, time_field=False):
@@ -493,28 +493,30 @@ def _unique_evidence_binding(items, evidence, key, candidates):
 
 
 def _conflict(question, raw, selected, metrics, catalog):
-    groups = catalog._data["metrics"].get("conflict_groups", {})
-    group = (selected or {}).get("conflict_group")
+    from catalog.store import shared_alias_conflict_groups
+    groups = shared_alias_conflict_groups(metrics, legacy_groups=catalog._data["metrics"].get("conflict_groups"))
+    member_to_group = {mid: gid for gid, info in groups.items() for mid in info["metric_ids"]}
+    group = member_to_group.get((selected or {}).get("metric_id"))
     if group not in groups:
         text = raw or question
-        hits = {item.get("conflict_group") for item in _matching(metrics, text) if item.get("conflict_group") in groups}
+        hits = {member_to_group[item["metric_id"]] for item in _matching(metrics, text)
+                if item.get("metric_id") in member_to_group}
         if not hits:
             def triggered(terms):
                 if isinstance(terms, str):
                     terms = (terms,)
                 return any(_catalog_phrase(term, text) for term in terms or ())
 
-            hits = {key for key, entry in groups.items() if isinstance(entry, dict)
-                    and any(triggered(entry.get(field)) for field in ("triggers", "ambiguous_triggers"))}
-            hits.update(item["conflict_group"] for item in metrics if item.get("conflict_group") in groups
-                        and triggered(item.get("ambiguous_triggers")))
+            hits = {gid for gid, info in groups.items() if triggered(info.get("triggers"))}
+            hits.update(member_to_group[item["metric_id"]] for item in metrics
+                        if item.get("metric_id") in member_to_group and triggered(item.get("ambiguous_triggers")))
         group = next(iter(hits)) if len(hits) == 1 else None
     if group not in groups:
         return selected, None
-    options = [metric for metric in metrics if metric.get("conflict_group") == group]
+    member_ids = set(groups[group]["metric_ids"])
+    options = [metric for metric in metrics if metric.get("metric_id") in member_ids]
     by_name = _matching(options, raw) or _matching(options, question)
     if by_name:
-        # 同一冲突组可以覆盖多个互不替代的指标族。
         options = by_name if len(by_name) > 1 else [
             metric for metric in options if metric in by_name
             or any(_catalog_phrase(alias, question)
@@ -530,9 +532,6 @@ def _conflict(question, raw, selected, metrics, catalog):
         return unique_alias[0], None
     if len(options) == 1:
         return options[0], None
-    defaults = [metric for metric in options if metric.get("is_default") is True]
-    if not explicit and len(defaults) == 1:
-        return defaults[0], None
     return selected, _metric_ambiguity(raw, group, explicit or options)
 
 
@@ -686,10 +685,7 @@ def _linked_entity_group(raw, main, fields, catalog):
 
 
 def _direct_fields(metric, fields):
-    linked = metric.get("linked_dimensions") or {}
-    allowed_linked = {item if "." in item else f'{linked.get("join_table")}.{item}'
-                      for item in linked.get("dimensions", ())}
-    return {_qualified(field) for field in fields if field["table"] == _main_table(metric)} | allowed_linked
+    return {_qualified(field) for field in fields if field["table"] == _main_table(metric)}
 
 
 def _enum_value(item, field, catalog):
@@ -1021,7 +1017,12 @@ def _source_covers_term(catalog, term, tables, cards):
     core = _SOURCE_SUFFIX.sub("", text)
     if not core:
         return False
-    if any(core == _SOURCE_SUFFIX.sub("", _meaning(card.get("department_owner"))) for card in cards):
+    if any(
+        core in _meaning(alias)
+        for card in cards
+        for alias in (card.get("name"), *(card.get("aliases") or ()))
+        if alias
+    ):
         return True
     for table in tables:
         names = (table.get("table"), table.get("name"), *(table.get("source_aliases") or ()))
@@ -2124,13 +2125,20 @@ def _map_metrics(checklist, question, metrics, metric_by_id, catalog):
         chosen, ambiguity = _conflict(search_question, search_raw, metric, metrics, catalog)
         competing = []
         if hinted:
-            group = hinted.get("conflict_group")
+            from catalog.store import shared_alias_conflict_groups
+            alias_groups = shared_alias_conflict_groups(
+                metrics, legacy_groups=catalog._data["metrics"].get("conflict_groups")
+            )
+            member_to_group = {mid: gid for gid, info in alias_groups.items() for mid in info["metric_ids"]}
+            group = member_to_group.get(hinted["metric_id"])
             if not group or ambiguity and ambiguity["conflict_group"] != group:
                 ambiguity = None
             if group and hinted not in literal:
-                competing = [card for card in literal if card.get("conflict_group") == group]
-            if group and chosen and chosen != hinted and chosen.get("conflict_group") == group and any(
-                _catalog_phrase(term, search_question) for term in (*_qualifiers(chosen), chosen["name"], chosen["metric_id"])
+                competing = [card for card in literal if member_to_group.get(card["metric_id"]) == group]
+            if group and chosen and chosen != hinted and member_to_group.get(chosen["metric_id"]) == group and any(
+                _catalog_phrase(term, search_question)
+                for term in (*_qualifiers(chosen), chosen["name"], chosen["metric_id"],
+                             *(a for a in chosen.get("aliases") or () if a not in alias_groups[group].get("shared_aliases", ())))
             ) and chosen not in competing:
                 competing.append(chosen)
             if competing:
@@ -2328,11 +2336,11 @@ def analyze_and_route(
         from session_store import preserve_user_confirmed
     resuming = confirmed_checklist is not None
     probe_compile, recorder = recorder is None, recorder or _SilentRecorder()
-    first_step = recorder.start_step("map") if resuming else recorder.start_step("time")
+    first_step = recorder.start_step("map", input_summary="已确认澄清清单") if resuming else recorder.start_step("time", input_summary=f"问句：{question}（观测日 {as_of}）")
     coverage = extract_time_coverage(question, as_of)
     if not resuming:
         recorder.finish_step(first_step, output_summary=coverage, exit_edge="time_to_guard")
-        guard_step = recorder.start_step("guard")
+        guard_step = recorder.start_step("guard", input_summary=f"检查问句：{question}")
     guard = _guardrails(catalog)
     rules = guard.get("security_rules", ())
     checklist, calls = _checklist(), 0
@@ -2358,7 +2366,7 @@ def analyze_and_route(
     messages = [] if resuming else _intake_messages(question, as_of, catalog, scope, guard)
     raw = None
     for attempt in range(0 if resuming else INTAKE_RETRY_LIMIT + 1):
-        split_step = recorder.start_step("split")
+        split_step = recorder.start_step("split", input_summary=f"待拆解问句：{question}（第 {attempt + 1} 次）")
         calls += 1
         retry = False
         response = None
@@ -2430,13 +2438,13 @@ def analyze_and_route(
     payload = confirmed_checklist if resuming else raw
     supplements = 0
     while True:
-        mapping_step = first_step if resuming else recorder.start_step("map")
+        mapping_step = first_step if resuming else recorder.start_step("map", input_summary="入口模型拆出的原始查询清单" if raw else "空清单，按问句直接尝试匹配")
         checklist, primary_metric, model_ambiguities = normalize_checklist(payload)
         if raw is None and not resuming:
             checklist["intake_failed"] = True
         recorder.finish_step(mapping_step, exit_edge="map_to_recheck", raw_output=checklist,
-                             output_summary="已完成指标、字段和时间映射")
-        recheck_step = recorder.start_step("recheck")
+                             output_summary=f"映射完成：指标 {len(checklist['metrics'])} 项，时间 {len(checklist['time_conditions'])} 项，筛选 {len(checklist['filters'])} 项")
+        recheck_step = recorder.start_step("recheck", input_summary=f"待复查意图「{checklist['intent']}」与已映射对象")
         reason = hard_reason or sensitive_reason or _semantic_rejection(question, checklist, guard, rules, coverage["resolved"])
         ambiguous = bool(checklist["ambiguities"] or checklist["intent"] == "clarify_needed")
         recorder.finish_step(
@@ -2448,7 +2456,7 @@ def analyze_and_route(
             return reject(reason)
         if ambiguous:
             break
-        omit_step = recorder.start_step("omit")
+        omit_step = recorder.start_step("omit", input_summary=f"比对原问句与清单（指标 {len(checklist['metrics'])} 项，筛选 {len(checklist['filters'])} 项）")
         omissions = []
         if checklist["intent"] not in {"reject", "policy_qa"}:
             omissions = _check_omissions(question, checklist, catalog, scope, coverage)["omitted_terms"]
@@ -2479,7 +2487,7 @@ def analyze_and_route(
         recorder.finish_step(supplement_step, llm_call_count=1, exit_edge="supp_to_map", prompt=supplement,
                              model_reply=response, output_summary="补拆完成，重新映射")
 
-    ambiguity_step = recorder.start_step("ambig")
+    ambiguity_step = recorder.start_step("ambig", input_summary=f"检查待确认项（当前候选歧义 {len(checklist['ambiguities'])} 项）")
     if checklist["intent"] == "reject":
         checklist.update({"intent": "data_query", _REJECTION_KEY: None})
     if checklist["intent"] == "policy_qa" and not checklist["metrics"] and not checklist["policy_questions"]:
@@ -2501,7 +2509,7 @@ def analyze_and_route(
             "answer_text": reply, "options": options, "ambiguities": checklist["ambiguities"],
         })
     recorder.finish_step(ambiguity_step, exit_edge="ambig_to_route", output_summary="无待确认口径")
-    route_step = recorder.start_step("route")
+    route_step = recorder.start_step("route", input_summary=f"意图「{checklist['intent']}」，指标 {len(checklist['metrics'])} 项，分组 {len(checklist['group_by'])} 项")
     checks = []
     if checklist["intent"] == "policy_qa":
         route, reason = "policy_qa", "问句只涉及制度定义或规则解释。"

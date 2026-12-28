@@ -233,7 +233,7 @@ def run_fallback(
     llm_caller=None, runnable_trials=None, recorder=None,
 ) -> dict:
     if recorder:
-        step = recorder.start_step("fallback", raw_input={"verification": last_verification})
+        step = recorder.start_step("fallback", input_summary="存在可运行试跑，尝试整理兜底结果" if last_runnable_sql else "无可用试跑，尝试限时重写兜底", raw_input={"verification": last_verification})
     model_calls = 0
     technical = {}
 

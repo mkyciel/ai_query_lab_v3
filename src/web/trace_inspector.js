@@ -225,7 +225,91 @@ window.TraceInspector = (() => {
         data.sql ? el("pre", {}, data.sql) : empty("暂无最终 SQL"), showResults ? results(data) : null)));
   }
 
-  return {render, outcome, results, routes};
+  function copyText(text, button, label) {
+    const done = () => {
+      const original = button.textContent;
+      button.textContent = "已复制 ✓";
+      setTimeout(() => { if (button.isConnected) button.textContent = label || original; }, 1400);
+    };
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(text).then(done).catch(() => {});
+    } else {
+      const area = document.createElement("textarea");
+      area.value = text;
+      area.style.position = "fixed";
+      area.style.opacity = "0";
+      document.body.append(area);
+      area.select();
+      try { document.execCommand("copy"); done(); } catch {}
+      area.remove();
+    }
+  }
+
+  function draftSummaryView(legacy) {
+    const checklist = legacy?.checklist || {};
+    const metricNames = (checklist.metrics || []).map(item =>
+      [item.raw_text, item.metric_id ? `(${item.metric_id})` : null].filter(Boolean).join(" ")
+    ).filter(Boolean);
+    const timeLabels = (checklist.time_conditions || []).map(item => {
+      if (item.start || item.end_exclusive) {
+        return `${item.time_event ? `${item.time_event} ` : ""}[${item.start || "不限"}, ${item.end_exclusive || "不限"})`;
+      }
+      return [item.raw_text, item.as_of ? `观测日 ${item.as_of}` : null].filter(Boolean).join(" · ");
+    }).filter(Boolean);
+    const filterParts = [
+      ...(checklist.filters || []).map(f => [f.field || f.raw_text, f.operator, f.value != null ? show(f.value) : null].filter(Boolean).join(" ")),
+      ...(checklist.group_by || []).map(g => `按 ${g.field || g.raw_text} 分组`),
+      ...(checklist.exists_conditions || []).map(e => `${e.negated ? "排除" : "存在"} ${e.raw_text || e.target_table || ""}`)
+    ].filter(Boolean);
+    const path = legacy?.route || legacy?.actual_route;
+    const usage = legacy?.token_usage || {};
+    const tokenTotal = legacy?.total_tokens ?? usage.total_tokens;
+    const rawDraft = {
+      question: legacy?.question,
+      status: legacy?.status,
+      verification_badge: legacy?.verification_badge,
+      route: path,
+      route_reason: legacy?.route_reason,
+      catalog_revision: legacy?.catalog_revision,
+      latency_ms: legacy?.latency_ms,
+      llm_call_count: legacy?.llm_call_count,
+      total_tokens: tokenTotal,
+      checklist,
+      sql: legacy?.sql,
+      verification: legacy?.verification,
+      tool_trace: legacy?.tool_trace
+    };
+    const rawJsonText = JSON.stringify(rawDraft, null, 2);
+    const copySqlBtn = legacy?.sql ? el("button", {type: "button", onclick: e => copyText(legacy.sql, e.currentTarget, "复制 SQL")}, "复制 SQL") : null;
+    const copyJsonBtn = el("button", {type: "button", onclick: e => copyText(rawJsonText, e.currentTarget, "复制原始 JSON")}, "复制原始 JSON");
+    return el("div", {class: "stack flow-draft-view"},
+      el("section", {class: "flow-draft-summary"},
+        el("div", {class: "section-head"},
+          el("h4", {}, "本次查询速览"),
+          el("div", {class: "actions"}, outcome(legacy || {}), path ? badge(routes[path] || path, "blue") : null)),
+        pairs([
+          ["查什么指标", metricNames.length ? metricNames.join("；") : (intents[checklist.intent] || "自由取数 / 未命中标准指标")],
+          ["时间范围", timeLabels.length ? timeLabels.join("；") : "未限定时间区间"],
+          ["筛选与分组", filterParts.length ? filterParts.join("；") : "无额外筛选或分组"],
+          ["执行与消耗", [
+            ms(legacy?.latency_ms),
+            legacy?.llm_call_count != null ? `模型调用 ${legacy.llm_call_count} 次` : null,
+            tokenTotal != null ? `词元 ${tokenTotal}` : null,
+            legacy?.catalog_revision ? `目录 ${legacy.catalog_revision}` : null
+          ].filter(Boolean).join(" · ")]
+        ])),
+      el("section", {class: "trace-block stack"},
+        el("div", {class: "section-head"}, el("h4", {}, "最终只读 SQL"), copySqlBtn),
+        legacy?.sql ? el("pre", {}, legacy.sql) : empty("本次未执行 SQL（如制度问答、澄清或拒答）")),
+      fold("结构化查询清单、工具轨迹与 V1–V7 核对明细", render(legacy || {}, {showResults: false}), false),
+      el("details", {class: "trace-block"},
+        el("summary", {}, "完整原始底稿 JSON（可展开查看或复制）"),
+        el("div", {class: "stack"},
+          el("div", {class: "actions end"}, copyJsonBtn),
+          el("pre", {}, rawJsonText))));
+  }
+
+  return {render, draftSummaryView, outcome, results, routes};
 })();
 
 window.ExecutionFlow = (() => {
@@ -372,6 +456,9 @@ window.ExecutionFlow = (() => {
     const traceId = data?.trace_id ?? trace?.trace_id;
     const id = ++graphId;
     let mode = trace ? "run" : "all";
+    let activeTab = "flow";
+    let zoom = 1;
+    let userZoomed = false;
     let selected = steps[0]?.node_id ?? definition.nodes[0]?.id;
     let cursor = steps[0];
     let technical = false;
@@ -390,33 +477,94 @@ window.ExecutionFlow = (() => {
     const paths = svgElement("g");
     wires.append(markerDefs, paths);
     canvas.append(wires);
-    const detail = el("section", {class: "flow-details stack", "aria-label": "节点详情"});
+    const zoomStage = el("div", {class: "flow-zoom-stage"}, canvas);
+    const scrollBox = el("div", {class: "flow-scroll"}, zoomStage);
+    const detail = el("aside", {class: "flow-details stack", "aria-label": "节点详情"});
     const count = el("span", {class: "flow-step-count", role: "status"});
     const allButton = button("看完整链路", () => { mode = "all"; refresh(); });
     const runButton = button("看本次执行", () => { mode = "run"; refresh(); }, {disabled: !trace});
     const previous = button("◀ 上一步", () => move(-1));
     const next = button("下一步 ▶", () => move(1));
+    const zoomLabel = button("100%", () => applyZoom(1, true), {class: "flow-zoom-readout", title: "恢复 100%"});
+    const zoomOut = button("−", () => applyZoom(zoom - 0.1, true), {"aria-label": "缩小链路图", title: "缩小"});
+    const zoomIn = button("+", () => applyZoom(zoom + 0.1, true), {"aria-label": "放大链路图", title: "放大"});
+    const zoomFit = button("适配一屏", () => fitCanvas(true), {title: "按画布宽度自动缩放"});
     const full = button("⛶ 全屏展示", () => setFullscreen(!shell.classList.contains("is-fullscreen")),
       {"aria-pressed": "false"});
+    const hasDraft = Boolean(data?.legacy);
+    const tabFlowBtn = button("分步链路", () => switchTab("flow"), {role: "tab", "aria-selected": "true"});
+    const tabDraftBtn = hasDraft ? button("本次查询底稿", () => switchTab("draft"), {role: "tab", "aria-selected": "false"}) : null;
     const differentVersion = trace && trace.definition_version !==
       (data.current_definition_version ?? definition.definition_version ?? definition.version);
     const legend = el("div", {class: "flow-legend"}, Object.entries(edgeLabels).map(([style, label]) =>
       el("span", {}, el("i", {class: style, "aria-hidden": "true"}), label)));
+    const flowControls = el("div", {class: "flow-toolbar flow-subbar"},
+      el("div", {class: "flow-modes", role: "group", "aria-label": "链路查看模式"}, allButton, runButton),
+      el("div", {class: "flow-stepper", role: "group", "aria-label": "执行步骤"}, previous, count, next),
+      el("div", {class: "flow-zoom-bar", role: "group", "aria-label": "缩放控制"}, zoomOut, zoomLabel, zoomIn, zoomFit));
+    const workspace = el("div", {class: "flow-workspace"},
+      el("div", {class: "flow-graph-pane stack"}, scrollBox, legend),
+      detail);
+    const draftPane = hasDraft ? el("div", {class: "flow-draft-pane", hidden: true},
+      window.TraceInspector.draftSummaryView(data.legacy)) : null;
     const shell = el("section", {class: "card flow-shell stack", "aria-label": "执行链路图"},
       el("div", {class: "flow-toolbar flow-controls"},
-        el("h3", {}, "执行链路图"),
+        el("h3", {}, "执行链路与查询底稿"),
         badge(`版本 ${definition.definition_version ?? definition.version}`),
-        el("div", {class: "flow-modes", role: "group", "aria-label": "链路查看模式"}, allButton, runButton),
-        el("div", {class: "flow-stepper", role: "group", "aria-label": "执行步骤"}, previous, count, next),
+        hasDraft ? el("div", {class: "flow-modes flow-top-tabs", role: "tablist", "aria-label": "视图切换"},
+          tabFlowBtn, tabDraftBtn) : null,
         full),
       trace?.incomplete ? el("p", {class: "notice warn", role: "status"},
         "本次链路记录不完整（相邻步骤存在未登记跳转，不自动补线）") : null,
       differentVersion ? el("p", {class: "notice warn"}, "该记录生成后程序链路已更新") : null,
       trace?.truncated ? el("p", {class: "notice warn"}, trace.truncation_notice || "链路摘要已截断") : null,
-      el("div", {class: "flow-scroll"}, canvas),
-      legend, detail,
-      data?.legacy ? fold("完整清单 / 工具调用 / 最终 SQL 速览",
-        window.TraceInspector.render(data.legacy, {showResults: false})) : null);
+      flowControls,
+      workspace,
+      draftPane);
+
+    function switchTab(nextTab) {
+      activeTab = nextTab;
+      const isFlow = activeTab === "flow";
+      tabFlowBtn.setAttribute("aria-selected", String(isFlow));
+      if (tabDraftBtn) tabDraftBtn.setAttribute("aria-selected", String(!isFlow));
+      flowControls.hidden = !isFlow;
+      workspace.hidden = !isFlow;
+      if (draftPane) draftPane.hidden = isFlow;
+      if (isFlow) requestAnimationFrame(() => { syncZoomStage(); paintWires(); });
+    }
+
+    function syncZoomStage() {
+      const baseW = canvas.offsetWidth || 1010;
+      const baseH = canvas.offsetHeight || 520;
+      canvas.style.transform = `scale(${zoom})`;
+      zoomStage.style.width = `${Math.ceil(baseW * zoom)}px`;
+      zoomStage.style.height = `${Math.ceil(baseH * zoom)}px`;
+      zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
+      zoomOut.disabled = zoom <= 0.56;
+      zoomIn.disabled = zoom >= 1.29;
+    }
+
+    function applyZoom(nextZoom, manual = false) {
+      if (manual) userZoomed = true;
+      zoom = Math.max(0.55, Math.min(1.3, Math.round(nextZoom * 100) / 100));
+      syncZoomStage();
+      requestAnimationFrame(paintWires);
+    }
+
+    function fitCanvas(manual = false) {
+      if (!scrollBox.clientWidth || !canvas.offsetWidth) return;
+      const available = Math.max(320, scrollBox.clientWidth - 12);
+      const target = Math.max(0.58, Math.min(1, available / canvas.offsetWidth));
+      applyZoom(target, manual);
+      scrollBox.scrollLeft = 0;
+    }
+
+    // 仅在按住 Ctrl/⌘（含触控板双指捏合）时缩放，普通滚轮/双指滑动留给画布自然滚动。
+    scrollBox.addEventListener("wheel", event => {
+      if (!event.ctrlKey && !event.metaKey) return;
+      event.preventDefault();
+      applyZoom(zoom + (event.deltaY < 0 ? 0.08 : -0.08), true);
+    }, {passive: false});
 
     function choose(nodeId, step, focus = false) {
       selected = nodeId;
@@ -503,20 +651,36 @@ window.ExecutionFlow = (() => {
         "未记录已登记的后续去向";
       const section = (title, body, className = "") => el("section", {class: `flow-detail-tile ${className}`},
         el("h4", {}, title), body);
-      detail.append(el("div", {class: "flow-toolbar flow-detail-head"},
-        el("h3", {}, node.name), badge(`由${node.actor}完成`, `flow-actor ${actor}`), run ? badge(...state) : null,
+      const hasInput = list(step?.input_summary).length > 0;
+      const hasOutput = list(step?.output_summary).length > 0;
+      const inputFallback = node.input ? `未单独记录输入摘要（本环节默认接收：${node.input}）` : "未记录输入摘要";
+      const outputFallback = node.output ? `未单独记录输出摘要（本环节默认产出：${node.output}）` : "未记录本次输出";
+      const guideBlock = el("details", {class: "flow-module-guide"},
+        el("summary", {}, "本环节说明（模块职责与规则）"),
+        el("div", {class: "stack"},
+          el("p", {}, node.guide || node.purpose || "此节点暂无说明"),
+          pairs([
+            ["设计输入", node.input],
+            ["设计输出", node.output],
+            ["流转与预算规则", node.rule]
+          ])));
+      detail.append(...[
+        el("div", {class: "flow-toolbar flow-detail-head"},
+          el("h3", {}, node.name),
+          badge(`由${node.actor}完成`, `flow-actor ${actor}`),
+          run ? badge(...state) : null,
+          step?.elapsed_ms != null ? badge(ms(step.elapsed_ms), "neutral") : null),
         run && visits.length > 1 ? el("div", {class: "flow-modes", role: "group", "aria-label": "访问次数"},
           visits.map((entry, i) => button(`第 ${entry.visit ?? i + 1} 次`, () => {
             choose(node.id, entry);
             detail.querySelector(".flow-modes [aria-pressed=true]")?.focus({preventScroll: true});
-          }, {"aria-pressed": entry === step}))) : null, tech),
-        el("div", {class: "flow-detail-grid"},
-          section("这一步做什么", legibleLines(node.purpose, "此节点暂无说明")),
-          section("本次输入", step ? legibleLines(step.input_summary, "未记录输入摘要") :
-            run ? el("div", {}, el("strong", {}, "为什么没走到"), el("p", {}, notVisited(node))) :
-              legibleLines(node.input, "此节点暂无输入说明")),
-          section("本次输出", legibleLines(step ? step.output_summary : run ? null : node.output,
-            run ? "未记录本次输出" : "此节点暂无输出说明")),
+          }, {"aria-pressed": entry === step}))) : null,
+        el("div", {class: "flow-detail-stack stack"},
+          run && !step ? section("为什么没走到", el("p", {}, notVisited(node))) : null,
+          (!run || step) ? section("本次输入", step ? (hasInput ? legibleLines(step.input_summary, inputFallback) : empty(inputFallback)) :
+            legibleLines(node.input, "此节点暂无输入说明")) : null,
+          (!run || step) ? section("本次输出", step ? (hasOutput ? legibleLines(step.output_summary, outputFallback) : empty(outputFallback)) :
+            legibleLines(node.output, "此节点暂无输出说明")) : null,
           section("本次怎么判断的", step ? el("div", {class: "stack"},
             checks.length ? el("ul", {class: "flow-checks"}, checks.map(check => {
               const status = check?.passed === true ? ["✓", "通过", "good"] :
@@ -524,11 +688,13 @@ window.ExecutionFlow = (() => {
               return el("li", {}, badge(`${status[0]} ${status[1]}`, status[2]),
                 el("div", {}, el("strong", {}, check?.rule ?? show(check)),
                   check?.actual != null ? el("p", {}, show(check.actual)) : null));
-            })) : empty("未记录核对项"),
+            })) : empty("本环节未触发额外核对项"),
             el("p", {}, el("strong", {}, "接下来"), " · ", nextText)) :
             empty(run ? "这一步未执行" : "运行问数后可查看实际核对结果")),
-          section("判断规则", legibleLines(node.rule, "此节点暂无判断规则"), "wide")),
-        outlet);
+          guideBlock,
+          el("div", {class: "actions"}, tech)),
+        outlet
+      ].filter(Boolean));
       if (technical && step) showTechnical(outlet, step);
       else outlet.hidden = true;
     }
@@ -579,12 +745,20 @@ window.ExecutionFlow = (() => {
     for (const node of definition.nodes) if (!cards.has(node.id)) canvas.querySelector(".flow-stage-3").append(nodeCard(node));
 
     function paintWires() {
-      if (!canvas.isConnected || !canvas.clientWidth) return;
+      if (!canvas.isConnected || !canvas.clientWidth || activeTab !== "flow") return;
+      const scale = zoom || 1;
       const rect = canvas.getBoundingClientRect();
+      const width = canvas.offsetWidth || rect.width / scale;
+      const height = canvas.offsetHeight || rect.height / scale;
       const boxes = new Map([...cards].map(([key, card]) => {
         const box = card.getBoundingClientRect();
-        return [key, {left: box.left - rect.left, right: box.right - rect.left,
-          top: box.top - rect.top, bottom: box.bottom - rect.top, y: (box.top + box.bottom) / 2 - rect.top}];
+        return [key, {
+          left: (box.left - rect.left) / scale,
+          right: (box.right - rect.left) / scale,
+          top: (box.top - rect.top) / scale,
+          bottom: (box.bottom - rect.top) / scale,
+          y: ((box.top + box.bottom) / 2 - rect.top) / scale
+        }];
       }));
       const obstacles = [...boxes.values()];
       paths.replaceChildren();
@@ -592,7 +766,7 @@ window.ExecutionFlow = (() => {
       for (const [i, edge] of definition.edges.entries()) {
         const from = boxes.get(edge.from), to = boxes.get(edge.to);
         if (!from || !to) continue;
-        const points = wireRoute(from, to, obstacles, rect.width, rect.height, i);
+        const points = wireRoute(from, to, obstacles, width, height, i);
         if (!points) continue;
         const path = svgElement("path", {d: roundedPath(points), "data-edge-id": edge.id});
         const title = svgElement("title");
@@ -674,7 +848,10 @@ window.ExecutionFlow = (() => {
       full.textContent = active ? "✕ 退出全屏" : "⛶ 全屏展示";
       full.setAttribute("aria-pressed", String(active));
       document.body.classList.toggle("flow-fullscreen-open", active);
-      requestAnimationFrame(paintWires);
+      requestAnimationFrame(() => {
+        if (!userZoomed) fitCanvas(false);
+        else { syncZoomStage(); paintWires(); }
+      });
     }
 
     shell.addEventListener("keydown", event => {
@@ -694,14 +871,27 @@ window.ExecutionFlow = (() => {
       }
     });
     // 容器替换或关闭画布时断开尺寸监听。
-    const observer = new ResizeObserver(paintWires);
+    const observer = new ResizeObserver(() => {
+      if (activeTab !== "flow") return;
+      if (!userZoomed && scrollBox.clientWidth > 0 && canvas.offsetWidth > scrollBox.clientWidth) {
+        fitCanvas(false);
+      } else {
+        syncZoomStage();
+        paintWires();
+      }
+    });
     observer.observe(canvas);
+    observer.observe(scrollBox);
     for (const card of cards.values()) observer.observe(card);
     shell.disposeFlow = () => {
       exitFullscreen();
       observer.disconnect();
     };
     refresh();
+    requestAnimationFrame(() => {
+      if (!userZoomed && scrollBox.clientWidth > 0 && canvas.offsetWidth > scrollBox.clientWidth) fitCanvas(false);
+      else { syncZoomStage(); paintWires(); }
+    });
     return shell;
   }
 

@@ -320,7 +320,7 @@ def run_tool_loop(
         nonlocal verify_step
         if recorder:
             recorder.finish_step(verify_step, exit_edge="verify_to_review", output_summary="部分条件需要语义复核")
-            review_step = recorder.start_step("review")
+            review_step = recorder.start_step("review", input_summary=f"待复核条件项：{len(evidence)} 类")
         review_messages = [
             {"role": "system", "content": (
                 "按未确认条件的零起始顺序返回 JSON 对象。filters 每项含 index 和实际筛选的 field（表.字段）。"
@@ -341,7 +341,7 @@ def run_tool_loop(
             if recorder:
                 recorder.finish_step(review_step, llm_call_count=1, exit_edge="review_to_verify",
                                      prompt=review_messages, model_reply=response, output_summary="合并语义复核结论")
-                verify_step = recorder.start_step("verify")
+                verify_step = recorder.start_step("verify", input_summary="合并语义复核结果后继续完成交付前核对")
 
     submission = None
 
@@ -388,7 +388,7 @@ def run_tool_loop(
         execution = None
         if recorder:
             recorder.link(recorder.last_seq(), "submit")
-            sql_step = recorder.start_step("submit", raw_input={"sql": sql})
+            sql_step = recorder.start_step("submit", input_summary="模型提交的只读 SQL", raw_input={"sql": sql})
         try:
             execution = execution_db.execute_readonly(sql, context=toolbox._query_context())
         except SQLExecutionError as error:
@@ -401,7 +401,7 @@ def run_tool_loop(
             if recorder:
                 recorder.finish_step(sql_step, exit_edge="submit_to_verify", raw_output=execution,
                                      output_summary=f"SQL 已执行，返回 {len(execution['rows'])} 行")
-                verify_step = recorder.start_step("verify")
+                verify_step = recorder.start_step("verify", input_summary=f"核对模型 SQL 与返回结果（{len(execution['rows'])} 行）")
             reviewer = review if not semantic_review_used and budget.available() else None
             verification = verify(sql, execution, execution_db, reviewer)
             if recorder:
@@ -424,7 +424,7 @@ def run_tool_loop(
         if main_steps == 0 and not eval_mode and verified_qa_store is not None:
             if recorder:
                 recorder.link(recorder.last_seq(), "vqa")
-                reference_step = recorder.start_step("vqa")
+                reference_step = recorder.start_step("vqa", input_summary=f"按当前目录检索相似已验证问答：{question}")
             examples = verified_qa_store.retrieve_similar_examples(question, catalog, eval_mode=False, top_k=2)
             verified_qa_references = [{key: example.get(key) for key in (
                 "qa_id", "trace_id", "question", "sql", "catalog_revision", "score",
@@ -450,7 +450,7 @@ def run_tool_loop(
             main_steps += 1
         if recorder:
             recorder.link(recorder.last_seq(), "decide")
-            decision_step = recorder.start_step("decide")
+            decision_step = recorder.start_step("decide", input_summary=f"第 {main_steps} 轮决策（累计调用工具 {tool_calls_total} 次）" if not reviewing else f"核对退回第 {retries} 次修正")
             request_messages = list(messages)
         response = None
         try:
@@ -487,8 +487,9 @@ def run_tool_loop(
         ordered = [*probes, *([final_call] if final_call else [])]
         tool_step, offset = None, len(toolbox.tool_trace)
         if probes and recorder:
-            recorder.finish_step(decision_step, exit_edge="decide_to_tool")
-            tool_step = recorder.start_step("tool")
+            probe_names = "、".join(dict.fromkeys(call["function"]["name"] for call in probes))
+            recorder.finish_step(decision_step, exit_edge="decide_to_tool", output_summary=f"决定调用工具：{probe_names}")
+            tool_step = recorder.start_step("tool", input_summary=f"执行 {len(probes)} 个工具：{probe_names}")
         for index, call in enumerate(ordered, 1):
             if call is final_call and tool_step is not None:
                 recorder.finish_step(tool_step, output_summary="本轮工具执行完毕", raw_output=toolbox.tool_trace[offset:])
@@ -560,7 +561,7 @@ def run_tool_loop(
         if verification is None:
             if recorder:
                 recorder.link(recorder.last_seq(), "verify")
-                verify_step = recorder.start_step("verify", raw_input={"sql": runnable_sql})
+                verify_step = recorder.start_step("verify", input_summary="核对最后一次可运行的试跑 SQL 与结果", raw_input={"sql": runnable_sql})
             verification = verify(runnable_sql, runnable_result, execution_db)
             if recorder:
                 recorder.finish_step(verify_step, output_summary="已核对可用试跑",

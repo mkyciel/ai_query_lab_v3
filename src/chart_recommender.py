@@ -176,10 +176,10 @@ def build_caliber_card(checklist, used_tables, catalog, *, as_of) -> dict | None
             metrics.append({
                 "metric_id": metric_id,
                 "name": metric.get("name"),
+                **({"domain": metric["domain"]} if metric.get("domain") else {}),
                 "business_definition": metric.get("business_definition"),
                 "calculation_notes": metric.get("calculation_notes"),
                 "unit": metric.get("unit"),
-                "department_owner": metric.get("department_owner"),
             })
     names = list(dict.fromkeys(used_tables or ()))
     dates = catalog.get_table_max_dates(as_of=as_of) if names else {}

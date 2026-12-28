@@ -886,4 +886,81 @@ class CatalogStore:
 
 
 
+    def metric_conflict_groups(self, scope=None) -> dict:
+        """按指标共享别名自动推导口径冲突分组（同时兼容旧目录显式分组）。"""
+        self.reload_if_changed()
+        metrics = self.list_metrics(scope=scope)
+        return shared_alias_conflict_groups(metrics, legacy_groups=self._data["metrics"].get("conflict_groups"))
+
+    def metric_conflict_group(self, metric_id: str, scope=None) -> str | None:
+        groups = self.metric_conflict_groups(scope=scope)
+        for group_id, info in groups.items():
+            if metric_id in info["metric_ids"]:
+                return group_id
+        return None
+
+
+def shared_alias_conflict_groups(metrics, *, legacy_groups=None) -> dict:
+    """根据共享别名自动识别口径冲突组。同一批指标共享多个别名时合并为同一组。"""
+    active = [item for item in metrics if item.get("status", "active") not in {"deprecated", "hidden"}]
+    by_id = {item["metric_id"]: item for item in active if item.get("metric_id")}
+    alias_members = defaultdict(list)
+    alias_display = {}
+    for item in active:
+        mid = item.get("metric_id")
+        if not mid:
+            continue
+        for raw in (item.get("name"), *(item.get("aliases") or ())):
+            norm = _text(raw or "")
+            if not norm:
+                continue
+            alias_display.setdefault(norm, str(raw).strip())
+            if mid not in alias_members[norm]:
+                alias_members[norm].append(mid)
+
+    by_member_set = defaultdict(list)
+    for norm, members in alias_members.items():
+        if len(members) >= 2:
+            by_member_set[tuple(sorted(members))].append(alias_display[norm])
+
+    groups = {}
+    for member_tuple, shared_terms in sorted(by_member_set.items()):
+        group_id = "alias:" + "|".join(member_tuple)
+        ordered_terms = list(dict.fromkeys(shared_terms))
+        groups[group_id] = {
+            "id": group_id,
+            "metric_ids": list(member_tuple),
+            "shared_aliases": ordered_terms,
+            "triggers": ordered_terms,
+            "description": f"共享别名「{' / '.join(ordered_terms)}」的不同统计口径",
+        }
+
+    # 兼容仅含显式 conflict_group 的临时测试目录。
+    if legacy_groups:
+        legacy_members = defaultdict(list)
+        for item in active:
+            gid = item.get("conflict_group")
+            if gid and gid in legacy_groups:
+                legacy_members[gid].append(item["metric_id"])
+        for gid, members in legacy_members.items():
+            if len(members) < 2:
+                continue
+            member_tuple = tuple(sorted(members))
+            if any(set(info["metric_ids"]) == set(member_tuple) for info in groups.values()):
+                continue
+            raw_entry = legacy_groups.get(gid)
+            triggers = list(raw_entry.get("triggers", ())) if isinstance(raw_entry, dict) else []
+            if isinstance(raw_entry, dict) and raw_entry.get("ambiguous_triggers"):
+                triggers.extend(raw_entry["ambiguous_triggers"])
+            desc = (raw_entry.get("description") if isinstance(raw_entry, dict) else str(raw_entry or gid)) or gid
+            groups[gid] = {
+                "id": gid,
+                "metric_ids": list(member_tuple),
+                "shared_aliases": triggers,
+                "triggers": triggers,
+                "description": desc,
+            }
+    return groups
+
+
 _METRIC_TEXT_LABELS = {"name": "名称", "aliases": "别名", "business_definition": "业务定义"}

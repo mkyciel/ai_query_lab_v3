@@ -115,15 +115,16 @@ class Wave0StabilityTests(unittest.TestCase):
         self.assertEqual(len(self.catalog.list_metrics(scope="phase1")), 69)
         checked, failures = 0, []
         for card in cards:
-            snapshot = (card["answer_type"].startswith("snapshot") or card.get("snapshot_config")
-                        or (card.get("linked_dimensions") or {}).get("historical_snapshot"))
+            snapshot = (card["answer_type"].startswith("snapshot")
+                        or card["metric_id"] == "risk_open_principal_amt"
+                        or ":as_of" in (card.get("custom_sql") or ""))
             prefix = "现在" if snapshot else "2026年上半年"
             for name in (card["name"], *card.get("aliases", ())):
                 for phrase in variants(name):
                     checked += 1
                     route = self.route(f"{prefix}{phrase}是多少？", metrics=[metric(card["metric_id"], phrase)])
                     checklist = route["checklist"]
-                    if card.get("conflict_group"):
+                    if self.catalog.metric_conflict_group(card["metric_id"]):
                         continue
                     selection = [item["metric_id"] for item in checklist["metrics"]]
                     dates = [item.get("time_event") for item in checklist["time_conditions"]]

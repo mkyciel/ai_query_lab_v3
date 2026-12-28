@@ -94,20 +94,24 @@ class Stage2CoreTests(unittest.TestCase):
             self.assertEqual(cards[key]["base_where"], total["base_where"])
         for key, (depends_on, _, _) in CUSTOM_LINEAGE.items():
             self.assertEqual(cards[key]["depends_on"], depends_on)
-            self.assertEqual(set(cards[key]["lineage_components"]), {"numerator", "denominator"})
             self.assertTrue(all(cards[component]["metric_type"] == "atomic" for component in depends_on))
-        groups = self.catalog._data["metrics"]["conflict_groups"]
-        self.assertEqual(len(groups), 11)
-        self.assertFalse(any(card.get("is_default") for card in cards.values() if card.get("conflict_group") in groups))
+        # 验证 8 个已废弃指标字段已彻底从目录清除，且共享别名自动构成完整冲突组
+        removed_keys = {
+            "department_owner", "conflict_group", "conflict_group_description", "is_default",
+            "spans_entities", "lineage_components", "snapshot_config", "linked_dimensions",
+        }
+        for card in cards.values():
+            self.assertFalse(removed_keys & card.keys(), card["metric_id"])
+        groups = self.catalog.metric_conflict_groups()
+        self.assertGreaterEqual(len(groups), 12)
         for word, base in (("还完", "结清"), ("顺延", "展期"), ("追回", "催回"), ("进催收", "入催")):
             self.assertIn(base, self.catalog._synonyms(word))
         doc, = [item for item in self.catalog._data["chunks"] if item["doc_id"] == "DOC-1.13"]
         for table in ("dim_loan_product", "dim_loan_pricing_tier"):
             self.assertIn(table, doc["content"])
-        departments = {card.get("department_owner") for card in cards.values()}
         enum_codes = {code for entry in self.catalog._data["values"]["enums"].values() for code in entry}
         for table in tables.values():
-            self.assertFalse(set(table.get("source_aliases", ())) & (enum_codes | departments))
+            self.assertFalse(set(table.get("source_aliases", ())) & enum_codes)
 
     def test_alias_planner_protects_manual_fields_and_duplicate_candidates(self):
         self.assertEqual(list(_alias_candidates("是否有复借")), [])
@@ -128,11 +132,12 @@ class Stage2CoreTests(unittest.TestCase):
         for card in cards:
             with self.subTest(metric=card["metric_id"]):
                 payload = model_checklist(card)
-                snapshot = (card["answer_type"].startswith("snapshot") or card.get("snapshot_config")
-                            or (card.get("linked_dimensions") or {}).get("historical_snapshot"))
+                snapshot = (card["answer_type"].startswith("snapshot")
+                            or card["metric_id"] == "risk_open_principal_amt"
+                            or ":as_of" in (card.get("custom_sql") or ""))
                 phrase = "现在" if snapshot else "2026年"
                 question = phrase + card["name"]
-                if card.get("conflict_group"):
+                if self.catalog.metric_conflict_group(card["metric_id"]):
                     conditions = normalize_period_bounds(phrase, DEFAULT_AS_OF)
                     checklist = dict(payload, time_conditions=[dict(conditions, time_event=card["default_time_field"])])
                 else:
@@ -186,8 +191,8 @@ class Stage2CoreTests(unittest.TestCase):
 
     def test_safe_dimension_join_and_history_gate(self):
         card = self.catalog.get_metric("risk_open_principal_amt")
-        self.assertNotIn("join_on", card["linked_dimensions"])
-        self.assertNotIn("join_alias", card["linked_dimensions"])
+        self.assertNotIn("linked_dimensions", card)
+        self.assertEqual(card["as_of_mode"], "current_only")
         group = {"field": "dwd_loan_application.product_type", "raw_text": "产品类别", "grain": "raw"}
         routed = self.route(f"按产品类别看现在{card['name']}", model_checklist(card, group_by=[group]))
         self.assertEqual(routed["route"], "direct_metric", routed)

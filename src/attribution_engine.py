@@ -48,7 +48,7 @@ _NUMBER_UNIT = re.compile(r"(?:个百分点|百分比|季度|倍|成|件|次|户
 _PROSE_REFERENCE = re.compile(
     r"(?:唯一|单一|同一|逐一|任一|其中一|另外一|其余[一二两三四五六七八九]|[这那某][一二两三四五])[项个类条种]?"
     r"|(?<![A-Za-z0-9_])[A-Za-z0-9_]+\s*一项"
-    r"|[一二两三四五]个?(?:维度|大区|渠道|产品|环节|方向|方面|分组|类别|客群|阶段|层级|指标|因素|部分)"
+    r"|[一二两三四五][个项条类种处]?(?:维度|大区|渠道|产品|环节|方向|方面|分组|类别|客群|阶段|层级|指标|因素|部分|结构线索|线索|切面|比率|原因|结论|路径|特征)"
 )
 _STATISTICAL_UNIT = re.compile(r"笔|元|人|户|件|次|%|％|百分点|倍|成|万|千|百|亿")
 _QUANTITY_CONTEXT = re.compile(
@@ -71,7 +71,7 @@ _CAUSE_LINK = re.compile(
     rf"(?P<after>由于|因为|系因|源于|归因(?:于|为)|归咎于|(?:{_CAUSE_NOUN})(?:是|为|在于|来自)|受|due\s+to|caused\s+by|because)"
     rf"|导致|造成|引起|引发|带来|所致|驱动|使得|致使|是[^，。；]{{0,8}}(?:{_CAUSE_NOUN})|(?:的)?影响", re.I)
 _PENDING = re.compile(
-    r"是否|(?:未经|尚未|并未|未能|无法|不能|难以|不作|未作|不做|不对|没有)[^，。；]{0,20}"
+    r"是否|(?:未经|尚未|并未|未能|无法|不能|难以|不作|未作|不做|未做|不对|未对|没有)[^，。；]{0,24}"
     r"(?:证实|验证|判断|确认|归因|推断|认定|核实|支持|覆盖|说明|取证|区分)"
     r"|(?<![无不])(?:需|待|须)[^，。；]{0,12}(?:核实|确认|验证|取证|排查)|不在[^，。；]{0,10}范围"
 )
@@ -630,9 +630,13 @@ def _ratio_parts(node):
     raise ValueError("该复合指标未提供可用于双效应分解的分子与分母")
 
 
+def _has_as_of_param(metric):
+    return metric.get("compose_mode") == "custom_sql" and ":as_of" in (metric.get("custom_sql") or "")
+
+
 def _metric_query_parts(metric, metrics, kind, source_time):
     sources = _metric_sources(metric, metrics)
-    if metric.get("snapshot_config") or not (metric.get("default_time_field") or source_time):
+    if _has_as_of_param(metric) or not (metric.get("default_time_field") or source_time):
         raise ValueError("当前快照口径不足以还原两个历史期间，请在目录登记可比较的期间口径")
     if len(sources) != 1:
         raise ValueError("指标缺少可安全分组的唯一数据来源，请在目录登记共同的归因粒度")
@@ -667,7 +671,7 @@ def _metric_query_parts(metric, metrics, kind, source_time):
             if _metric_sources(component, metrics) != [source] or component.get("metric_type") == "composite":
                 raise ValueError("复合分项须为相同数据来源上的可直接聚合指标")
             time_field = component.get("default_time_field") or source_time
-            if component.get("snapshot_config") or not time_field:
+            if _has_as_of_param(component) or not time_field:
                 raise ValueError("复合分项缺少可比较的历史期间口径")
             # 复合指标登记的时间字段定义共同观察队列，与直算一致。
             if not metric.get("default_time_field"):
@@ -1296,6 +1300,9 @@ def _has_unbound_number(text, *, allowed_literals=(), periods=()):
         right = r"(?![A-Za-z0-9])" if literal[-1].isascii() else ""
         normalized = re.sub(left + re.escape(literal) + right, "", normalized)
     normalized = re.sub(r"百分比|百分数|十分(?=明显|有限|困难|重要)", "", normalized)
+    for phrase in ("单一", "唯一", "统一", "一致", "一起", "一并", "一般", "一直", "进一步",
+                   "两项", "三项", "两者", "三者", "两期"):
+        normalized = normalized.replace(phrase, "")
     if any(character.isnumeric() for character in normalized if not _HAN_NUMBER.fullmatch(character)):
         return True
     for match in _HAN_NUMBER.finditer(normalized):

@@ -298,7 +298,7 @@ class FlowCoverageTests(unittest.TestCase):
         self.assertEqual(success["status"], "answered")
         self.assertIn(str(success["attribution_report"]["variance_tables"][0]["total"]["delta"]),
                       success["attribution_report"]["summary"])
-        run("归因耗尽退回预算", _ATTR_QUESTION, _ATTR, invalid, invalid)
+        run("归因耗尽退回预算", _ATTR_QUESTION, _ATTR, invalid, invalid, invalid)
         exhausted = run("归因耗尽循环预算", _ATTR_QUESTION, _ATTR, *([_response()] * 8))
         self.assertEqual(sum(step["node_id"] == "attr_decide" for step in exhausted["flow_trace"]["steps"]), 8)
         run("归因算表占用预算", _ATTR_QUESTION, _ATTR,
@@ -882,7 +882,7 @@ class AttributionAndDeliveryRegressionTests(unittest.TestCase):
                 )
                 self.assertAlmostEqual(table["total"]["target_value"], comparator["rows"][0][0])
         with patch.object(attribution_engine, "_metric_index", return_value={
-            **metrics, variant: {**card, "snapshot_config": {"as_of": True}},
+            **metrics, variant: {**card, "compose_mode": "custom_sql", "custom_sql": "SELECT COUNT(*) FROM dwd_loan_application WHERE apply_time <= :as_of"},
         }):
             for identifier in (variant, ratio):
                 with self.assertRaisesRegex(ValueError, "历史期间|历史口径"):

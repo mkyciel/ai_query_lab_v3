@@ -348,6 +348,12 @@ def _cross_table_scalar(metric, catalog, conditions, observed):
     return "SELECT " + _FORMULA_REF.sub(lambda match: aggregates[match[1]], formula) + " AS val"
 
 
+def _supports_historical_as_of(metric):
+    return (metric.get("as_of_mode") == "point_in_time"
+            and metric.get("compose_mode") == "custom_sql"
+            and ":as_of" in (metric.get("custom_sql") or ""))
+
+
 class _MetricQuery:
     def __init__(self, catalog, metric, as_of):
         self.catalog = catalog
@@ -358,32 +364,10 @@ class _MetricQuery:
         self.extra_where = []
         self.population = None
         self.default_table = metric.get("source_table")
-        self.linked = metric.get("linked_dimensions") or {}
-        self.snapshot = metric.get("snapshot_config") or {}
 
     def build_measure(self):
         metric = self.metric
-        if self.snapshot:
-            config = self.snapshot
-            self.from_sql = config["from_sql"]
-            where = [*_terms(config.get("base_where")), config["maturity_expr"]]
-            measure = config["measure_expr"]
-            if self.as_of != self.current_as_of:
-                replacement = config.get("historical_replacements") or {}
-                due = config.get("historical_due_expr")
-                if not replacement or not due:
-                    raise DirectCompilationError("指标快照缺少历史观测日口径")
-                def replace(node):
-                    if isinstance(node, exp.Column):
-                        key = ".".join(part.name for part in node.parts)
-                        if key in replacement:
-                            return _parse(replacement[key].replace("{due}", due))
-                    return node
-
-                measure = _parse(measure).transform(replace).sql(dialect="sqlite")
-                where = [_parse(term).transform(replace).sql(dialect="sqlite") for term in where]
-            self.extra_where.extend(where)
-        elif metric["metric_type"] == "atomic":
+        if metric["metric_type"] == "atomic":
             self.from_sql = sql_identifier(self.default_table)
             self.extra_where.extend(_terms(metric.get("base_where")))
             measure = _aggregate(metric)
@@ -459,10 +443,7 @@ class _MetricQuery:
 
     def link_dimensions(self, fields, measure, snapshot_requested):
         original_sources = self.sources
-        historical = self.linked.get("historical_snapshot") if self.as_of != self.current_as_of and snapshot_requested else None
         targets = dict.fromkeys(field.split(".", 1)[0] for field in fields if field and "." in field)
-        if historical:
-            targets[self.linked["join_table"]] = None
         for target in targets:
             if target in self.sources:
                 continue
@@ -473,15 +454,8 @@ class _MetricQuery:
                 if edge["to_table"] in self.sources:
                     continue
                 left, = self.sources[edge["from_table"]]
-                alias = self.linked.get("join_alias") if historical and edge["to_table"] == target else None
-                self.from_sql += _join_clause(edge, left, alias or edge["to_table"])
+                self.from_sql += _join_clause(edge, left, edge["to_table"])
                 self._load_sources()
-        if historical:
-            if (historical.get("expected_measure_expr", self.metric.get("measure_expr")) != self.metric.get("measure_expr")
-                    or historical.get("require_empty_base_where") and self.extra_where):
-                raise DirectCompilationError("指标当前口径与历史快照配置不一致")
-            self.extra_where.extend(_terms(historical.get("extra_where")))
-            measure = historical["measure_expr"]
 
         # 新增维表可能有与原聚合列同名的键。保留原 SQL 的归属，避免改变列绑定或导致歧义。
         added = self.sources.keys() - original_sources.keys()
@@ -524,8 +498,8 @@ class _MetricQuery:
                     raise DirectCompilationError("快照观测日与指标登记的时间字段不匹配")
             if self.as_of > self.current_as_of:
                 raise DirectCompilationError("快照观测日晚于当前观测日")
-            if self.as_of < self.current_as_of and not (self.snapshot or self.linked.get("historical_snapshot")):
-                raise DirectCompilationError("该指标没有可用于历史观测日的快照配置")
+            if self.as_of < self.current_as_of and not _supports_historical_as_of(self.metric):
+                raise DirectCompilationError("该指标没有可用于历史观测日的参数化快照口径")
             return time_field
         start, end = _period_bounds(condition, self.as_of)
         column, table, name = self.field(time_field)
@@ -617,9 +591,7 @@ def _compile(checklist, catalog, as_of, scope):
         if metric.get("as_of_mode") == "point_in_time" and request_day < current_day and not normalized:
             historical_days.add(request_day)
             normalized.append({"time_mode": "as_of_snapshot", "as_of": as_of})
-        if historical_days and not (
-            metric.get("snapshot_config") or (metric.get("linked_dimensions") or {}).get("historical_snapshot")
-        ):
+        if historical_days and not _supports_historical_as_of(metric):
             raise DirectCompilationError("该指标没有可用的历史快照配置，历史时点需要转交工具循环")
         if historical_days and any(item.get("time_mode") != "as_of_snapshot" for item in normalized):
             raise DirectCompilationError("历史快照与日期区间并用时需要转交工具循环")
@@ -645,10 +617,7 @@ def _compile(checklist, catalog, as_of, scope):
         raise DirectCompilationError("指定数据来源与指标的默认来源不一致")
     sql = None
     applied, notes, groups = [], [], []
-    linked_snapshot = (metric.get("linked_dimensions") or {}).get("historical_snapshot")
-    if not filters and not dimensions and not metric.get("snapshot_config") and not (
-        linked_snapshot and snapshot_conditions and observed != current_as_of
-    ):
+    if not filters and not dimensions:
         mode = metric.get("compose_mode")
         if mode == "custom_sql":
             sql = _scalar_custom(metric, catalog, conditions, observed)

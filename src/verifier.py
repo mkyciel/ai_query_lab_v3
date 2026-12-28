@@ -1080,7 +1080,7 @@ def _snapshot_requirements(checklist, analysis, result, as_of):
                 result.add("V3", "快照观测日无效或晚于当前观测日。")
                 continue
             if not historical and not any(
-                card.get(key) for key in ("base_where", "snapshot_config", "custom_sql")
+                card.get(key) for key in ("base_where", "custom_sql")
             ) and not card.get("depends_on"):
                 continue
             sample = {"metrics": [metric], "time_conditions": (
@@ -1132,12 +1132,8 @@ def _registered_time_signatures(card, catalog, bindings):
 
     table = (card.get("source_table") or (card.get("default_time_field") or "").rpartition(".")[0]
              or next(iter(card.get("primary_tables") or ()), None))
-    snapshot = card.get("snapshot_config") or {}
     statements = (
         query(sql_identifier(table) if table else None, terms(card.get("base_where"))),
-        query(snapshot.get("from_sql"), [
-            *terms(snapshot.get("base_where")), *terms(snapshot.get("maturity_expr")),
-        ]),
         card.get("custom_sql"),
     )
     allowed = set()
@@ -1370,7 +1366,10 @@ def _check_times(checklist, analysis, result, as_of):
             from_clause = scope.expression.args.get("from_") or scope.expression.args.get("from")
             source = analysis.sources[scope].get(from_clause.this.alias_or_name.casefold()) if from_clause else None
             local_tables = analysis.source_tables(source) if source is not None else set()
-            if (ref[0] in (anchor_tables or local_tables) and ref in known_events - snapshot_fields
+            scope_tables = {table for src in analysis.sources[scope].values() for table in analysis.source_tables(src)}
+            if (ref[0] in (anchor_tables or local_tables or scope_tables) or (ref[0] in scope_tables and any(
+                item.get("as_of") for item in checklist.get("time_conditions") or ()
+            ))) and (ref in known_events - snapshot_fields
                     and sum(ref in refs for _, _, refs in dated_terms) == 1 and _observation_cutoff(
                 analysis, scope, term, ref, as_of, checklist.get("time_conditions") or (),
             )):
@@ -4412,25 +4411,14 @@ def _fixed_metric_requirements(catalog, card, as_of, role="overall", seen=frozen
         return
     source = (card.get("source_table") or (card.get("default_time_field") or "").rpartition(".")[0]
               or next(iter(card.get("primary_tables") or ()), None))
-    snapshot = card.get("snapshot_config") or {}
     statements = []
-    if snapshot and historical:
-        sample = {"metrics": [{"metric_id": identifier}],
-                  "time_conditions": [{"time_mode": "as_of_snapshot", "as_of": as_of}]}
-        statements.append(compile_direct_metric(sample, catalog, as_of=_current_as_of(catalog))["sql"])
-    for from_sql, values in (
-        (sql_identifier(source) if source else None, [card.get("base_where"), card.get("maturity_expr")]),
-        (snapshot.get("from_sql") if not historical else None,
-         [snapshot.get("base_where"), snapshot.get("maturity_expr")]),
-    ):
-        terms = [term for value in values for term in ([value] if isinstance(value, str) else value or ())]
-        if from_sql and terms:
-            statements.append("SELECT 1 FROM " + from_sql + " WHERE " + " AND ".join(f"({term})" for term in terms))
-    if card.get("custom_sql") and not snapshot:
+    terms = [term for value in (card.get("base_where"), card.get("maturity_expr"))
+             for term in ([value] if isinstance(value, str) else value or ())]
+    if source and terms:
+        statements.append("SELECT 1 FROM " + sql_identifier(source) + " WHERE " + " AND ".join(f"({term})" for term in terms))
+    if card.get("custom_sql"):
         statements.append(card["custom_sql"])
-    if snapshot and not historical:
-        statements.append(f'SELECT {snapshot["measure_expr"]} FROM {snapshot["from_sql"]}')
-    elif not snapshot and not card.get("custom_sql") and source and card.get("measure_expr"):
+    elif source and card.get("measure_expr"):
         statements.append(f'SELECT {card["aggregation"].split("_")[0]}({card["measure_expr"]}) FROM {sql_identifier(source)}')
     for sql in statements:
         template = _SQLAnalysis(sqlglot.parse_one(sql, read="sqlite"), catalog)
@@ -4459,11 +4447,11 @@ def _fixed_metric_requirements(catalog, card, as_of, role="overall", seen=frozen
                 predicate = _predicate(term)
                 tables = {table for table, _ in template.refs(origin, term)}
                 if (predicate and predicate[2] and tables and origin not in conditional_roles
-                        and isinstance(template.origin(origin, predicate[0])[1], (exp.Column, exp.Max, exp.Min))):
+                        and isinstance(template.origin(origin, predicate[0])[1], (exp.Column, exp.Max, exp.Min, exp.Sub))):
                     yield (_fixed_signature(template, origin, term, as_of), lane_role if role == "overall" else role, False,
                            tables, term.sql(dialect="sqlite"), card["name"], True)
-    # 自定义 SQL 已明确给出实际取数口径，其 lineage 组件可能只是概念说明。
-    if card.get("custom_sql") or snapshot:
+    # 自定义 SQL 已明确给出实际取数口径，其依赖组件仅作归因拆解血缘。
+    if card.get("custom_sql"):
         return
     component_roles = {card.get("numerator_id"): "numerator", card.get("denominator_id"): "denominator"}
     dependencies = dict.fromkeys([*component_roles, *(card.get("depends_on") or ()),

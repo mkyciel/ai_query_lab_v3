@@ -132,7 +132,7 @@ class ChartRecommenderTests(unittest.TestCase):
     def test_caliber_card_and_catalog_units(self):
         metric = {
             "name": "标准数量", "business_definition": "按唯一记录计数", "calculation_notes": "同日去重",
-            "unit": "笔", "department_owner": "数据团队",
+            "unit": "笔",
         }
         catalog = Mock()
         catalog.get_metric.return_value = metric

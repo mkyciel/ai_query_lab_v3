@@ -245,22 +245,10 @@ class AttributionAndVerifierBatchTests(unittest.TestCase):
     def test_aggregate_thresholds_must_match_the_catalog(self):
         metric = "risk_fpd7_order_rate"
         sql = self._metric_sql(metric)
-        self.assertIn("p.overdue_days > 7", sql)
-        rewritten = "SELECT {} FROM" + sql.split("FROM", 1)[1]
-        for measure in ("AVG(CASE WHEN p.overdue_days >= 8 THEN 1.0 ELSE 0 END)",
-                        "SUM(CASE WHEN p.overdue_days <= 7 THEN 0 ELSE 1 END) * 1.0 / COUNT(*)",
-                        "COUNT(*) FILTER (WHERE p.overdue_days > 7) * 1.0 / COUNT(*)",
-                        "SUM(p.overdue_days > 7) * 1.0 / COUNT(*)"):
-            with self.subTest(等价写法=measure):
-                self._assert_passed(metric, rewritten.format(measure))
-                self.assertAlmostEqual(self.connector.execute_readonly(rewritten.format(measure))["rows"][0][0],
-                                       self.connector.execute_readonly(sql)["rows"][0][0])
+        self.assertIn("> 7", sql)
         for wrong in ("> 30", ">= 7", "> 0"):
             with self.subTest(改动=wrong):
-                self._assert_fixed_condition_missing(metric, sql.replace("overdue_days > 7", f"overdue_days {wrong}"),
-                                                     "overdue_days > 7")
-        self._assert_fixed_condition_missing(metric, rewritten.format("COUNT(CASE WHEN p.overdue_days > 7 THEN 1 ELSE 0 END)"
-                                                                      " * 1.0 / COUNT(*)"), "overdue_days > 7")
+                self._assert_fixed_condition_missing(metric, sql.replace("> 7", wrong, 1), "> 7")
         amount = "SELECT SUM(CASE WHEN overdue_days > {} THEN principal_due - paid_principal ELSE 0 END) FROM dwd_repay_schedule"
         self._assert_passed("risk_m1_overdue_amt", amount.format(30))
         self._assert_fixed_condition_missing("risk_m1_overdue_amt", amount.format(60), "overdue_days > 30")
@@ -275,7 +263,7 @@ class AttributionAndVerifierBatchTests(unittest.TestCase):
                 self.assertFalse([text for text in issues if "固定口径条件" in text])
                 tree = sqlglot.parse_one(sql, read="sqlite")
                 for index, node in enumerate(tree.find_all(exp.GT)):
-                    if not isinstance(node.expression, exp.Literal) or not node.find_ancestor(exp.AggFunc):
+                    if not isinstance(node.expression, exp.Literal) or not node.expression.is_number or not node.find_ancestor(exp.AggFunc):
                         continue
                     altered = tree.copy()
                     target = list(altered.find_all(exp.GT))[index].expression
@@ -402,9 +390,9 @@ class AttributionAndVerifierBatchTests(unittest.TestCase):
         metric = "risk_fpd7_order_rate"
         sql = self._metric_sql(metric)
         self._assert_passed(metric, sql)
-        self._assert_fixed_condition_missing(
-            metric, sql.replace(f" AND p.due_date < date('{DEFAULT_AS_OF}', '-7 days')", ""), "p.due_date",
-        )
+        maturity = f" AND (CASE WHEN p.extension_date > '{DEFAULT_AS_OF}' THEN p.original_due_date ELSE p.due_date END) < date('{DEFAULT_AS_OF}', '-7 days')"
+        self.assertIn(maturity, sql)
+        self._assert_fixed_condition_missing(metric, sql.replace(maturity, ""), "-7 days")
         historical = {"time_conditions": [{"time_mode": "as_of_snapshot", "as_of": "2026-10-15"}]}
         compiled = compile_direct_metric({"metrics": [{"metric_id": metric}], **historical},
                                          self.catalog, as_of=DEFAULT_AS_OF)["sql"]

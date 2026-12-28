@@ -449,7 +449,7 @@ def present_result(query_state: dict, catalog: CatalogStore, *, as_of: str = DEF
     ):
         if recorder:
             recorder.link(recorder.last_seq(), "chart")
-            chart_step = recorder.start_step("chart")
+            chart_step = recorder.start_step("chart", input_summary=f"查数结果 {len(rows)} 行 × {len(columns)} 列（核对标记：{badge or '未标记'}）")
         chart_rows = [] if status == "no_data" else rows
         spec = recommend_chart(checklist, columns, chart_rows, catalog, verification_badge=badge,
                                value_units=dict(zip(columns, (unit for _, unit in meta))))

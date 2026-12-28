@@ -88,14 +88,18 @@ class ToolboxTests(unittest.TestCase):
         self.assert_budget(result, 5000)
 
     def test_metric_detail_and_conflict_group(self):
-        metric = next(item for item in self.catalog.list_metrics() if item.get("conflict_group"))
+        groups = self.catalog.metric_conflict_groups()
+        self.assertTrue(groups)
+        first_group_id, first_group = next(iter(groups.items()))
+        metric = self.catalog.get_metric(first_group["metric_ids"][0])
         result = self.toolbox.get_metric_detail(metric["metric_id"])
         self.assertTrue(result["ok"])
         self.assertEqual(result["metric"]["metric_id"], metric["metric_id"])
-        self.assertEqual(result["conflict_group"]["id"], metric["conflict_group"])
+        self.assertEqual(result["conflict_group"]["id"], first_group_id)
         self.assertTrue(result["conflict_group"]["description"])
+        self.assertTrue(result["conflict_group"]["shared_aliases"])
         self.assertIn("compiled_sql", result)
-        self.assertIn("snapshot_config", result)
+        self.assertNotIn("snapshot_config", result)
         self.assert_budget(result, 2500)
         with patch.object(self.catalog, "get_metric", return_value={**metric, "compiled_sql": "长" * 6000}):
             result = self.toolbox.get_metric_detail(metric["metric_id"])

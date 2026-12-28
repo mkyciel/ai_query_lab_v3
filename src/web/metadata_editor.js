@@ -4,9 +4,10 @@ window.MetadataEditor = (() => {
   const {el, show, badge, empty, table, fold, pairs} = window.WorkbenchUI;
   const prefix = "/api/v3/metadata";
   const menuGroups = [
-    ["常用治理", [["pending", "待审字段"], ["tables", "表与字段"], ["enums", "取值与别名"],
-      ["cleaning", "脏值清洗"], ["metrics", "指标管理"], ["relations", "表关联关系"]]],
-    ["策略与知识", [["handbook", "知识库手册"], ["synonyms", "同义词组"], ["security", "安全与拒答"],
+    ["核心数据资产", [["pending", "待审字段"], ["tables", "表与字段"], ["enums", "取值与别名"],
+      ["cleaning", "脏值清洗"], ["relations", "表关联关系"]]],
+    ["指标与口径", [["metrics", "指标管理"], ["synonyms", "同义词组"]]],
+    ["策略与知识", [["handbook", "知识库手册"], ["security", "安全与拒答"],
       ["intents", "意图与归因指导"], ["quality", "数据质量规则"], ["domains", "业务域与数据周期"]]],
     ["版本与审计", [["revisions", "版本历史与回滚"]]]
   ];
@@ -52,23 +53,21 @@ window.MetadataEditor = (() => {
   ];
   const metricSchema = [
     ["metric_id", "指标编号", "required"], ["name", "指标名称", "required"],
-    ["aliases", "别名", "list"], ["domain", "业务域"], ["department_owner", "归属部门"],
-    ["unit", "单位"], ["answer_type", "答案类型", {scalar_number: "数值", scalar_rate: "比率"}],
-    ["metric_type", "指标类型", {atomic: "原子指标", composite: "复合指标"}],
-    ["is_default", "默认口径", "boolean"], ["conflict_group", "口径冲突分组", "nullable"],
-    ["conflict_group_description", "新冲突分组说明", "optional"], ["business_definition", "业务定义", "long"],
-    ["calculation_notes", "计算备注", "long"], ["default_time_field", "默认时间字段", "nullable"],
+    ["aliases", "常用别名", "list"], ["domain", "业务域"], ["unit", "单位"],
+    ["business_definition", "业务定义", "long"], ["calculation_notes", "计算备注", "long"],
+    ["default_time_field", "默认时间字段", "nullable"],
     ["as_of_mode", "观测日方式", {current_only: "当前口径", point_in_time: "历史时点"}],
-    ["primary_tables", "主表列表", "list"], ["source_table", "聚合源表", "nullable"],
-    ["compose_mode", "复合方式", {"": "普通聚合", ratio: "分子除以分母",
-      formula: "复合公式", custom_sql: "自定义 SQL"}],
-    ["aggregation", "聚合方式", {"": "无", COUNT: "计数", COUNT_DISTINCT: "去重计数",
-      SUM: "求和", AVG: "平均", MIN: "最小值", MAX: "最大值"}],
-    ["measure_expr", "度量表达式", "nullable"], ["base_where", "固定过滤条件（每行一项）", "lines"],
-    ["custom_sql", "自定义只读 SQL", "sql"], ["numerator_id", "分子指标", "nullable"],
-    ["denominator_id", "分母指标", "nullable"], ["formula", "复合公式", "nullable"],
-    ["depends_on", "依赖指标编号", "list"], ["spans_entities", "跨实体计算", "boolean"],
-    ["snapshot_config", "快照配置（JSON）", "json"], ["linked_dimensions", "关联维度（JSON）", "json"]
+    ["metric_type", "指标类型", {atomic: "原子指标", composite: "复合指标"}],
+    ["source_table", "取数源表", "nullable"],
+    ["aggregation", "聚合方式", {SUM: "求和（SUM）", COUNT: "计数（COUNT）",
+      COUNT_DISTINCT: "去重计数（COUNT_DISTINCT）", AVG: "平均（AVG）",
+      MIN: "最小值（MIN）", MAX: "最大值（MAX）"}],
+    ["measure_expr", "度量字段或 SQL 表达式", "nullable"],
+    ["base_where", "固定过滤条件（每行一条 SQL 布尔表达式）", "lines"],
+    ["compose_mode", "复合方式", {ratio: "分子除以分母", formula: "多指标公式", custom_sql: "自定义只读 SQL"}],
+    ["numerator_id", "分子指标", "nullable"], ["denominator_id", "分母指标", "nullable"],
+    ["formula", "多指标公式", "long"], ["custom_sql", "自定义只读 SQL", "sql"],
+    ["depends_on", "依赖指标", "list"]
   ];
   const relationSchema = [
     ["relation_id", "关系编号", "required"], ["label", "业务说明", "required"],
@@ -166,6 +165,12 @@ window.MetadataEditor = (() => {
     let enumField = "";
     let loadSequence = 0;
     let showTableEditor = false;
+    let metricSearch = "";
+    let metricDomainFilter = "";
+    let metricTypeFilter = "";
+    let tableFieldSearch = "";
+    let relationSearch = "";
+    let cleaningSearch = "";
     const fieldDrafts = new Map();
     const notices = el("p", {class: "feedback", role: "status"});
 
@@ -458,14 +463,9 @@ window.MetadataEditor = (() => {
           el("ul", {class: "trace-items"}, fieldConflicts.map(text => el("li", {}, text)))) : null);
     }
 
-    function tablesView() {
-      const available = tableOptions();
-      if (!Object.hasOwn(available, tableName)) tableName = Object.keys(available)[0];
-      const data = snapshot.tables[tableName];
-      if (!data) return empty("当前范围暂无表");
-      const selected = tableName;
-      const picker = select(available, selected);
-      picker.addEventListener("change", () => { showTableEditor = false; tableName = picker.value; render(); });
+    function openTableEditorDrawer(selected) {
+      const data = snapshot.tables[selected];
+      if (!data) return;
       const timeChoices = Object.fromEntries(Object.entries(fieldOptions(selected)).filter(([key]) => {
         const field = data.fields[key];
         return !field.sensitive && !field.is_core_sensitive && (!field.status || field.status === "active");
@@ -476,6 +476,8 @@ window.MetadataEditor = (() => {
       const period = controls(validitySchema, data.validity_interval || {from_inclusive: true}, [], periodFields);
       const read = key => base.items.find(item => item.key === key).read();
       const feedback = el("div", {class: "stack"});
+      const status = el("p", {class: "feedback", role: "status"});
+      const note = (text, tone = "") => { status.textContent = text; status.className = `feedback ${tone}`; };
       const refreshConflicts = () => {
         const text = base.items.find(item => item.key === "name").input.value;
         const conflict = tableConflicts(selected, read("source_aliases"), read("search_aliases"), text);
@@ -483,11 +485,20 @@ window.MetadataEditor = (() => {
       };
       base.grid.addEventListener("input", refreshConflicts);
       refreshConflicts();
-      const editor = fold("表级元数据与字段关系", el("div", {class: "stack"}, base.grid, feedback, links.view,
-        el("h4", {}, "记录有效期"),
-        el("p", {class: "muted"}, "适用于按版本或期间生效的表。核对“当前有效”类查询时按这里登记的边界判断。没有有效期的表留空。"),
-        period.grid,
-        el("div", {class: "actions"},
+      const content = el("div", {class: "stack"},
+        el("section", {class: "meta-section"},
+          el("div", {class: "meta-section-head"}, el("h4", {}, "表基础信息"), el("code", {}, selected)),
+          base.grid, feedback),
+        el("section", {class: "meta-section"},
+          el("div", {class: "meta-section-head"}, el("h4", {}, "记录有效期（拉链 / 版本表）")),
+          el("p", {class: "meta-hint"}, "适用于按版本或期间生效的表。核对“当前有效”类查询时按这里登记的边界判断。没有有效期的表留空。"),
+          period.grid),
+        el("details", {class: "meta-section", open: array(data.field_relationships).length > 0},
+          el("summary", {}, `字段关系（${array(data.field_relationships).length} 条）`),
+          links.view),
+        status,
+        el("div", {class: "actions end meta-drawer-footer"},
+          impactButton("table", selected, note),
           action("保存表信息", event => task(event.currentTarget, async () => {
             const patch = base.read(true);
             if (links.changed()) patch.field_relationships = links.read();
@@ -495,12 +506,77 @@ window.MetadataEditor = (() => {
               const interval = period.read();
               patch.validity_interval = interval.valid_from || interval.valid_to ? interval : null;
             }
-            if (Object.keys(patch).length) await save("tables/update", {table: selected, patch});
-            else message("表信息没有待保存的修改");
-          }), "primary"), impactButton("table", selected))), showTableEditor);
-      editor.querySelector("summary").setAttribute("data-table-editor", "");
-      return el("div", {class: "stack"}, el("label", {}, "选择表", picker), editor,
-        fieldGrid(Object.values(data.fields), false));
+            if (Object.keys(patch).length) {
+              await save("tables/update", {table: selected, patch});
+              dialog.close();
+            } else note("表信息没有待保存的修改");
+          }, note), "primary")));
+      const dialog = showDialog(`编辑表信息 · ${data.name || selected}`, content, [], "meta-drawer");
+    }
+
+    function tablesView() {
+      const available = tableOptions();
+      if (!Object.hasOwn(available, tableName)) tableName = Object.keys(available)[0];
+      const data = snapshot.tables[tableName];
+      if (!data) return empty("当前范围暂无表");
+      const selected = tableName;
+      const picker = select(available, selected);
+      picker.addEventListener("change", () => { showTableEditor = false; tableFieldSearch = ""; tableName = picker.value; render(); });
+      const searchBox = el("input", {type: "search", value: tableFieldSearch, placeholder: "搜索字段名、中文名或短别名…"});
+      const allFields = Object.values(data.fields);
+      const pendingCount = allFields.filter(f => f.review_status === "pending_review").length;
+      const sensitiveCount = allFields.filter(f => f.is_core_sensitive || f.sensitive || f.status === "sensitive").length;
+      const listHolder = el("div", {class: "stack"});
+      function renderFields() {
+        const q = normalize(tableFieldSearch);
+        const visible = q ? allFields.filter(f =>
+          normalize([f.column, f.business_name, ...(f.short_aliases || []), f.description].join(" ")).includes(q)
+        ) : allFields;
+        if (!visible.length) {
+          listHolder.replaceChildren(empty("没有匹配筛选条件的字段"));
+          return;
+        }
+        listHolder.replaceChildren(table(["字段与中文名", "语义角色 / 类型", "状态与标签", "操作"], visible.map(field => {
+          const id = fieldKey(selected, field.column);
+          return [
+            el("div", {}, el("strong", {}, field.business_name || field.column),
+              el("div", {}, el("code", {}, field.column)),
+              field.short_aliases?.length ? el("div", {class: "meta-hint"}, `别名：${field.short_aliases.join("、")}`) : null),
+            el("div", {}, badge(roles[field.semantic_role] || field.semantic_role || "未标注", "blue"),
+              el("div", {class: "meta-hint"}, [field.type, field.time_role ? `时间：${field.time_role}` : null].filter(Boolean).join(" · "))),
+            el("div", {class: "actions"},
+              badge(fieldStatuses[field.status] || "正常", field.status === "sensitive" ? "bad" : field.status === "deprecated" ? "warn" : "good"),
+              field.review_status === "pending_review" ? badge("待审", "warn") : null,
+              field.is_core_sensitive ? badge("🔒 核心敏感列", "bad") : null,
+              field.clarify_candidate ? badge("可触发澄清", "blue") : null),
+            el("div", {class: "actions"},
+              action("编辑", () => fieldEditor(selected, field)),
+              impactButton("field", id))
+          ];
+        })));
+      }
+      searchBox.addEventListener("input", () => { tableFieldSearch = searchBox.value; renderFields(); });
+      renderFields();
+      const editTableBtn = action("编辑表信息与有效期", () => openTableEditorDrawer(selected), "primary");
+      editTableBtn.setAttribute("data-table-editor", "");
+      if (showTableEditor) {
+        showTableEditor = false;
+        requestAnimationFrame(() => openTableEditorDrawer(selected));
+      }
+      return el("div", {class: "stack"},
+        el("div", {class: "meta-filter-bar"},
+          el("label", {class: "inline-scope"}, "选择表", picker),
+          searchBox,
+          editTableBtn,
+          impactButton("table", selected)),
+        el("div", {class: "meta-summary-strip"},
+          badge(`共 ${allFields.length} 个字段`, "blue"),
+          pendingCount ? badge(`待审 ${pendingCount}`, "warn") : badge("全部已审", "good"),
+          sensitiveCount ? badge(`敏感受保护 ${sensitiveCount}`, "bad") : null,
+          data.default_time_field ? badge(`默认时间：${data.default_time_field}`, "neutral") : null,
+          data.validity_interval?.valid_from ? badge(`有效期：${data.validity_interval.valid_from} ~ ${data.validity_interval.valid_to || "长期"}`, "neutral") : null),
+        data.description ? el("p", {class: "muted"}, data.description) : null,
+        listHolder);
     }
 
     function enumsView() {
@@ -551,13 +627,13 @@ window.MetadataEditor = (() => {
         status.className = `feedback ${tone}`;
       };
       const content = el("div", {class: "stack"}, extra?.prepend || null, form.grid, extra?.view || null, output, status,
-        el("div", {class: "actions end"},
+        el("div", {class: "actions end meta-drawer-footer"},
           impact ? impact(note, form) : null,
           preview ? action(previewLabel, event => task(event.currentTarget, async () => {
             const result = await preview(payload(form));
-            output.replaceChildren(result.sql ? el("pre", {}, result.sql) : null,
+            output.replaceChildren(...[result.sql ? el("pre", {}, result.sql) : null,
               result.value != null ? el("div", {class: "result-value"},
-                el("span", {class: "muted"}, "试算结果"), el("div", {class: "big-value"}, show(result.value))) : null);
+                el("span", {class: "muted"}, "试算结果"), el("div", {class: "big-value"}, show(result.value))) : null].filter(Boolean));
             note(result.message || "只读试算通过", "success");
           }, note)) : null,
           action("校验并保存", event => task(event.currentTarget, async () => {
@@ -565,7 +641,7 @@ window.MetadataEditor = (() => {
             dialog.close();
           }, note), "primary")));
       content.addEventListener("input", () => { output.replaceChildren(); note(""); });
-      const dialog = showDialog(title, content);
+      const dialog = showDialog(title, content, [], "meta-drawer");
       return form;
     }
 
@@ -591,45 +667,455 @@ window.MetadataEditor = (() => {
 
     function cleaningView() {
       const rules = snapshot.enums_and_cleaning.cleaning_rules;
-      return el("div", {class: "stack"},
-        el("div", {class: "actions"}, action("新增清洗规则", () => cleaningEditor(null), "primary")),
-        table(["规则编号", "目标字段", "规则与说明", "操作"], rules.map(row => [
-          row.rule_id, fieldKey(row.table, row.field), fold("查看规则", el("pre", {}, show(row))),
+      const searchBox = el("input", {type: "search", value: cleaningSearch, placeholder: "搜索规则编号、表或字段…"});
+      const count = el("span", {class: "meta-count"});
+      const holder = el("div", {class: "stack"});
+      function draw() {
+        const q = normalize(cleaningSearch);
+        const rows = q ? rules.filter(row =>
+          normalize([row.rule_id, row.table, row.field, row.mode, row.note, row.rule].join(" ")).includes(q)
+        ) : rules;
+        count.textContent = `共 ${rows.length} / ${rules.length} 条`;
+        holder.replaceChildren(rows.length ? table(["规则编号", "目标字段", "类型与说明", "操作"], rows.map(row => [
+          el("code", {}, row.rule_id),
+          el("code", {}, fieldKey(row.table, row.field)),
+          el("div", {}, badge(row.mode || "未标注", "blue"), row.note ? el("div", {class: "meta-hint"}, row.note) : null),
           el("div", {class: "actions"}, action("编辑", () => cleaningEditor(row)),
             impactButton("cleaning_rule", row.rule_id),
             confirmDelete("cleaning_rule", row.rule_id, "cleaning/delete", "rule_id"))
-        ])));
+        ])) : empty("没有匹配的清洗规则"));
+      }
+      searchBox.addEventListener("input", () => { cleaningSearch = searchBox.value; draw(); });
+      draw();
+      return el("div", {class: "stack"},
+        el("div", {class: "meta-filter-bar"}, searchBox, count,
+          action("新增清洗规则", () => cleaningEditor(null), "primary")),
+        holder);
+    }
+
+    function allTimeFieldOptions() {
+      const entries = [];
+      for (const [tid, tdata] of Object.entries(snapshot.tables)) {
+        for (const [col, field] of Object.entries(tdata.fields || {})) {
+          if (field.sensitive || field.is_core_sensitive || field.status === "sensitive") continue;
+          if (field.semantic_role === "time" || field.time_role || /date|time|month|_at$/i.test(col)) {
+            entries.push([`${tid}.${col}`, `${tdata.name || tid} · ${field.business_name || col}（${tid}.${col}）`]);
+          }
+        }
+      }
+      return Object.fromEntries(entries);
+    }
+
+    function sharedAliasPeers(targetId, aliases) {
+      const targetSet = new Set(array(aliases).map(normalize).filter(Boolean));
+      if (!targetSet.size) return [];
+      const hits = [];
+      for (const other of snapshot.metrics.metrics) {
+        if (other.metric_id === targetId) continue;
+        const overlap = array(other.aliases).filter(a => targetSet.has(normalize(a)));
+        if (overlap.length) hits.push({metric_id: other.metric_id, name: other.name, aliases: [...new Set(overlap)]});
+      }
+      return hits;
+    }
+
+    function searchableMetricSelect(label, currentId, excludeId = "") {
+      const allMetrics = snapshot.metrics.metrics.filter(m => m.metric_id !== excludeId);
+      const search = el("input", {type: "search", class: "metric-picker-search", placeholder: `搜索${label}（输入中文名或指标编号）…`});
+      const picker = el("select", {"aria-label": label});
+      let chosen = currentId || "";
+      function rebuild(query = "") {
+        const q = normalize(query);
+        const filtered = allMetrics.filter(m =>
+          !q || normalize(`${m.name} ${m.metric_id} ${array(m.aliases).join(" ")}`).includes(q)
+        );
+        picker.replaceChildren(el("option", {value: ""}, `请选择${label}`));
+        if (chosen && !filtered.some(m => m.metric_id === chosen)) {
+          const cur = allMetrics.find(m => m.metric_id === chosen);
+          if (cur) picker.append(el("option", {value: cur.metric_id}, `${cur.name}（${cur.metric_id}）`));
+          else picker.append(el("option", {value: chosen}, chosen));
+        }
+        for (const m of filtered) {
+          picker.append(el("option", {value: m.metric_id}, `${m.name}（${m.metric_id}）`));
+        }
+        picker.value = chosen;
+      }
+      search.addEventListener("input", () => rebuild(search.value));
+      picker.addEventListener("change", () => { chosen = picker.value; });
+      rebuild("");
+      return {
+        view: el("div", {class: "metric-picker"}, el("label", {}, label, search, picker)),
+        input: picker,
+        value: () => picker.value.trim() || null
+      };
+    }
+
+    function extractFormulaDeps(text) {
+      const seen = new Set();
+      const out = [];
+      for (const match of String(text || "").matchAll(/\{([A-Za-z0-9_]+)\}/g)) {
+        if (!seen.has(match[1])) { seen.add(match[1]); out.push(match[1]); }
+      }
+      return out;
+    }
+
+    function validateMetricDependsOn(metricId, deps) {
+      const byId = new Map(snapshot.metrics.metrics.map(m => [m.metric_id, m]));
+      const missing = deps.filter(id => id !== metricId && !byId.has(id));
+      if (missing.length) throw new Error(`依赖指标不存在：${missing.join("、")}`);
+      if (deps.includes(metricId)) throw new Error("指标不能依赖自身");
+      const graph = new Map([...byId.entries()].map(([id, m]) => [id, array(m.depends_on)]));
+      graph.set(metricId, deps);
+      const visiting = new Set(), visited = new Set();
+      function dfs(node) {
+        if (visiting.has(node)) throw new Error(`依赖指标存在循环引用：${node}`);
+        if (visited.has(node)) return;
+        visiting.add(node);
+        for (const next of graph.get(node) || []) if (graph.has(next)) dfs(next);
+        visiting.delete(node);
+        visited.add(node);
+      }
+      dfs(metricId);
     }
 
     function metricEditor(row) {
-      const source = row || {metric_type: "atomic", answer_type: "scalar_number",
-        as_of_mode: "current_only", aggregation: "COUNT", is_default: false, aliases: []};
-      objectEditor({
-        title: row ? "编辑指标" : "新增指标", schema: metricSchema, data: source,
-        locked: row ? ["metric_id"] : [], options: {source_table: tableOptions()},
-        payload: form => ({metric_payload: {...(row ? form.read(true) : form.read()),
-          metric_id: row?.metric_id || form.items[0].read()}}),
-        preview: data => api(`${prefix}/metrics/preview`, data), submit: data => save("metrics/upsert", data),
-        impact: row ? outlet => impactButton("metric", row.metric_id, outlet) :
-          (outlet, form) => impactButton("table", () => form.items.find(item => item.key === "source_table").read() ||
-            form.items.find(item => item.key === "primary_tables").read()[0], outlet)
+      const source = row || {
+        metric_type: "atomic", as_of_mode: "current_only", aggregation: "SUM",
+        compose_mode: "ratio", aliases: [], base_where: [], depends_on: []
+      };
+      const isEdit = Boolean(row);
+      const byId = new Map(snapshot.metrics.metrics.map(m => [m.metric_id, m]));
+      const domains = [...new Set([
+        ...array(snapshot.domains_and_period?.metric_domains),
+        ...snapshot.metrics.metrics.map(m => m.domain).filter(Boolean)
+      ])];
+      const domainChoices = Object.fromEntries(domains.map(d => [d, d]));
+
+      // 1. 通用业务基础（7 个核心字段）
+      const idCtrl = control(["metric_id", "指标编号", "required"], source.metric_id, isEdit);
+      const nameCtrl = control(["name", "指标名称", "required"], source.name);
+      const domainCtrl = control(["domain", "业务域"], source.domain, false, domainChoices);
+      const unitCtrl = control(["unit", "单位"], source.unit);
+      const aliasesCtrl = control(["aliases", "常用别名（顿号或逗号分隔）", "list"], source.aliases);
+      const defCtrl = control(["business_definition", "业务定义", "long"], source.business_definition);
+      const notesCtrl = control(["calculation_notes", "计算备注", "long"], source.calculation_notes);
+      const aliasPeersBox = el("div", {class: "meta-alias-peers"});
+
+      // 2. 时间与时态配置（2 个字段）
+      const timeCtrl = control(["default_time_field", "默认时间字段", "nullable"], source.default_time_field, false, allTimeFieldOptions());
+      const asOfCtrl = control(["as_of_mode", "观测日方式", {current_only: "当前口径", point_in_time: "历史时点"}],
+        source.as_of_mode || "current_only");
+
+      // 3. 计算逻辑（严格按 metric_type & compose_mode 动态显隐）
+      let metricType = source.metric_type === "composite" ? "composite" : "atomic";
+      const atomicBtn = action("原子指标", () => setMetricType("atomic"));
+      const compositeBtn = action("复合指标", () => setMetricType("composite"));
+
+      const sourceTableCtrl = control(["source_table", "取数源表", "nullable"], source.source_table, false, tableOptions());
+      const aggCtrl = control(["aggregation", "聚合方式", {
+        SUM: "求和（SUM）", COUNT: "计数（COUNT）", COUNT_DISTINCT: "去重计数（COUNT_DISTINCT）",
+        AVG: "平均（AVG）", MIN: "最小值（MIN）", MAX: "最大值（MAX）"
+      }], source.aggregation || "SUM");
+      const measureCtrl = control(["measure_expr", "度量字段或 SQL 表达式", "nullable"], source.measure_expr);
+      const whereCtrl = control(["base_where", "固定过滤条件（每行一条 SQL 布尔表达式）", "lines"], source.base_where);
+      const atomicPanel = el("div", {class: "form-grid"},
+        el("label", {}, sourceTableCtrl.label, sourceTableCtrl.input),
+        el("label", {}, aggCtrl.label, aggCtrl.input),
+        el("label", {class: "wide"}, measureCtrl.label, measureCtrl.input),
+        el("label", {class: "wide"}, whereCtrl.label, whereCtrl.input));
+
+      const composeCtrl = control(["compose_mode", "复合方式", {
+        ratio: "分子除以分母（ratio）", formula: "多指标公式（formula）", custom_sql: "自定义只读 SQL（custom_sql）"
+      }], source.compose_mode || (source.custom_sql ? "custom_sql" : source.formula ? "formula" : "ratio"));
+      const numPicker = searchableMetricSelect("分子指标", source.numerator_id, source.metric_id || "");
+      const denPicker = searchableMetricSelect("分母指标", source.denominator_id, source.metric_id || "");
+      const ratioPanel = el("div", {class: "form-grid"}, numPicker.view, denPicker.view);
+      const formulaCtrl = control(["formula", "多指标公式", "long"], source.formula);
+      const formulaPanel = el("div", {class: "stack"},
+        el("label", {}, formulaCtrl.label, formulaCtrl.input),
+        el("p", {class: "meta-hint"}, "使用 {metric_id} 引用基础指标，系统将实时自动解析依赖关系。"));
+      const sqlCtrl = control(["custom_sql", "自定义只读 SQL", "sql"], source.custom_sql);
+      const customSqlPanel = el("div", {class: "stack"},
+        el("label", {}, sqlCtrl.label, sqlCtrl.input),
+        el("p", {class: "meta-hint"}, "仅允许只读 SELECT / WITH；支持 :as_of 参数实现同一套 SQL 兼顾当前与历史时点。"));
+      const compositePanel = el("div", {class: "stack"},
+        el("label", {}, composeCtrl.label, composeCtrl.input),
+        ratioPanel, formulaPanel, customSqlPanel);
+
+      // 4. 血缘与系统自动推导区
+      let customDeps = [...array(source.depends_on)];
+      const depsTagsBox = el("div", {class: "meta-tag-list"});
+      const customDepPicker = searchableMetricSelect("添加依赖指标", "", source.metric_id || "");
+      const addDepBtn = action("添加依赖", () => {
+        const picked = customDepPicker.value();
+        if (picked && !customDeps.includes(picked)) {
+          customDeps.push(picked);
+          syncDerived();
+        }
       });
+      const customDepRow = el("div", {class: "actions"}, customDepPicker.view, addDepBtn);
+      const depsSection = el("div", {class: "stack"},
+        el("div", {class: "meta-section-head"}, el("h4", {}, "依赖指标（depends_on）"),
+          el("span", {class: "muted", id: "metric-deps-mode-hint"})),
+        depsTagsBox, customDepRow);
+      const tablesTagsBox = el("div", {class: "meta-tag-list"});
+      let lastPreviewTables = array(source.sql_tables || source.primary_tables);
+
+      // 5. 只读试算预览区
+      const previewOutput = el("div", {class: "stack", "aria-live": "polite"});
+      const status = el("p", {class: "feedback", role: "status"});
+      const note = (text, tone = "") => { status.textContent = text; status.className = `feedback ${tone}`; };
+
+      function renderPreviewBlock(sqlText, previewVal, sqlTables) {
+        previewOutput.replaceChildren(...[
+          previewVal != null ? el("div", {class: "result-value"},
+            el("span", {class: "muted"}, "当前只读试算值"),
+            el("div", {class: "big-value"}, show(previewVal))) : null,
+          sqlTables?.length ? el("div", {class: "meta-tag-list"},
+            el("span", {class: "muted"}, "SQL 命中表："),
+            sqlTables.map(t => badge(t, "blue"))) : null,
+          sqlText ? el("pre", {}, sqlText) : empty("点击下方“只读试算 SQL”生成并核验编译后的 SQL。")
+        ].filter(Boolean));
+      }
+      renderPreviewBlock(source.compiled_sql, source.last_preview_value, source.sql_tables);
+
+      function currentDeps() {
+        if (metricType !== "composite") return [];
+        const mode = composeCtrl.input.value;
+        if (mode === "ratio") return [numPicker.value(), denPicker.value()].filter(Boolean);
+        if (mode === "formula") return extractFormulaDeps(formulaCtrl.input.value);
+        return [...customDeps];
+      }
+
+      function derivedTables(deps) {
+        if (metricType === "atomic") {
+          const st = sourceTableCtrl.input.value;
+          return st ? [st] : [];
+        }
+        const tables = [];
+        for (const depId of deps) {
+          const card = byId.get(depId);
+          for (const t of array(card?.primary_tables || (card?.source_table ? [card.source_table] : []))) {
+            if (t && !tables.includes(t)) tables.push(t);
+          }
+        }
+        return tables.length ? tables : lastPreviewTables;
+      }
+
+      function refreshAliasPeers() {
+        const curId = idCtrl.input.value.trim();
+        const peers = sharedAliasPeers(curId, aliasesCtrl.read());
+        if (!peers.length) {
+          aliasPeersBox.replaceChildren(el("span", {class: "meta-hint"}, "当前别名未与其他指标重叠（提问时不会触发口径反问）。"));
+        } else {
+          aliasPeersBox.replaceChildren(
+            badge("自动澄清组", "warn"),
+            ...peers.map(p => badge(`${p.name}（共享：${p.aliases.join("、")}）`, "neutral")));
+        }
+      }
+
+      function syncDerived() {
+        const isComposite = metricType === "composite";
+        const mode = composeCtrl.input.value;
+        atomicBtn.setAttribute("aria-pressed", String(!isComposite));
+        compositeBtn.setAttribute("aria-pressed", String(isComposite));
+        atomicPanel.hidden = isComposite;
+        compositePanel.hidden = !isComposite;
+        ratioPanel.hidden = !isComposite || mode !== "ratio";
+        formulaPanel.hidden = !isComposite || mode !== "formula";
+        customSqlPanel.hidden = !isComposite || mode !== "custom_sql";
+        depsSection.hidden = !isComposite;
+        customDepRow.hidden = !isComposite || mode !== "custom_sql";
+
+        const deps = currentDeps();
+        const hintEl = depsSection.querySelector(".muted");
+        if (hintEl) {
+          hintEl.textContent = mode === "ratio" ? "由分子、分母自动填充" :
+            mode === "formula" ? "从公式 {metric_id} 实时解析" : "可手动搜索挂接，用于归因拆解血缘";
+        }
+        depsTagsBox.replaceChildren(...(deps.length ? deps.map(depId => {
+          const card = byId.get(depId);
+          const labelText = card ? `${card.name}（${depId}）` : `${depId}（未登记）`;
+          if (mode === "custom_sql") {
+            return el("span", {class: "meta-chip"}, labelText,
+              el("button", {type: "button", "aria-label": `移除 ${depId}`, onclick: () => {
+                customDeps = customDeps.filter(item => item !== depId);
+                syncDerived();
+              }}, "×"));
+          }
+          return badge(labelText, card ? "blue" : "bad");
+        }) : [el("span", {class: "meta-hint"}, "暂无依赖指标")]));
+
+        const tables = derivedTables(deps);
+        tablesTagsBox.replaceChildren(...(tables.length ? tables.map(t => {
+          const tname = snapshot.tables[t]?.name;
+          return badge(tname ? `${tname}（${t}）` : t, "neutral");
+        }) : [el("span", {class: "meta-hint"}, "保存或试算后由程序自动推导")]));
+      }
+
+      function setMetricType(nextType) {
+        metricType = nextType;
+        syncDerived();
+      }
+
+      function buildPayload() {
+        const metricId = isEdit ? source.metric_id : idCtrl.read();
+        const name = nameCtrl.read();
+        const aliases = aliasesCtrl.read();
+        const payload = {
+          metric_id: metricId,
+          name,
+          aliases,
+          domain: domainCtrl.read() || "",
+          unit: unitCtrl.read() || "",
+          business_definition: defCtrl.read() || "",
+          calculation_notes: notesCtrl.read() || "",
+          default_time_field: timeCtrl.read(),
+          as_of_mode: asOfCtrl.read() || "current_only",
+          metric_type: metricType
+        };
+        if (metricType === "atomic") {
+          const sourceTable = sourceTableCtrl.read();
+          if (!sourceTable) throw new Error("原子指标请选择取数源表");
+          payload.source_table = sourceTable;
+          payload.aggregation = aggCtrl.read() || "SUM";
+          payload.measure_expr = measureCtrl.read();
+          payload.base_where = whereCtrl.read();
+        } else {
+          const mode = composeCtrl.read() || "ratio";
+          payload.compose_mode = mode;
+          if (mode === "ratio") {
+            const num = numPicker.value();
+            const den = denPicker.value();
+            if (!num || !den) throw new Error("比率型复合指标请选择分子指标和分母指标");
+            payload.numerator_id = num;
+            payload.denominator_id = den;
+            payload.depends_on = [num, den];
+          } else if (mode === "formula") {
+            const expr = formulaCtrl.read();
+            if (!expr) throw new Error("请填写多指标公式");
+            payload.formula = expr;
+            payload.depends_on = extractFormulaDeps(expr);
+          } else {
+            const sqlText = sqlCtrl.read();
+            if (!sqlText) throw new Error("请填写自定义只读 SQL");
+            payload.custom_sql = sqlText;
+            payload.depends_on = [...customDeps];
+          }
+          validateMetricDependsOn(metricId, payload.depends_on || []);
+        }
+        return {metric_payload: payload};
+      }
+
+      aliasesCtrl.input.addEventListener("input", refreshAliasPeers);
+      idCtrl.input.addEventListener("input", refreshAliasPeers);
+      sourceTableCtrl.input.addEventListener("change", syncDerived);
+      composeCtrl.input.addEventListener("change", syncDerived);
+      numPicker.input.addEventListener("change", syncDerived);
+      denPicker.input.addEventListener("change", syncDerived);
+      formulaCtrl.input.addEventListener("input", syncDerived);
+
+      const content = el("div", {class: "stack"},
+        el("section", {class: "meta-section"},
+          el("div", {class: "meta-section-head"}, el("h4", {}, "1. 通用业务基础"), el("span", {class: "muted"}, "所有指标必填 / 常填")),
+          el("div", {class: "form-grid"},
+            el("label", {}, idCtrl.label, idCtrl.input),
+            el("label", {}, nameCtrl.label, nameCtrl.input),
+            el("label", {}, domainCtrl.label, domainCtrl.input),
+            el("label", {}, unitCtrl.label, unitCtrl.input),
+            el("div", {class: "wide stack"},
+              el("label", {}, aliasesCtrl.label, aliasesCtrl.input),
+              el("p", {class: "meta-hint"}, "提示：多个指标填写相同别名时，提问未指定具体口径将自动触发歧义反问澄清。"),
+              aliasPeersBox),
+            el("label", {class: "wide"}, defCtrl.label, defCtrl.input),
+            el("label", {class: "wide"}, notesCtrl.label, notesCtrl.input))),
+        el("section", {class: "meta-section"},
+          el("div", {class: "meta-section-head"}, el("h4", {}, "2. 时间与时态配置")),
+          el("div", {class: "form-grid"},
+            el("label", {}, timeCtrl.label, timeCtrl.input),
+            el("label", {}, asOfCtrl.label, asOfCtrl.input))),
+        el("section", {class: "meta-section"},
+          el("div", {class: "meta-section-head"},
+            el("h4", {}, "3. 计算逻辑"),
+            el("div", {class: "metric-type-switch", role: "group", "aria-label": "指标类型"}, atomicBtn, compositeBtn)),
+          atomicPanel, compositePanel),
+        el("section", {class: "meta-section"},
+          el("div", {class: "meta-section-head"}, el("h4", {}, "4. 血缘与系统推导"), el("span", {class: "muted"}, "减少人工手填")),
+          depsSection,
+          el("div", {class: "stack"},
+            el("span", {class: "muted"}, "涉及主表（系统自动推导，只读）"),
+            tablesTagsBox)),
+        el("section", {class: "meta-section"},
+          el("div", {class: "meta-section-head"}, el("h4", {}, "5. 只读试算预览")),
+          previewOutput),
+        status,
+        el("div", {class: "actions end meta-drawer-footer"},
+          isEdit ? impactButton("metric", source.metric_id, note) :
+            impactButton("table", () => sourceTableCtrl.read() || derivedTables(currentDeps())[0], note),
+          action("只读试算 SQL", event => task(event.currentTarget, async () => {
+            const data = buildPayload();
+            const result = await api(`${prefix}/metrics/preview`, data);
+            if (Array.isArray(result.sql_tables) && result.sql_tables.length) {
+              lastPreviewTables = result.sql_tables;
+              syncDerived();
+            }
+            renderPreviewBlock(result.sql, result.value, result.sql_tables);
+            note(result.message || "只读试算通过", "success");
+          }, note)),
+          action("校验并保存", event => task(event.currentTarget, async () => {
+            await save("metrics/upsert", buildPayload());
+            dialog.close();
+          }, note), "primary")));
+
+      refreshAliasPeers();
+      syncDerived();
+      const dialog = showDialog(isEdit ? `编辑指标 · ${source.name}` : "新增指标", content, [], "meta-drawer");
     }
 
     function metricsView() {
       const rows = snapshot.metrics.metrics;
-      const groups = snapshot.metrics.conflict_groups || {};
+      const domains = [...new Set(rows.map(r => r.domain).filter(Boolean))];
+      const searchBox = el("input", {type: "search", value: metricSearch, placeholder: "搜索指标中文名、编号或别名…"});
+      const domainPicker = select(Object.fromEntries(domains.map(d => [d, d])), metricDomainFilter, "全部业务域");
+      const typePicker = select({atomic: "原子指标", composite: "复合指标"}, metricTypeFilter, "全部类型");
+      const count = el("span", {class: "meta-count"});
+      const holder = el("div", {class: "stack"});
+
+      function draw() {
+        const q = normalize(metricSearch);
+        const filtered = rows.filter(row => {
+          if (metricDomainFilter && row.domain !== metricDomainFilter) return false;
+          if (metricTypeFilter && row.metric_type !== metricTypeFilter) return false;
+          if (q && !normalize([row.name, row.metric_id, ...array(row.aliases), row.domain].join(" ")).includes(q)) return false;
+          return true;
+        });
+        count.textContent = `共 ${filtered.length} / ${rows.length} 个指标`;
+        holder.replaceChildren(filtered.length ? table(["指标名称与编号", "业务域与单位", "别名与自动澄清组", "操作"], filtered.map(row => {
+          const peers = sharedAliasPeers(row.metric_id, row.aliases);
+          const isComp = row.metric_type === "composite";
+          return [
+            el("div", {},
+              el("div", {class: "actions"}, el("strong", {}, row.name),
+                badge(isComp ? `复合·${row.compose_mode || "sql"}` : "原子", isComp ? "blue" : "neutral")),
+              el("code", {}, row.metric_id)),
+            el("div", {}, row.domain || "—", el("div", {class: "meta-hint"}, `单位：${row.unit || "—"}`)),
+            el("div", {class: "stack"},
+              array(row.aliases).length ? el("div", {class: "meta-hint"}, array(row.aliases).join("、")) : el("span", {class: "meta-hint"}, "无别名"),
+              peers.length ? badge(`共享别名 · 自动澄清（${peers.length} 个同组指标）`, "warn") : null),
+            el("div", {class: "actions"},
+              action("编辑 / 试算", () => metricEditor(row)),
+              impactButton("metric", row.metric_id),
+              confirmDelete("metric", row.metric_id, "metrics/delete", "metric_id"))
+          ];
+        })) : empty("没有匹配筛选条件的指标"));
+      }
+      searchBox.addEventListener("input", () => { metricSearch = searchBox.value; draw(); });
+      domainPicker.addEventListener("change", () => { metricDomainFilter = domainPicker.value; draw(); });
+      typePicker.addEventListener("change", () => { metricTypeFilter = typePicker.value; draw(); });
+      draw();
       return el("div", {class: "stack"},
-        el("div", {class: "actions"}, action("新增指标", () => metricEditor(null), "primary")),
-        table(["指标", "口径与冲突分组", "单位", "操作"], rows.map(row => [
-          el("div", {}, el("strong", {}, row.name), el("div", {}, el("code", {}, row.metric_id))),
-          el("div", {class: "actions"}, row.is_default ? badge("默认口径", "good") : null,
-            row.conflict_group ? badge(typeof groups[row.conflict_group] === "string" ?
-              groups[row.conflict_group] : row.conflict_group, "warn") : null),
-          row.unit,
-          el("div", {class: "actions"}, action("编辑或试算", () => metricEditor(row)),
-            impactButton("metric", row.metric_id), confirmDelete("metric", row.metric_id, "metrics/delete", "metric_id"))
-        ])));
+        el("div", {class: "meta-filter-bar"}, searchBox, domainPicker, typePicker, count,
+          action("新增指标", () => metricEditor(null), "primary")),
+        holder);
     }
 
     function relationEditor(row) {
@@ -701,21 +1187,35 @@ window.MetadataEditor = (() => {
     }
 
     function relationsView() {
+      const all = snapshot.relations.relations;
+      const searchBox = el("input", {type: "search", value: relationSearch, placeholder: "搜索关系名、源表或目标表…"});
+      const count = el("span", {class: "meta-count"});
+      const holder = el("div", {class: "stack"});
+      function draw() {
+        const q = normalize(relationSearch);
+        const rows = q ? all.filter(row =>
+          normalize([row.label, row.relation_id, row.from_table, row.to_table, row.relation_kind].join(" ")).includes(q)
+        ) : all;
+        count.textContent = `共 ${rows.length} / ${all.length} 条关系`;
+        holder.replaceChildren(rows.length ? table(["关系", "源表与目标表", "基数", "来源与扇出", "操作"], rows.map(row => {
+          const physical = row.source === "physical_fk";
+          return [
+            el("div", {}, el("strong", {}, row.label), el("div", {}, el("code", {}, row.relation_id))),
+            `${row.from_table} → ${row.to_table}`, row.cardinality,
+            el("div", {class: "actions"}, badge(physical ? "🔒 物理外键" : "自建关联"),
+              row.fanout_risk ? badge("需防扇出", "warn") : null),
+            el("div", {class: "actions"}, action("编辑", () => relationEditor(row)),
+              impactButton("relation", row.relation_id), physical ? null :
+                confirmDelete("relation", row.relation_id, "relations/delete", "relation_id"))
+          ];
+        })) : empty("没有匹配的关联关系"));
+      }
+      searchBox.addEventListener("input", () => { relationSearch = searchBox.value; draw(); });
+      draw();
       return el("div", {class: "stack"},
-        el("div", {class: "actions"}, action("新增关联", () => relationEditor(null), "primary")),
-        table(["关系", "源表与目标表", "基数", "来源与扇出", "操作"],
-          snapshot.relations.relations.map(row => {
-            const physical = row.source === "physical_fk";
-            return [
-              el("div", {}, el("strong", {}, row.label), el("div", {}, el("code", {}, row.relation_id))),
-              `${row.from_table} → ${row.to_table}`, row.cardinality,
-              el("div", {class: "actions"}, badge(physical ? "🔒 物理外键" : "自建关联"),
-                row.fanout_risk ? badge("需防扇出", "warn") : null),
-              el("div", {class: "actions"}, action("编辑", () => relationEditor(row)),
-                impactButton("relation", row.relation_id), physical ? null :
-                  confirmDelete("relation", row.relation_id, "relations/delete", "relation_id"))
-            ];
-          })));
+        el("div", {class: "meta-filter-bar"}, searchBox, count,
+          action("新增关联", () => relationEditor(null), "primary")),
+        holder);
     }
 
     function versionDiff(row) {

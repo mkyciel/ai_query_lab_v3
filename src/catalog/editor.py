@@ -1038,6 +1038,7 @@ class CatalogEditor:
         with self._transaction(read_only=True):
             _, data = self._load()
             _, candidate = self._metric_payload(data, metric_payload)
+            self._validate_metric_dependencies(data, candidate)
             return self._preview_metric(data, candidate)
 
     def upsert_metric(self, metric_payload: dict) -> dict:
@@ -1045,24 +1046,8 @@ class CatalogEditor:
             files, data = self._load()
             before, candidate = self._metric_payload(data, metric_payload)
             metric_id = candidate["metric_id"]
-            group = candidate.get("conflict_group")
             self._validate_metric_names(data, candidate, before)
-            group_change = None
-            groups = data["metrics"]["conflict_groups"]
-            description = metric_payload.get("conflict_group_description")
-            if group is not None:
-                _nonempty(group, f"指标 {metric_id} 的冲突分组")
-                if group not in groups:
-                    groups[group] = _nonempty(description, f"指标 {metric_id} 新建冲突分组 {group} 的说明")
-                    group_change = {"id": group, "description": groups[group]}
-            if "is_default" in candidate and type(candidate["is_default"]) is not bool:
-                raise ValueError(f"指标 {metric_id} 的默认口径标记必须是布尔值")
-            if group and candidate.get("is_default"):
-                defaults = [row["metric_id"] for row in data["metrics"]["metrics"]
-                            if row["metric_id"] != metric_id and row.get("conflict_group") == group
-                            and row.get("is_default")]
-                if defaults:
-                    raise ValueError(f"冲突分组 {group} 已有默认指标 {', '.join(defaults)}，请先取消原默认口径")
+            self._validate_metric_dependencies(data, candidate)
             preview = self._preview_metric(data, candidate)
             self._apply_metric_preview(candidate, preview)
             rows = data["metrics"]["metrics"]
@@ -1078,19 +1063,16 @@ class CatalogEditor:
                         self._apply_metric_preview(item, computed)
                         affected_after[dependent] = item
             before_audit, after_audit = before, candidate
-            if affected_after or group_change:
-                before_audit = {"metric": before, "dependent_metrics": affected_before, "conflict_group_created": None}
-                after_audit = {"metric": candidate, "dependent_metrics": affected_after,
-                               "conflict_group_created": group_change}
+            if affected_after:
+                before_audit = {"metric": before, "dependent_metrics": affected_before}
+                after_audit = {"metric": candidate, "dependent_metrics": affected_after}
             return self._save(files, data, "metrics", "metric", metric_id, f"保存指标 {metric_id}",
                               before_audit, after_audit)
 
     @staticmethod
     def _apply_metric_preview(candidate, preview):
         candidate.update(compiled_sql=preview["sql"], sql_tables=preview["sql_tables"],
-                         last_preview_value=preview["value"])
-        if not candidate.get("primary_tables"):
-            candidate["primary_tables"] = preview["sql_tables"]
+                         last_preview_value=preview["value"], primary_tables=preview["sql_tables"])
 
     @staticmethod
     def _metric_payload(data, payload):
@@ -1099,28 +1081,97 @@ class CatalogEditor:
         if not _METRIC_ID.fullmatch(metric_id):
             raise ValueError(f"指标编号 {metric_id} 须以小写英文字母开头，可用小写字母、数字与单个下划线")
         before = _find(data["metrics"]["metrics"], "metric_id", metric_id)
-        payload.pop("conflict_group_description", None)
-        # 已有指标的已编译 SQL 由定义产生，客户端回传该属性时也重新编译。
+        for deprecated_key in (
+            "department_owner", "conflict_group", "conflict_group_description", "is_default",
+            "spans_entities", "lineage_components", "snapshot_config", "linked_dimensions",
+        ):
+            payload.pop(deprecated_key, None)
         if before:
             payload.pop("compiled_sql", None)
         candidate = {**(before or {}), **payload}
+        for deprecated_key in (
+            "department_owner", "conflict_group", "conflict_group_description", "is_default",
+            "spans_entities", "lineage_components", "snapshot_config", "linked_dimensions",
+        ):
+            candidate.pop(deprecated_key, None)
+        # 按指标类型清理互斥字段并自动推导 depends_on 与 answer_type（不吞掉本次 payload 显式传入的非法字段）。
+        mtype = candidate.get("metric_type") or "atomic"
+        candidate["metric_type"] = mtype
+        if mtype == "atomic":
+            for key in ("compose_mode", "numerator_id", "denominator_id", "formula", "custom_sql", "depends_on"):
+                if key not in payload:
+                    candidate.pop(key, None)
+        else:
+            for key in ("source_table", "aggregation", "measure_expr", "base_where"):
+                if key not in payload:
+                    candidate.pop(key, None)
+            mode = candidate.get("compose_mode")
+            if mode == "ratio":
+                for key in ("formula", "custom_sql"):
+                    if key not in payload:
+                        candidate.pop(key, None)
+                deps = [x for x in (candidate.get("numerator_id"), candidate.get("denominator_id")) if x]
+                candidate["depends_on"] = list(dict.fromkeys(deps))
+            elif mode == "formula":
+                for key in ("numerator_id", "denominator_id", "custom_sql"):
+                    if key not in payload:
+                        candidate.pop(key, None)
+                deps = _FORMULA_REF.findall(candidate.get("formula") or "")
+                candidate["depends_on"] = list(dict.fromkeys(deps))
+            elif mode == "custom_sql":
+                for key in ("numerator_id", "denominator_id", "formula"):
+                    if key not in payload:
+                        candidate.pop(key, None)
+                candidate["depends_on"] = list(dict.fromkeys(_strings(candidate.get("depends_on") or [], f"指标 {metric_id} 的依赖指标")))
+        unit = (candidate.get("unit") or "").strip()
+        candidate["answer_type"] = "scalar_rate" if (unit in {"%", "％"} or candidate.get("compose_mode") == "ratio") else "scalar_number"
         if set(payload) & {"source_table", "primary_tables", "custom_sql", "aggregation", "base_where", "measure_expr",
                            "compose_mode", "formula", "numerator_id", "denominator_id"} and "sql_tables" not in payload:
             candidate.pop("sql_tables", None)
         return before, candidate
 
     @staticmethod
+    def _validate_metric_dependencies(data, candidate):
+        metric_id = candidate["metric_id"]
+        deps = candidate.get("depends_on") or []
+        if not deps:
+            return
+        index = {row["metric_id"]: row for row in data["metrics"]["metrics"]}
+        index[metric_id] = candidate
+        for dep in deps:
+            if dep == metric_id:
+                raise ValueError(f"指标 {metric_id} 不能依赖自身")
+            if dep not in index:
+                raise ValueError(f"指标 {metric_id} 依赖的指标 {dep} 不存在")
+        visited = set()
+
+        def walk(curr, stack):
+            if curr in stack:
+                raise ValueError(f"指标 {metric_id} 存在循环依赖：{' -> '.join([*stack, curr])}")
+            if curr in visited:
+                return
+            visited.add(curr)
+            row = index.get(curr) or {}
+            children = list(dict.fromkeys([
+                *(row.get("depends_on") or ()),
+                *(x for x in (row.get("numerator_id"), row.get("denominator_id")) if x),
+                *_FORMULA_REF.findall(row.get("formula") or ""),
+            ]))
+            for child in children:
+                walk(child, (*stack, curr))
+
+        walk(metric_id, ())
+
+    @staticmethod
     def _validate_metric_names(data, candidate, before):
         metric_id = candidate["metric_id"]
-        _nonempty(candidate.get("name"), f"指标 {metric_id} 的名称")
+        name = _nonempty(candidate.get("name"), f"指标 {metric_id} 的名称")
         _strings(candidate.get("aliases", []), f"指标 {metric_id} 的别名")
-        terms = _terms(candidate, "name", "aliases")
-        # 旧目录已有重叠词，编辑其他属性时只拦截新增冲突。
-        added = terms - _terms(before or {}, "name", "aliases")
+        # 仅禁止正式名称重名；不同指标允许共享别名以自动构成口径冲突组。
+        norm_name = "".join(name.strip().casefold().split())
         for row in data["metrics"]["metrics"]:
-            shared = added & _terms(row, "name", "aliases")
-            if row["metric_id"] != metric_id and shared:
-                raise ValueError(f"指标 {metric_id} 与指标 {row['metric_id']} 的名称或别名重复：{', '.join(sorted(shared))}")
+            if row["metric_id"] != metric_id and "".join((row.get("name") or "").strip().casefold().split()) == norm_name:
+                raise ValueError(f"指标 {metric_id} 与指标 {row['metric_id']} 的正式名称重复：{name}")
 
     def _preview_metric(self, data, candidate):
         metric_id = candidate["metric_id"]
@@ -1496,66 +1547,5 @@ def _validate_expression(expression, location):
 
 
 def _metric_extra_queries(metric, data):
-    """把可选的时点及关联维度表达式放回其 SQL 作用域。"""
-    snapshot = metric.get("snapshot_config")
-    if snapshot is not None:
-        location = f"指标 {metric['metric_id']} 的快照配置"
-        _object(snapshot, location)
-        if snapshot.get("expected_custom_sql"):
-            yield _nonempty(snapshot["expected_custom_sql"], location)
-        from_sql = _nonempty(snapshot.get("from_sql"), f"{location}的 FROM 定义")
-        predicates = _strings(snapshot.get("base_where", []), f"{location}的过滤条件")
-        if snapshot.get("maturity_expr"):
-            predicates.append(_nonempty(snapshot["maturity_expr"], f"{location}的成熟条件"))
-        where = " WHERE " + " AND ".join(f"({term})" for term in predicates) if predicates else ""
-        for key in ("measure_expr", "historical_due_expr"):
-            if snapshot.get(key):
-                expression = snapshot[key]
-                _validate_expression(expression, f"{location}的 {key}")
-                yield f"SELECT {expression} FROM {from_sql}{where} LIMIT 1"
-        replacements = _object(snapshot.get("historical_replacements", {}), f"{location}的历史替换")
-        for key, expression in replacements.items():
-            _validate_expression(key, f"{location}的历史替换列")
-            yield f"SELECT {key} FROM {from_sql} LIMIT 1"
-            expression = _nonempty(expression, f"{location}的历史替换表达式").replace(
-                "{due}", snapshot.get("historical_due_expr") or "NULL",
-            )
-            _validate_expression(expression, f"{location}的历史替换表达式")
-            yield f"SELECT {expression} FROM {from_sql}{where} LIMIT 1"
-    linked = metric.get("linked_dimensions")
-    if linked is not None:
-        location = f"指标 {metric['metric_id']} 的关联维度"
-        _object(linked, location)
-        if __package__ == "src.catalog":
-            from ..engine.direct_compiler import _join_clause
-        else:
-            from engine.direct_compiler import _join_clause
-
-        source = _nonempty(metric.get("source_table"), f"{location}的源表")
-        target = _nonempty(linked.get("join_table"), f"{location}的关联表")
-        tables = data["entities"]["tables"]
-        graph = _join_graph(data["relations"]["relations"], tables, tables.keys())
-        paths = list(_safe_paths(graph, source, target, 2, {source}))
-        if len(paths) != 1:
-            raise ValueError(f"{location}缺少唯一安全关联路径")
-        from_sql = sql_identifier(source) + "".join(
-            _join_clause(edge, edge["from_table"], edge["to_table"]) for edge in paths[0]
-        )
-        for dimension in _strings(linked.get("dimensions", []), f"{location}的维度列表"):
-            table, column = _field_ref(data, dimension, target)
-            yield f"SELECT {sql_identifier(table)}.{sql_identifier(column)} FROM {from_sql} LIMIT 1"
-        historical = _object(linked.get("historical_snapshot", {}), f"{location}的历史配置")
-        historical_alias = linked.get("join_alias")
-        if historical_alias:
-            from_sql = sql_identifier(source) + "".join(
-                _join_clause(edge, edge["from_table"], historical_alias if edge["to_table"] == target else edge["to_table"])
-                for edge in paths[0]
-            )
-        predicates = _strings(historical.get("extra_where", []), f"{location}的历史条件")
-        where = " WHERE " + " AND ".join(f"({term})" for term in predicates) if predicates else ""
-        for key in ("measure_expr", "expected_measure_expr"):
-            if historical.get(key):
-                expression = historical[key]
-                _validate_expression(expression, f"{location}的 {key}")
-                yield f"SELECT {expression} FROM {from_sql}{where} LIMIT 1"
-        yield f"SELECT 1 FROM {from_sql}{where} LIMIT 1"
+    """兼容留白：参数化 custom_sql 已在主预览 SQL 中直接编译校验。"""
+    return ()

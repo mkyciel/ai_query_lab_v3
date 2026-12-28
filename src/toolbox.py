@@ -459,14 +459,15 @@ class UnifiedToolbox:
         metric = self.catalog.get_metric(metric_id)
         if metric is None:
             return _error("METRIC_NOT_FOUND", "目录中未找到该指标，请先检索指标标识")
-        group = metric.get("conflict_group")
-        # 目录当前只在加载快照中保存口径组说明，单项读取仅携带组标识。
-        groups = self.catalog._data["metrics"].get("conflict_groups", {})
-        promoted = ("base_where", "formula", "compiled_sql", "custom_sql", "default_time_field",
-                    "primary_tables", "snapshot_config", "linked_dimensions", "conflict_group")
+        groups = self.catalog.metric_conflict_groups()
+        conflict_info = next((info for info in groups.values() if metric_id in info["metric_ids"]), None)
+        promoted = ("base_where", "formula", "compiled_sql", "custom_sql", "default_time_field", "primary_tables")
         result = {"ok": True, "metric": {key: value for key, value in metric.items() if key not in promoted},
                   **{key: metric.get(key) for key in promoted},
-                  "conflict_group": {"id": group, "description": groups.get(group)} if group else None}
+                  "conflict_group": {"id": conflict_info["id"], "description": conflict_info["description"],
+                                     "shared_aliases": conflict_info["shared_aliases"],
+                                     "peers": [mid for mid in conflict_info["metric_ids"] if mid != metric_id]}
+                  if conflict_info else None}
         return _clip(result, 2500)
 
     @_tracked

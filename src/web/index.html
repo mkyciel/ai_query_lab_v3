@@ -132,11 +132,13 @@
     </section>
 
     <section id="panel-metadata" role="tabpanel" aria-labelledby="tab-metadata" hidden>
-      <div class="page-heading">
+      <div class="page-heading metadata-heading">
         <div><h2>元数据治理</h2><p id="metadata-version">管理目录定义、审核字段和恢复历史版本。</p></div>
-        <label>目录范围<select id="metadata-scope"><option value="all" selected>全量目录</option><option value="phase1">阶段 1</option></select></label>
+        <div class="metadata-header-controls">
+          <label class="inline-scope">目录范围<select id="metadata-scope"><option value="all" selected>全量目录</option><option value="phase1">阶段 1</option></select></label>
+          <div id="metadata-tools" class="metadata-header-tools" role="group" aria-label="目录全局工具"></div>
+        </div>
       </div>
-      <div id="metadata-tools" class="card governance-tools" role="group" aria-label="目录全局工具"></div>
       <div id="metadata-root" class="metadata-layout"></div>
     </section>
 
