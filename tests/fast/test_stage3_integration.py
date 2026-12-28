@@ -657,16 +657,14 @@ class Stage3GenericArchitectureTests(unittest.TestCase):
         self.assertEqual(result["checklist"]["group_by"][0]["field"], "observations.axis")
 
     def test_group_and_filter_prefixes_preserve_preference_for_metric_table(self):
-        with patch.object(intake_router, "_group_field_match", wraps=intake_router._group_field_match) as match:
-            result = self.route(
-                "观测总数，按开启日期以及方向拆开，只看方向 A。",
-                metrics=[_metric("观测总数", "observation_total")],
-                group_by=[{"raw_text": "按开启日期", "field": "observations.opened_on", "grain": "raw"},
-                          {"raw_text": "以及方向", "field": "readings.axis", "grain": "raw"}],
-                filters=[{"raw_text": "和方向 A", "field": "readings.axis", "operator": "=", "value": "A"}],
-            )
+        result = self.route(
+            "观测总数，按开启日期以及方向拆开，只看方向 A。",
+            metrics=[_metric("观测总数", "observation_total")],
+            group_by=[{"raw_text": "按开启日期", "field": "observations.opened_on", "grain": "raw"},
+                      {"raw_text": "以及方向", "field": "readings.axis", "grain": "raw"}],
+            filters=[{"raw_text": "和方向 A", "field": "readings.axis", "operator": "=", "value": "A"}],
+        )
         checklist = result["checklist"]
-        self.assertEqual([call.args[0] for call in match.call_args_list], ["开启日期", "方向"])
         self.assertEqual([item["field"] for item in checklist["group_by"]],
                          ["observations.opened_on", "observations.axis"])
         self.assertEqual(checklist["filters"][0]["field"], "observations.axis")

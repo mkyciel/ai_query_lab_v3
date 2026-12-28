@@ -11,6 +11,7 @@ from sqlglot import exp
 from sqlglot.errors import SqlglotError
 
 if __package__ == "src":
+    from .attribution_engine import PARTIAL_EVIDENCE_BADGE
     from .chart_recommender import build_caliber_card, recommend_chart
     from .intake_router import checklist_verification_notices
     from .catalog.store import CatalogStore, _text
@@ -19,6 +20,7 @@ if __package__ == "src":
     from .security_policy import SQLExecutionError
     from .verifier import _SQLAnalysis, _uses_aggregate
 else:
+    from attribution_engine import PARTIAL_EVIDENCE_BADGE
     from chart_recommender import build_caliber_card, recommend_chart
     from intake_router import checklist_verification_notices
     from catalog.store import CatalogStore, _text
@@ -332,6 +334,8 @@ def present_result(query_state: dict, catalog: CatalogStore, *, as_of: str = DEF
     verification = dict(query_state.get("verification") or {})
     sql = query_state.get("sql")
     status = query_state.get("status", "error")
+    attribution = query_state.get("attribution_report")
+    partial_evidence = bool(status == "answered" and attribution and attribution.get("unverified_evidence_ids"))
     checked_notices = verification.get("checklist_notices")
     if sql and checked_notices is not None and (verification.get("passed") or verification.get("level") == "unverified"):
         notices = checked_notices
@@ -347,6 +351,7 @@ def present_result(query_state: dict, catalog: CatalogStore, *, as_of: str = DEF
         verification = {"level": "passed", "passed": True, "status": "skipped", "issues": [], "notes": []}
     elif verification:
         verification["status"] = ("blocked" if verification.get("level") == "security_blocked"
+                                  else "partial_evidence" if partial_evidence and verification.get("passed")
                                   else "passed" if verification.get("passed") else "failed")
     if fallback:
         verification["is_fallback"] = True
@@ -363,7 +368,6 @@ def present_result(query_state: dict, catalog: CatalogStore, *, as_of: str = DEF
     clarification = _clarification_options(query_state.get("clarification"), catalog)
     if clarification:
         answer = clarification["answer_text"]
-    attribution = query_state.get("attribution_report")
     if attribution:
         periods = attribution["baseline_vs_target_period"]
         target = periods["target"]
@@ -373,9 +377,17 @@ def present_result(query_state: dict, catalog: CatalogStore, *, as_of: str = DEF
             findings.append(f"**{title}**  " + " ".join(filter(None, (
                 item.get("conclusion"), item.get("contribution_summary"),
             ))))
+        funnel = attribution.get("funnel_conversion_table") or {}
+        drag = [
+            f"{label}为「{stage['stage_label']}」，对整体转化率的影响为 {stage['rate_effect'] * 100:+.4g} 个百分点。"
+            for key, label in (("top_drag_stage", "最大拖累环节"), ("secondary_drag_stage", "次要拖累环节"))
+            if (stage := funnel.get(key))
+        ]
         answer = "\n\n".join(filter(None, [
+            f"{PARTIAL_EVIDENCE_BADGE}。报告引用了仅通过可执行性检查的试跑结果。"
+            if partial_evidence and not fallback else None,
             f"目标期为 {target['start']} 至 {target['end_exclusive']}（不含结束日）。{periods['baseline_notice']}",
-            attribution.get("summary"), *findings, attribution.get("limitations"), answer,
+            attribution.get("summary"), funnel.get("notice"), *drag, *findings, attribution.get("limitations"), answer,
         ]))
     if empty_message:
         explanation = query_state.get("policy_answer") or ""
@@ -385,7 +397,8 @@ def present_result(query_state: dict, catalog: CatalogStore, *, as_of: str = DEF
     elif not answer and sql:
         answer = "查询已完成，结果如下。"
     badge = ("答案未核实" if fallback else "安全拦截" if status == "rejected" else
-             "待确认" if status == "clarified" else "已核实" if verification.get("status") == "passed" and (sql or attribution) else None)
+             "待确认" if status == "clarified" else PARTIAL_EVIDENCE_BADGE if verification.get("status") == "partial_evidence"
+             else "已核实" if verification.get("status") == "passed" and (sql or attribution) else None)
     unverified_reason = query_state.get("unverified_reason")
     summary = build_query_conditions_summary(checklist, catalog) if sql and status != "rejected" else None
     notes = list(dict.fromkeys(checklist.get("chosen_caliber_notes") or ()))
@@ -425,7 +438,7 @@ def present_result(query_state: dict, catalog: CatalogStore, *, as_of: str = DEF
         "tool_calls_total": query_state.get("tool_calls_total", 0), "tool_calls_valid": query_state.get("tool_calls_valid", 0),
         "latency_ms": query_state.get("latency_ms", 0), "catalog_revision": _catalog_revision(catalog),
         "shadow_comparison": query_state.get("shadow_comparison"),
-        "verified_qa_cache_disabled": query_state.get("verified_qa_cache_disabled", False),
+        "verified_qa_cache_disabled": partial_evidence or query_state.get("verified_qa_cache_disabled", False),
         "verified_qa_references": query_state.get("verified_qa_references") or [],
         "chart_spec": None, "caliber_card": None,
     }

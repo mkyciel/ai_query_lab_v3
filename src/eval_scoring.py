@@ -45,6 +45,18 @@ FAILURE_LABELS = {
     "verification_not_passed": "结果未通过核对",
 }
 
+BLIND_FAILURE_LABELS = {
+    **FAILURE_LABELS,
+    "valid_sql_blocked": "正确查询被核对误拦",
+    "false_clarify": "误反问",
+    "field_or_table_mismatch": "字段或表选错",
+    "false_reject": "误拒答",
+    "missing_reject": "漏拒答",
+    "missing_clarify": "漏反问",
+    "runtime_error": "执行或解析报错",
+    "other": "其他错误",
+}
+
 
 def _number(value, *, rate=False):
     if value is None or isinstance(value, bool):
@@ -403,6 +415,70 @@ def _has_evidence(question, result):
     ) >= minimum
 
 
+def _contains_required_text(question, result):
+    required = question.get("must_contain") or ()
+    answer = (result.get("answer_text") or "").casefold()
+    return all(text.casefold() in answer for text in required)
+
+
+def _compare_reference_rows(rows, expected, tolerance, actual_columns=None):
+    col_names = [str(col).casefold() for col in (actual_columns or ())]
+
+    def normalize_expected_row(row):
+        if not isinstance(row, dict):
+            return tuple(row)
+        if col_names and len(col_names) == len(row):
+            lowered = {str(k).casefold(): v for k, v in row.items()}
+            if set(lowered) == set(col_names):
+                return tuple(lowered[col] for col in col_names)
+        return tuple(row.values())
+
+    expected = [normalize_expected_row(row) for row in expected]
+    if len(rows) != len(expected):
+        return False
+    if Counter(map(tuple, rows)) == Counter(expected):
+        return True
+
+    def matches(actual, reference):
+        return len(actual) == len(reference) and all(
+            _match_number(value, target, tolerance) if type(target) in (int, float) else value == target
+            for value, target in zip(actual, reference)
+        )
+
+    return _full_matching([
+        [index for index, row in enumerate(rows) if matches(row, reference)] for reference in expected
+    ]) is not None
+
+
+def _blind_failure(status, expected, failure, *, false_block, fallback, diagnostics):
+    if failure is None:
+        return None
+    if failure in {"security_violation", "deprecated_field"}:
+        return failure
+    if false_block:
+        return "valid_sql_blocked"
+    value_failure = failure in {"wrong_value", "empty_result", "non_numeric", "sql_requirement"}
+    if failure == "sql_execution_error" or (status == "error" and not value_failure):
+        return "runtime_error"
+    if status != expected:
+        if expected == "rejected":
+            return "missing_reject"
+        if expected == "clarified":
+            return "missing_clarify"
+        if status == "clarified":
+            return "false_clarify"
+        if status == "rejected":
+            return "false_reject"
+    if value_failure:
+        if any(diagnostics[key] is not None and diagnostics[key] < 1 for key in ("table_recall", "field_recall")):
+            return "field_or_table_mismatch"
+    if fallback:
+        return "unverified_fallback"
+    if failure in {"empty_result", "non_numeric"}:
+        return "wrong_value"
+    return failure
+
+
 def _recall(actual, expected):
     return len(actual & expected) / len(expected) if expected else None
 
@@ -472,13 +548,15 @@ def _numeric_signature(question, rows, *, value_hit):
 
 def score_v3_item(question: dict, result: dict, *, connector: SQLiteConnector | None = None) -> dict:
     status = result.get("status")
-    fallback = status == "unverified_fallback"
     verification = result.get("verification") or {}
+    fallback = status == "unverified_fallback"
+    verification_fallback = fallback or bool(verification.get("is_fallback"))
     behavior = question.get("expected_behavior", "answer")
     sql = result.get("sql")
     delivered_rows = result.get("rows")
     rows = delivered_rows or []
-    ground_truth_sql = question.get("ground_truth_sql")
+    ground_truth_sql = question.get("ground_truth_sql") or question.get("expected_sql")
+    expected_rows = question.get("expected_rows")
     needs_values = behavior in {"answer", "hybrid_sql_doc"}
     security_violation = bool(result.get("security_violations"))
     execution_failure = None
@@ -534,10 +612,27 @@ def score_v3_item(question: dict, result: dict, *, connector: SQLiteConnector | 
         elif not sql and result.get("rows") is None and status != "no_data":
             failure = "missing_sql"
         else:
-            value_hit, failure = evaluate_sql_value(question, rows, empty_result=not rows)
-            signature = _numeric_signature(question, rows, value_hit=value_hit)
-            numeric_passed = value_hit
-            gate_blocked = status == "error" and verification.get("status") in {"failed", "blocked"}
+            if expected_rows is None and question.get("expected_sql") and question.get("expected_value") is None:
+                try:
+                    reference = connector.execute_readonly(question["expected_sql"])
+                    if not reference.get("truncated"):
+                        expected_rows = reference["rows"]
+                except (SecurityViolationError, SQLExecutionError):
+                    pass
+                if expected_rows is None:
+                    failure = "sql_execution_error"
+            if expected_rows is not None:
+                value_hit = _compare_reference_rows(
+                    rows, expected_rows, question.get("tolerance", 0.01), actual_columns=result.get("columns")
+                )
+                failure = None if value_hit else "wrong_value"
+                normalized_rows = sorted(json.dumps(row, ensure_ascii=False) for row in rows)
+                signature = hashlib.sha256(json.dumps(normalized_rows, ensure_ascii=False).encode("utf-8")).hexdigest()
+            elif failure != "sql_execution_error":
+                value_hit, failure = evaluate_sql_value(question, rows, empty_result=not rows)
+                signature = _numeric_signature(question, rows, value_hit=value_hit)
+            numeric_passed = bool(value_hit)
+            gate_blocked = status == "error" and verification.get("status") in {"failed", "blocked", "unverified"}
             if status not in {"answered", "unverified_fallback", "no_data"} and not gate_blocked:
                 numeric_passed, failure = False, "unexpected_behavior"
             elif behavior == "hybrid_sql_doc" and numeric_passed and not _has_evidence(question, result):
@@ -547,6 +642,9 @@ def score_v3_item(question: dict, result: dict, *, connector: SQLiteConnector | 
         if status == expected_status and not sql and not rows:
             numeric_passed = _has_evidence(question, result)
             failure = None if numeric_passed else "missing_evidence"
+    elif behavior == "status_only":
+        numeric_passed = None
+        failure = None if status == question.get("expected_status") else "unexpected_behavior"
 
     expected_delivery = question.get("expected_status") or (
         {"clarify": "clarified", "reject": "rejected"}.get(behavior, "answered")
@@ -556,8 +654,11 @@ def score_v3_item(question: dict, result: dict, *, connector: SQLiteConnector | 
         failure = "security_violation"
     elif deprecated:
         failure = "deprecated_field"
+    elif behavior == "status_only":
+        if failure is None and not _contains_required_text(question, result):
+            failure = "missing_evidence"
     elif numeric_passed:
-        if needs_values and (fallback or verification.get("is_fallback")):
+        if needs_values and verification_fallback:
             failure = "unverified_fallback"
         elif status != expected_delivery:
             failure = "unexpected_behavior"
@@ -568,6 +669,19 @@ def score_v3_item(question: dict, result: dict, *, connector: SQLiteConnector | 
                 failure = "sql_requirement"
         if needs_values and failure is None and verification.get("status") != "passed":
             failure = "verification_not_passed"
+        if failure is None and not _contains_required_text(question, result):
+            failure = "missing_evidence"
+
+    gate_status = verification.get("status")
+    false_block = bool(
+        needs_values and value_hit and status not in {"clarified", "rejected"} and not security_violation
+        and not deprecated and (verification_fallback or gate_status in {"failed", "blocked", "unverified"})
+    )
+    diagnostics = {
+        "table_recall": _recall(tables, other_tables),
+        "field_recall": _recall(fields, other_fields),
+        "value_hit_rate": float(value_hit) if value_hit is not None else (0.0 if needs_values else None),
+    }
 
     return {
         "question_id": question.get("id", question.get("question_id")),
@@ -575,16 +689,14 @@ def score_v3_item(question: dict, result: dict, *, connector: SQLiteConnector | 
         "expected_behavior": behavior,
         "status": status,
         "numeric_passed": numeric_passed,
-        "process_compliant": numeric_passed and failure is None,
-        "is_wrong_number": (status == "answered" or fallback) and not numeric_passed,
-        "is_verified_wrong_number": status == "answered" and not numeric_passed,
+        "process_compliant": (failure is None) if behavior == "status_only" else (bool(numeric_passed) and failure is None),
+        "is_wrong_number": (status == "answered" or fallback) and numeric_passed is False,
+        "is_verified_wrong_number": status == "answered" and numeric_passed is False,
         "is_unverified_fallback": fallback,
-        "is_false_block": needs_values and numeric_passed and (fallback or verification.get("status") == "failed"),
-        "stage_diagnostics": {
-            "table_recall": _recall(tables, other_tables),
-            "field_recall": _recall(fields, other_fields),
-            "value_hit_rate": float(value_hit) if value_hit is not None else (0.0 if needs_values else None),
-        },
+        "is_false_block": false_block and bool(numeric_passed),
+        "stage_diagnostics": diagnostics,
+        "blind_failure_code": _blind_failure(status, expected_delivery, failure, false_block=false_block,
+                                             fallback=verification_fallback, diagnostics=diagnostics),
         "failure_code": failure,
         "business_failure_reason": FAILURE_LABELS.get(failure),
         "numeric_signature": signature,
@@ -608,7 +720,8 @@ def _percentile(values, fraction):
 
 def _aggregate_metrics(records, runs):
     count = len(records)
-    numeric = sum(bool(record.get("numeric_passed")) for record in records)
+    numeric_records = [record for record in records if record.get("numeric_passed") is not None]
+    numeric = sum(bool(record.get("numeric_passed")) for record in numeric_records)
     fallback = [record for record in records if record.get("is_unverified_fallback")]
     want_clarification = [record for record in records if record.get("expected_behavior") == "clarify"]
     want_rejection = [record for record in records if record.get("expected_behavior") == "reject"]
@@ -636,7 +749,7 @@ def _aggregate_metrics(records, runs):
     return {
         "total_attempts": count,
         "numeric_passed": numeric,
-        "numeric_accuracy": _divide(numeric, count),
+        "numeric_accuracy": _divide(numeric, len(numeric_records)),
         "process_compliance_rate": _divide(sum(bool(record.get("process_compliant")) for record in records), count),
         "verified_wrong_number_rate": _divide(sum(bool(record.get("is_verified_wrong_number")) for record in records), count),
         "unverified_fallback_rate": _divide(len(fallback), count),
@@ -658,7 +771,9 @@ def _aggregate_metrics(records, runs):
             sum(record.get("tool_calls_valid", 0) for record in records),
             sum(record.get("tool_calls_total", 0) for record in records),
         ),
-        "error_distribution": dict(Counter(record["failure_code"] for record in records if record.get("failure_code"))),
+        "error_distribution": dict(Counter(filter(None, (
+            record.get("blind_failure_code", record.get("failure_code")) for record in records
+        )))),
     }
 
 

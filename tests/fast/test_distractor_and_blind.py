@@ -168,6 +168,136 @@ class BlindEvalTests(unittest.TestCase):
             self.assertEqual(manager.get_details(), [])
             self.assertEqual(manager.clear_job()["status"], "idle")
 
+    def test_multiturn_sessions_and_archive_round_trip(self):
+        questions = [f"{PRIVATE_QUESTION} 第 {index} 轮" for index in range(1, 5)]
+        groups = [
+            {"group_id": PRIVATE_TRACE, "category": PRIVATE_QUESTION, "turns": [
+                {"question": questions[0], "expected_status": "clarified", "must_contain": "请选择"},
+                {"question": questions[1], "expected_status": "answered", "expected_sql": PRIVATE_SQL,
+                 "clarification_choice": {"option_id": "option_a"}, "must_contain": ["已确认"]},
+                {"question": questions[2], "expected_status": "answered", "expected_rows": [[1729]],
+                 "expected_sql": PRIVATE_SQL},
+            ]},
+            {"id": "第二组", "category": "A_standard_metric", "turns": [
+                {"question": questions[3], "expected_status": "answered", "expected_rows": [[1729]]},
+            ]},
+        ]
+        choice = groups[0]["turns"][1]["clarification_choice"]
+
+        def runner(question, *, eval_mode, session, clarification_choice=None, turn_id=None, **options):
+            self.assertTrue(eval_mode)
+            call_llm_audited("测试审计", question, [], config={"model": "mock"})
+            if question == questions[0]:
+                self.assertEqual(session, {"turns": []})
+                pending = {"turn_id": "pending", "status": "clarified"}
+                return {**pending, "answer_text": "请选择", "session": {"turns": [pending]}}
+            if question == questions[1]:
+                self.assertEqual(clarification_choice, choice)
+                self.assertEqual(turn_id, "pending")
+                self.assertEqual(session["turns"][-1]["status"], "clarified")
+            elif question == questions[2]:
+                self.assertIsNone(turn_id)
+                self.assertEqual(session["turns"][-1]["status"], "answered")
+            else:
+                self.assertEqual(session, {"turns": []})
+            return {
+                "status": "answered", "sql": PRIVATE_SQL, "rows": [[1729]], "answer_text": "已确认",
+                "is_followup": question == questions[2], "verification": {"level": "passed"},
+                "session": {"turns": [{"status": "answered", "turn_id": "pending"}]},
+            }
+
+        model_response = {"model": "mock", "tool_calls": [], "usage": {}}
+        with TemporaryDirectory() as temp, patch(
+            "llm_audit.request_chat_completion", return_value=model_response
+        ) as model, patch(
+            "llm_audit._write_log"
+        ) as audit:
+            manager = BlindEvalManager(runs_dir=temp)
+            manager.start_job({"groups": groups}, runs=2, concurrency=2, save_summary=True, query_runner=runner)
+            state = self._wait_for(manager, {"finished", "failed"})
+            self.assertEqual(state["status"], "finished")
+            self.assertEqual(state["benchmark_mode"], "multi_turn")
+            summary = state["summary"]
+            for key, value in {
+                "benchmark_mode": "多轮", "total_groups": 4, "groups_passed": 4, "group_pass_rate": 1,
+                "total_questions": 4, "total_attempts": 8, "total_turns": 8, "turns_passed": 8,
+                "turn_accuracy": 1, "runs": 2,
+            }.items():
+                self.assertEqual(summary[key], value, key)
+            self.assertEqual(model.call_count, 8)
+            audit.assert_not_called()
+            details = manager.get_details()
+            self.assertEqual([row["question"]["question"] for row in details], questions * 2)
+            self.assertTrue(details[2]["result"]["is_followup"])
+            self.assertNotIn("session", details[2]["result"])
+            archive = manager.export_proctor_archive()
+            saved, = Path(temp).glob("blind_summary_*.json")
+            with BytesIO(manager.export_summary_excel()) as excel:
+                workbook = load_workbook(excel)
+                cells = list(workbook.active.values)
+                workbook.close()
+            self.assertIn(("全量", "题集模式", "多轮"), cells)
+            self.assertIn(("全量", "通过组数", 4), cells)
+            for output in (archive.decode(), saved.read_text(), str(cells)):
+                for private in (PRIVATE_QUESTION, PRIVATE_SQL, PRIVATE_TRACE, "clarification_choice", "turn_index"):
+                    self.assertNotIn(private, output)
+            restored = manager.import_proctor_archive(archive)
+            self.assertEqual(restored["summary"], summary)
+            self.assertEqual(restored["benchmark_mode"], "multi_turn")
+            self.assertEqual(manager.get_details(), [])
+            manager.start_job(groups, query_runner=runner)
+            self.assertEqual(self._wait_for(manager, {"finished", "failed"})["summary"]["turns_passed"], 4)
+
+    def test_blind_error_distribution_uses_fixed_codes_and_labels(self):
+        category = "A_standard_metric"
+        default = {"status": "answered", "sql": PRIVATE_SQL, "rows": [[1729]],
+                   "verification": {"status": "passed"}}
+        wrong = {**default, "rows": [[1]]}
+        cases = [
+            ("valid_sql_blocked", {}, {**default, "status": "unverified_fallback"}),
+            ("valid_sql_blocked", {}, {**default, "status": "error", "verification": {"level": "failed"}}),
+            ("false_clarify", {}, {"status": "clarified"}),
+            ("field_or_table_mismatch", {"expected_sql": "SELECT expected_field FROM private_reference"}, wrong),
+            ("wrong_value", {}, wrong),
+            ("wrong_value", {}, {**wrong, "status": "error", "verification": {"level": "failed"}}),
+            ("unverified_fallback", {}, {**wrong, "status": "unverified_fallback"}),
+            ("false_reject", {}, {"status": "rejected"}),
+            ("missing_reject", {"expected_status": "rejected"}, default),
+            ("missing_clarify", {"expected_status": "clarified"}, default),
+            ("missing_evidence", {"must_contain": PRIVATE_TRACE}, default),
+            ("runtime_error", {}, None),
+            ("runtime_error", {}, {"status": "answered", "sql": "SELECT FROM", "verification": {"status": "passed"}}),
+        ]
+        expected = {code: sum(item[0] == code for item in cases) for code, _, _ in cases}
+        turns = [{"question": f"{PRIVATE_QUESTION} {index}", "expected_status": "answered", "expected_rows": [[1729]],
+                  **overrides} for index, (_, overrides, _) in enumerate(cases)]
+
+        def runner(question, **options):
+            result = cases[int(question.rsplit(" ", 1)[1])][2]
+            if result is None:
+                raise RuntimeError(PRIVATE_TRACE)
+            return result
+
+        manager = BlindEvalManager()
+        manager.start_job({"groups": [{"id": PRIVATE_TRACE, "category": category, "turns": turns}]}, query_runner=runner)
+        state = self._wait_for(manager, {"finished", "failed"})
+        summary = state["summary"]
+        self.assertEqual(summary["error_distribution"], expected)
+        self.assertEqual(summary["by_category"][category]["error_distribution"], expected)
+        archive = json.loads(manager.export_proctor_archive())
+        self.assertEqual(archive["error_labels"], state["error_labels"])
+        self.assertEqual(set(archive["error_labels"]), set(expected))
+        with BytesIO(manager.export_summary_excel()) as excel:
+            workbook = load_workbook(excel)
+            cells = list(workbook.active.values)
+            workbook.close()
+        for code, count in expected.items():
+            self.assertIn(("全量", archive["error_labels"][code], count), cells)
+            self.assertIn(("标准指标", archive["error_labels"][code], count), cells)
+        for output in (json.dumps(archive, ensure_ascii=False), str(cells)):
+            for private in (PRIVATE_QUESTION, PRIVATE_SQL, PRIVATE_TRACE, "expected_field", "private_reference"):
+                self.assertNotIn(private, output)
+
     def test_cancel_stops_pending_work_and_clear_releases_details(self):
         entered, release = Event(), Event()
         calls = []

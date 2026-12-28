@@ -370,35 +370,12 @@
     }
   ],
   "temporal_point_policy": {
-    "request_pattern": "当时|时点|发生时|历史(?:风险|城市|地区|分层)|(?:申请|进件|授信|放款|下款|借款)(?:时|日|当天|那天)",
-    "event_time_rules": [
-      {
-        "time_field": "disbursement_time",
-        "pattern": "(?:放款|下款)(?:当时|时点|时|日|当天|那天)"
-      },
-      {
-        "time_field": "apply_time",
-        "pattern": "(?:申请|进件|授信|支用)(?:当时|时点|时|日|当天|那天)"
-      }
-    ],
-    "source_class_rules": [
-      {
-        "class_id": "DwdCreditApplication",
-        "pattern": "授信|进件",
-        "is_default": true
-      },
-      {
-        "class_id": "DwdLoanApplication",
-        "pattern": "借款|支用",
-        "is_default": false
-      }
-    ]
+    "request_pattern": "当时|时点|发生时|历史(?:风险|城市|地区|分层)|(?:申请|进件|授信|放款|下款|借款)(?:时|日|当天|那天)"
   },
   "attribution_guidance": [
     "优先使用相关 DWD 主事实表逐笔取数，只有用户明确指定日报口径时才考虑 DWS 日报。"
   ],
   "selection_notes": [
-    "营销活动本身的实际支出是 dim_mkt_campaign.actual_spend，属于活动属性，返回 none 交给下游本体层。",
     "渠道日投放总花费是 dws_mkt_channel_cost_daily.total_cost，不可代替营销活动的实际支出。"
   ],
   "domains": [

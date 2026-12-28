@@ -165,7 +165,8 @@
       "metric_type": "atomic",
       "aliases": [
         "广告与渠道支出",
-        "投放总成本"
+        "投放总成本",
+        "获客费用"
       ],
       "domain": "获客营销",
       "answer_type": "scalar_number",
@@ -225,7 +226,6 @@
       "metric_type": "composite",
       "aliases": [
         "CAC",
-        "获客费用",
         "注册成本",
         "注册获客成本"
       ],
@@ -241,7 +241,7 @@
         "mkt_ad_reg_user_cnt"
       ],
       "formula": "ROUND(1.0 * {mkt_acq_cost_amt} / NULLIF({mkt_ad_reg_user_cnt}, 0), 2)",
-      "compiled_sql": "WITH _ref_0(val) AS (\nSELECT SUM(total_cost) AS val FROM \"dws_mkt_channel_cost_daily\"\n), _ref_1(val) AS (\nSELECT SUM(registered_users) AS val FROM \"dws_mkt_channel_cost_daily\"\n)\nSELECT ROUND ( 1.0 * CAST((SELECT val FROM _ref_0) AS REAL) / NULLIF ( CAST((SELECT val FROM _ref_1) AS REAL) , 0 ) , 2 ) AS val",
+      "compiled_sql": "WITH part_0(val) AS (\nSELECT SUM(total_cost) AS val FROM \"dws_mkt_channel_cost_daily\"\n), part_1(val) AS (\nSELECT SUM(registered_users) AS val FROM \"dws_mkt_channel_cost_daily\"\n) SELECT ROUND(1.0 * part_0.val / NULLIF(part_1.val, 0), 2) AS val FROM part_0, part_1",
       "last_preview_value": 727.59,
       "sql_tables": [
         "dws_mkt_channel_cost_daily"

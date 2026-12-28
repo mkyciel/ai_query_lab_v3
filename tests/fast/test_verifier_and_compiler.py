@@ -269,13 +269,13 @@ class VerifierTests(_DatabaseTestCase):
                 self.assertEqual(result["retry_prompt"], "")
 
     def test_v2_physical_columns_through_cte_and_deprecated_replacement(self):
-        template = """WITH q(amount_value) AS (SELECT l.{} FROM dwd_loan_application l)
+        template = """WITH q(amount_value) AS (SELECT l.{} FROM dwd_loan_application l WHERE l.loan_status = 'disbursed')
                       SELECT SUM(amount_value) FROM q"""
         checklist = _checklist("loan_suc_amt")
         passed = self.verify(template.format("loan_amount"), checklist)
         self.assert_passed(passed)
         self.assertEqual(passed["used_tables"], ["dwd_loan_application"])
-        self.assertEqual(passed["used_fields"], ["dwd_loan_application.loan_amount"])
+        self.assertEqual(passed["used_fields"], ["dwd_loan_application.loan_amount", "dwd_loan_application.loan_status"])
         self.assert_rule_failed("V2", self.verify(template.format("loan_amt"), checklist), "loan_amount")
         self.assert_rule_failed("V2", self.verify("SELECT COUNT(*) FROM unregistered_fixture"), "未登记")
 
@@ -309,14 +309,13 @@ class VerifierTests(_DatabaseTestCase):
     def test_v4_metric_coverage_and_missing_required_filter(self):
         sql = "SELECT SUM(disbursed_amount) FROM dwd_loan_application"
         checklist = _checklist("loan_suc_amt", filters=[_filter("dwd_loan_application.loan_status", "disbursed")])
-        result = self.verify(sql, checklist)
-        self.assert_passed(result)
-        self.assertEqual(result["level"], "passed_with_notes")
-        self.assertIn("固定口径", result["notes"][0])
+        self.assert_rule_failed("V4", self.verify(sql, checklist), "缺少标准指标")
+        sql += " WHERE loan_status = 'disbursed'"
+        self.assert_passed(self.verify(sql, checklist))
         checklist["filters"].append(_filter("dwd_loan_application.term_months", 12))
         self.assert_rule_failed("V4", self.verify(sql, checklist), "未包含在所选指标固定口径中")
-        self.assert_passed(self.verify(sql + " WHERE term_months = 12", checklist))
-        self.assert_rule_failed("V4", self.verify(sql + " WHERE term_months != 12", checklist))
+        self.assert_passed(self.verify(sql + " AND term_months = 12", checklist))
+        self.assert_rule_failed("V4", self.verify(sql + " AND term_months != 12", checklist))
 
     def test_v4_metric_tables_reject_isolated_source_and_accept_explicit_override(self):
         with TemporaryDirectory() as directory:
@@ -419,13 +418,14 @@ class VerifierTests(_DatabaseTestCase):
 
     def test_v5_group_alias_position_rollup_and_temporal_interval(self):
         checklist = _checklist("loan_suc_order_cnt", group_by=[_group("dwd_loan_application.product_id")])
-        sql = """WITH q AS (SELECT product_id AS detail, product_type AS category FROM dwd_loan_application)
+        sql = """WITH q AS (SELECT product_id AS detail, product_type AS category
+                 FROM dwd_loan_application WHERE loan_status = 'disbursed')
                  SELECT {} AS dimension, COUNT(*) FROM q GROUP BY {}"""
         self.assert_passed(self.verify(sql.format("detail", "dimension"), checklist))
         self.assert_passed(self.verify(sql.format("detail", "1"), checklist))
         self.assert_rule_failed("V5", self.verify(sql.format("category", "1"), checklist), "product_type")
         self.assert_rule_failed("V5", self.verify("""WITH q AS (
-            SELECT product_id, COUNT(*) AS total FROM dwd_loan_application GROUP BY 1
+            SELECT product_id, COUNT(*) AS total FROM dwd_loan_application WHERE loan_status = 'disbursed' GROUP BY 1
         ) SELECT SUM(total) FROM q""", checklist))
         checklist = _checklist("credit_apply_order_cnt", time_conditions=[
             _time("dwd_credit_application.apply_time", "2026-01-01", "2026-07-01"),

@@ -108,6 +108,9 @@ window.TraceInspector = (() => {
   ];
 
   function outcome(data) {
+    if (data.verification_badge === "部分证据未核实") {
+      return badge(data.verification_badge, "warn");
+    }
     if (data.status === "unverified_fallback" || data.verification_badge === "答案未核实") {
       return badge("答案未核实", "warn");
     }
@@ -353,6 +356,9 @@ window.ExecutionFlow = (() => {
 
   function render(definition, data, api) {
     const trace = data?.flow_trace;
+    const partial = data?.verification_badge === "部分证据未核实";
+    const endLabel = end => partial && end.id === "unverified" && trace?.end === end.id ?
+      data.verification_badge : end.name;
     const steps = [...(trace?.steps || [])].sort((a, b) => a.seq - b.seq);
     const nodes = new Map(definition.nodes.map(node => [node.id, node]));
     const ends = new Map(definition.end_states.map(end => [end.id, end]));
@@ -470,7 +476,7 @@ window.ExecutionFlow = (() => {
       const step = run ? (cursor?.node_id === selected ? cursor : visits[0]) : null;
       const endState = ends.get(selected);
       if (!node) {
-        detail.append(endState ? el("div", {}, el("h4", {}, endState.name, " · 终点状态"),
+        detail.append(endState ? el("div", {}, el("h4", {}, endLabel(endState), " · 终点状态"),
           empty(run && trace?.end === selected ? "本次执行停在此状态。" : "这是链路中登记的终点状态。")) :
           empty("当前定义未收录这一步"));
         return;
@@ -558,7 +564,7 @@ window.ExecutionFlow = (() => {
       definition.end_states.map(end => {
         const [symbol, tone] = endIcons[end.id] || ["·", "neutral"];
         const card = button(el("span", {class: "flow-end-label"},
-          el("span", {class: "flow-end-icon", "aria-hidden": "true"}, symbol), end.name),
+          el("span", {class: "flow-end-icon", "aria-hidden": "true"}, symbol), endLabel(end)),
           () => choose(end.id), {class: `flow-end ${tone}`});
         cards.set(end.id, card);
         return card;

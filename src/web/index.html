@@ -86,13 +86,14 @@
         </section>
         <section class="card">
           <div class="section-head"><h3>本地盲测考场</h3><span id="blind-state" class="badge neutral">暂无任务</span></div>
-          <p class="muted">逐题题面、标准 SQL 与执行轨迹仅保存在本次服务进程的内存中。</p>
+          <p class="muted">支持单轮 JSON 题集（<code>questions</code>）和多轮 JSON 题集（<code>groups</code>，组格式同 <code>multi_turn_dev_v3.json</code>）。也可上传脱敏 JSON 归档恢复汇总。</p>
+          <p class="muted">逐题、逐轮明细仅驻留本次任务内存，可在当前页面查看。导出文件仅含脱敏统计。</p>
           <form id="blind-form" class="toolbar">
-            <label>题集文件<input id="blind-file" type="file" accept=".json,application/json" required></label>
+            <label>题集或脱敏归档<input id="blind-file" type="file" accept=".json,application/json" required></label>
             <label>范围<select id="blind-scope"><option value="phase1">阶段 1</option><option value="all">全量目录</option></select></label>
-            <label>轮数<input id="blind-runs" type="number" min="1" max="20" value="3" required></label>
+            <label>重复评测次数<input id="blind-runs" type="number" min="1" max="20" value="3" required></label>
             <label>并发数<input id="blind-concurrency" type="number" min="1" max="32" value="4" required></label>
-            <button class="primary" type="submit">启动盲测</button>
+            <button class="primary" type="submit">上传并处理</button>
           </form>
           <div class="progress-line"><progress id="blind-progress" max="1" value="0" aria-label="盲测进度"></progress><span id="blind-count">0 / 0</span></div>
           <div class="actions">
@@ -103,7 +104,7 @@
             <button id="blind-clear" type="button" disabled>清除任务</button>
           </div>
           <p id="blind-message" class="feedback" role="status"></p>
-          <div id="blind-summary"></div><div id="blind-detail-list" class="stack"></div>
+          <div id="blind-summary" class="stack"></div><div id="blind-detail-list" class="stack"></div>
         </section>
         <section class="card">
           <div class="section-head"><h3>干扰表抗干扰测试</h3><span id="distractor-e2e-state" class="badge neutral">暂无任务</span></div>

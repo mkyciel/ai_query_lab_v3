@@ -549,27 +549,28 @@ class AttributionAndDeliveryRegressionTests(unittest.TestCase):
     def assert_rule(self, rule, result):
         self.assertIn(rule, {item["rule_id"] for item in result["issues"]}, result)
 
-    def test_inferred_metrics_yield_to_question_source_and_time(self):
+    def test_inferred_metrics_are_retained_without_asserting_literal_equivalence(self):
         cases = (
             ("2026年10月催收打过电话的案件有多少个", "催收打过电话的案件有多少个",
-             "coll_entry_case_cnt", "dwd_coll_case.entry_date", "dwd_coll_action.action_time"),
+             "coll_entry_case_cnt", "dwd_coll_case.entry_date"),
             ("2025年营销活动实际一共花了多少钱，按投放渠道分一下", "实际一共花了多少钱",
-             "mkt_acq_cost_amt", "dws_mkt_channel_cost_daily.stat_date", "dim_mkt_campaign.start_date"),
+             "mkt_acq_cost_amt", "dws_mkt_channel_cost_daily.stat_date"),
         )
-        for question, raw, guess, guessed_time, expected_time in cases:
+        for question, raw, guess, expected_time in cases:
             with self.subTest(guess=guess):
                 grouped = guess == "mkt_acq_cost_amt"
                 checklist = self.route(
                     question, metrics=[dict(_metric(raw, guess), match="inferred")],
-                    time_conditions=[{"raw_text": question.split("年")[0] + "年", "time_event": guessed_time}],
+                    time_conditions=[{"raw_text": question.split("年")[0] + "年", "time_event": expected_time}],
                     group_by=([{"raw_text": "按投放渠道分一下", "field": "dws_mkt_channel_cost_daily.channel"}]
                               if grouped else []),
                 )
-                self.assertIsNone(checklist["metrics"][0]["metric_id"])
-                self.assertEqual(checklist["metrics"][0]["match"], "unmapped")
+                self.assertEqual(checklist["metrics"][0]["metric_id"], guess)
+                self.assertEqual(checklist["metrics"][0]["match"], "inferred")
+                self.assertTrue(checklist.get("chosen_caliber_notes"))
                 self.assertEqual(checklist["time_conditions"][0]["time_event"], expected_time)
                 if grouped:
-                    self.assertEqual(checklist["group_by"][0]["field"], "dim_mkt_campaign.channel_code")
+                    self.assertEqual(checklist["group_by"][0]["field"], "dws_mkt_channel_cost_daily.channel")
         metric = _metric("实际花费", "mkt_acq_cost_amt")
         sql = "SELECT SUM(actual_spend) FROM dim_mkt_campaign"
         for match in ("inferred", "unmapped"):
@@ -624,8 +625,8 @@ class AttributionAndDeliveryRegressionTests(unittest.TestCase):
         question = "2026年6月较7月按资金到账时间统计放款金额，为什么下降？"
         caller = Mock(side_effect=[
             _intake(intent="attribution_analysis", metrics=[_metric("放款金额", "loan_suc_amt")],
-                    time_conditions=[{"raw_text": "2026年6月", "time_event": "dwd_loan_application.fund_arrival_time"},
-                                     {"raw_text": "7月", "time_event": "dwd_loan_application.fund_arrival_time"}]),
+                    time_conditions=[{"raw_text": period, "time_event": "dwd_loan_application.fund_arrival_time",
+                                      "evidence_text": "资金到账时间"} for period in ("2026年6月", "7月")]),
             _response(calls=[_report("6月的变化量为 {{ref:change}}。")]),
         ])
         result = pipeline.run_query_v3(question, catalog=self.catalog, llm_caller=caller, eval_mode=True)
@@ -645,12 +646,17 @@ class AttributionAndDeliveryRegressionTests(unittest.TestCase):
         for intent in ("attribution_analysis", "data_query"):
             caller = Mock(return_value=_intake(
                 intent=intent, metrics=[_metric("放款金额", "loan_suc_amt")],
-                time_conditions=[{"raw_text": "2026年6月", "time_event": unreachable}],
+                time_conditions=[{"raw_text": "2026年6月", "time_event": unreachable, "evidence_text": "调整前应还日"}],
             ))
             result = pipeline.run_query_v3(question, catalog=self.catalog, llm_caller=caller, eval_mode=True)
-            self.assertEqual(result["status"], "no_data")
-            self.assertIn(unreachable, result["answer_text"])
+            self.assertEqual(result["status"], "clarified")
+            self.assertIsNone(result["checklist"]["time_conditions"][0]["time_event"])
+            self.assertNotIn(unreachable, {option["field"] for option in result["clarification"]["options"]})
             self.assertTrue(all(call.args[0] == "入口判定" for call in caller.call_args_list))
+        with self.assertRaisesRegex(ValueError, unreachable):
+            attribution_loop._time_field({"metrics": [_metric("放款金额", "loan_suc_amt")],
+                                          "time_conditions": [{"time_event": unreachable, "time_event_explicit": True}]},
+                                         self.catalog, self.catalog.get_metric("loan_suc_amt"), ["dwd_loan_application"])
 
     def test_each_attribution_finding_requires_bound_reference_in_conclusion_or_contribution(self):
         source = attribution_engine.compute_dimension_variance_table(
@@ -722,6 +728,7 @@ class AttributionAndDeliveryRegressionTests(unittest.TestCase):
                 "end_exclusive": "2027-01-01", "time_mode": "range"}
         sql = """SELECT SUM(c.approved_amount) FROM dwd_credit_application c
             WHERE c.apply_time >= '2026-01-01' AND c.apply_time < '2027-01-01'
+              AND c.credit_status = 'approved'
               AND EXISTS (SELECT 1 FROM dwd_loan_application l WHERE l.credit_apply_id = c.credit_apply_id
               AND l.disbursement_time >= c.decision_time AND l.loan_status = 'disbursed')"""
         guessed_filters = (
@@ -1029,7 +1036,9 @@ class GovernanceTests(unittest.TestCase):
              lambda: self.store._data["policies"]["guardrail_rules"]["security_rules"][0]["answer_text"]
              == "治理验证拒答话术"),
             ("intent-examples", {"examples": example},
-             lambda: pipeline.intake_router._attribution_intent("治理波动示例", self.store)),
+             lambda: "治理波动示例" in json.loads(intake_router._intake_messages(
+                 "治理波动示例", "2027-01-15", self.store, "all", {},
+             )[1]["content"])["意图例句"]["attribution_analysis"]),
             ("attribution-guidance", {"attribution_guidance": ["按已登记口径核对变化。"]},
              lambda: self.store._data["policies"]["attribution_guidance"] == ["按已登记口径核对变化。"]),
             ("domains-and-period", domains,

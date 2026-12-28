@@ -14,7 +14,7 @@ from engine.tool_loop import SQL_GUIDANCE
 from intake_router import analyze_and_route, check_checklist_omissions
 from presenter import build_query_conditions_summary
 from project_paths import DEFAULT_AS_OF, EVAL_DIR
-from test_phase1_round1_mustfix import condition, group, metric, response, standard_checklists
+from tests.fast.test_phase1_round1_mustfix import condition, group, metric, response, standard_checklists
 from time_resolver import extract_time_coverage
 from verifier import verify_before_delivery
 

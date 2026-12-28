@@ -44,6 +44,7 @@ _COMPUTE = _tool("compute_variance_table", "按已登记指标和维度计算两
 _SUBMIT = _tool("submit_attribution_report", "提交待程序核对的归因报告", {
     "summary_template": "string", "key_findings": "array", "limitations": "string",
     "citations": "array", "evidence_call_ids": ["array", "null"],
+    "top_drag_stage": {"type": ["string", "null"], "description": "程序算表中最大拖累环节的 row_key"},
 }, ["summary_template", "key_findings", "limitations", "citations"])
 
 
@@ -150,10 +151,10 @@ _ROW_COLUMNS = {
 }
 
 
-def _table_summary(table, *, compact=False):
+def _table_summary(table, *, compact=False, max_rows=6):
     rows = sorted(table["rows"], key=lambda row: abs(
         row["total_effect"] if row.get("total_effect") is not None else row.get("delta") or 0
-    ), reverse=True)[:6]
+    ), reverse=True)[:max_rows]
     columns = _ROW_COLUMNS[table["kind"]]
     total = {key: table["total"][key] for key in columns if table["total"].get(key) is not None}
 
@@ -260,7 +261,8 @@ def run_attribution_loop(question, checklist, catalog, connector, *, as_of, cont
         candidates = sorted(tree["funnel_candidates"], key=lambda item: (
             item["metric_id"] not in requested_metrics, item["candidate_basis"] != "共享主表",
         ))
-        funnel_ids = dict.fromkeys([*requested_metrics, *components, *(
+        stage_ids = attribution.funnel_stage_ids(catalog, tree)
+        funnel_ids = dict.fromkeys([*(stage for stage in stage_ids if stage != metric_id), *requested_metrics, *components, *(
             item["metric_id"] for item in candidates if item["candidate_basis"] == "共享主表"
         )])
         def dimension_order(item):
@@ -271,7 +273,7 @@ def run_attribution_loop(question, checklist, catalog, connector, *, as_of, cont
         dimensions_to_compute = [(metric_id, item["field"])
                                  for item in sorted(dimensions, key=dimension_order)[:6]]
         funnel_to_compute = [(identifier, None) for identifier in
-                             list(funnel_ids)[:max(6, len(set(requested_metrics)))]]
+                             list(funnel_ids)[:max(6, len(set((*stage_ids, *requested_metrics))))]]
         for identifier, dimension in funnel_to_compute + dimensions_to_compute:
             try:
                 add_table(identifier, dimension)
@@ -292,7 +294,11 @@ def run_attribution_loop(question, checklist, catalog, connector, *, as_of, cont
     base = {"target_metric_id": metric_id, "target_metric_name": metric.get("name") or metric_id,
             "decomposition_kind": main["kind"], "baseline_vs_target_period": periods,
             "decomposition_tree": tree, "candidate_dimensions": dimensions}
-    summaries = [_table_summary(table, compact=True) for table in tables.values()]
+    funnel = attribution.compute_funnel_conversion_table(stage_ids, tables)
+    if funnel:
+        base.update(funnel_conversion_table=funnel, top_drag_stage=funnel["top_drag_stage"],
+                    secondary_drag_stage=funnel["secondary_drag_stage"])
+    summaries = [_table_summary(table, compact=True, max_rows=3 if funnel else 6) for table in tables.values()]
     recorder.finish_step(ctx_step,
                          output_summary=f"已计算 {len(summaries)} 张变化表",
                          raw_output={**base, "分组行字段顺序": _ROW_COLUMNS, "变化表": summaries})
@@ -300,33 +306,45 @@ def run_attribution_loop(question, checklist, catalog, connector, *, as_of, cont
     prompt_tree = {key: tree[key] for key in node_keys}
     prompt_tree["children"] = [{key: item[key] for key in node_keys} for item in tree["children"]]
     prompt_tree["funnel_candidates"] = [
-        {key: item[key] for key in ("metric_id", "label", "candidate_basis")} for item in candidates[:8]
+        {key: item[key] for key in ("metric_id", "label", "candidate_basis")} for item in candidates[:(6 if funnel else 8)]
     ]
     prompt_dimensions = [{key: item[key] for key in ("field", "label", "hop")}
-                         for item in sorted(dimensions, key=dimension_order)[:8]]
+                         for item in sorted(dimensions, key=dimension_order)[:(6 if funnel else 8)]]
+    prompt_base = {**base, "decomposition_tree": prompt_tree, "candidate_dimensions": prompt_dimensions}
+    if funnel:
+        for key in ("top_drag_stage", "secondary_drag_stage"):
+            prompt_base[key] = funnel[key]["row_key"] if funnel[key] else None
+        prompt_base["funnel_conversion_table"] = {
+            "table_id": funnel["table_id"], "overall_delta_pp": funnel["overall_delta_pp"],
+            "rows": [{key: row[key] for key in ("row_key", "stage_label", "baseline_value", "target_value",
+                                               "delta_pp", "rate_effect", "contribution_share")}
+                     for row in funnel["rows"]],
+        }
     messages = [
         {"role": "system", "content": (
             "你负责研判两期波动。只依据已执行结果，区分数据观察与未经证实的外部原因。"
             "提交时所有统计数字用 {{ref:编号}} 令牌，引用项含 ref_id、source_id、row_key、column、op。"
-            "重要：程序会直接用格式化数值替换令牌，数值可能自带百分号或百分点。"
+            "两期变化优先用 op=transition，column=target_value，程序会带上指标或分组名称、基期、期末和变化标签。"
+            "单独引用基期值或期末值时只能描述该期间的水平，变化量和变化率必须使用对应算法。"
             "summary_template、发现的 title、conclusion、contribution_summary 和 limitations 均禁止手写统计数字，"
             "百分比令牌之后也不要重复写 %。"
-            "正确示例：指标值由基期 {{ref:r1}} 降至目标期 {{ref:r2}}，变化 {{ref:r3}}（降幅 {{ref:r4}}）。"
-            "错误示例：指标值 {{ref:r1}} 由 120 降至 100，或 {{ref:r4}}%。"
-            "op 可用 value、delta、pct_change、contribution_share、rate_effect 或 mix_effect。"
+            "例如直接写「{{ref:r1}}。」并把 r1 绑定到同一行的结构化变化。"
+            "op 可用 transition、value、delta、pct_change、contribution_share、rate_effect 或 mix_effect。"
             "总体的 row_key 为「总体」，试跑结果的行号从字符串「0」起。"
             "聚焦 3～5 条最核心发现，使用 r1 至 r16 这样的简短引用编号。"
             "每条发现的 conclusion 或 contribution_summary 必须含至少一个本次证据的引用令牌。"
             "每条发现包括 title、conclusion、contribution_summary、citations。报告必须明确说明数据边界。"
             "发现的 citations 可直接列出顶层 citations 中定义的 ref_id，"
             "evidence_call_ids 可列出本次有效的程序算表和试跑编号。"
-            "初始上下文已提供各单维拆解和同主表漏斗指标的两期变化，请直接据此定位变化最大的维度组合。"
+            "初始上下文提供各单维拆解和候选指标的两期变化。若有 funnel_conversion_table，"
+            "整体漏斗的最大拖累环节以程序给出的 top_drag_stage 为准，提交时直接填写该 row_key。"
+            "漏斗算表可使用其 table_id 和 row_key 作证据，次要拖累见 secondary_drag_stage。"
             "分组行按指标类型使用对应的字段顺序，预览数值仅用于定位，提交时引用原始结果。"
             "最多再用一至两轮追查：用 compute_variance_table 的 extra_filters 做交叉下钻，"
-            "或用 dry_run_sql 验证交叉客群的漏斗环节和两期表现，随后立即调用 submit_attribution_report。"
+            "或用 dry_run_sql 试跑交叉客群的漏斗环节和两期表现，随后立即调用 submit_attribution_report。"
+            "试跑证据只验证可执行性，引用后报告会标为部分证据未核实。"
         )},
-        {"role": "user", "content": dump_json({"问句": question, **base, "变化表": summaries, "分组行字段顺序": _ROW_COLUMNS,
-                                             "decomposition_tree": prompt_tree, "candidate_dimensions": prompt_dimensions,
+        {"role": "user", "content": dump_json({"问句": question, **prompt_base, "变化表": summaries, "分组行字段顺序": _ROW_COLUMNS,
                                              "取数指导": catalog._data["policies"].get("attribution_guidance", [])})},
     ]
     schemas = toolbox.openai_tool_schemas([
@@ -339,7 +357,8 @@ def run_attribution_loop(question, checklist, catalog, connector, *, as_of, cont
     last_prompt_tokens = previous_chars = 0
 
     def output(payload, status, verification, reason=None):
-        report = {key: payload.get(key) for key in ("summary", "key_findings", "limitations", "citations")}
+        report = {key: payload.get(key) for key in ("summary", "key_findings", "limitations", "citations",
+                                                    "evidence_call_ids", "unverified_evidence_ids", "verification_badge")}
         report["key_findings"] = [
             {key: item.get(key) or ([] if key == "citations" else "") for key in (
                 "title", "conclusion", "contribution_summary", "citations",
@@ -416,8 +435,9 @@ def run_attribution_loop(question, checklist, catalog, connector, *, as_of, cont
                         result, valid = toolbox.execute_tool_call(name, args)
                         if result["ok"]:
                             identifier = f"call_{len(calls) + 1}"
-                            result = _clip({**result, "tool_call_id": identifier}, 4000, drop=("rows",))
+                            result = {**result, "tool_call_id": identifier}
                             calls[identifier] = {"tool_name": name, "sql": args["sql"], "result": result}
+                            result = _clip(result, 4000, drop=("rows",))
                     elif name in {item["function"]["name"] for item in schemas[:-2]}:
                         result, valid = toolbox.execute_tool_call(name, function["arguments"])
                     else:
@@ -447,12 +467,14 @@ def run_attribution_loop(question, checklist, catalog, connector, *, as_of, cont
                                          format_error)
             checked = attribution.render_and_verify_attribution_report(
                 draft, tables, calls, catalog, periods=(resolved["target_period"], resolved["baseline_period"]),
+                funnel_conversion_table=funnel,
             )
             if draft is None:
                 checked["instructions"] = [format_error]
             tool_valid += isinstance(draft, dict)
             unsafe = any(item["code"] == "V-ATTR-1" for item in checked["issues"])
-            recorder.finish_step(checking, output_summary="归因证据核对通过" if checked["ok"] else "归因证据核对未通过",
+            recorder.finish_step(checking, output_summary=checked["report"]["verification_badge"]
+                                 if checked["ok"] else "归因证据核对未通过",
                                  checks=[{"rule": f"V-ATTR-{index}", "passed": not any(
                                      item["code"] == f"V-ATTR-{index}" for item in checked["issues"]
                                  )} for index in range(1, 4)], raw_input=draft, raw_output=checked)
@@ -461,7 +483,9 @@ def run_attribution_loop(question, checklist, catalog, connector, *, as_of, cont
                 return rejected_result(catalog, as_of, execution_verification(
                     SecurityViolationError("归因报告中存在未通过安全校验的执行证据")))
             if checked["ok"]:
-                return output(checked["report"], "answered", {"passed": True, "level": "passed", "issues": []})
+                report = checked["report"]
+                level = "partial_evidence" if report["unverified_evidence_ids"] else "passed"
+                return output(report, "answered", {"passed": True, "level": level, "issues": []})
             if retries >= flow.ATTRIBUTION_VERIFY_RETRIES:
                 break
             retries += 1

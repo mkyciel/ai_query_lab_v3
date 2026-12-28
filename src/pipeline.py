@@ -13,6 +13,7 @@ from time import monotonic
 
 if __package__ == "src":
     from . import flow_definition as flow, intake_router, presenter, verifier
+    from .attribution_engine import PARTIAL_EVIDENCE_BADGE
     from .catalog.store import CatalogStore
     from .db_connector import QueryContext, SQLiteConnector
     from .engine import attribution_loop, direct_compiler, fallback, tool_loop
@@ -31,6 +32,7 @@ else:
     import intake_router
     import presenter
     import verifier
+    from attribution_engine import PARTIAL_EVIDENCE_BADGE
     from catalog.store import CatalogStore
     from db_connector import QueryContext, SQLiteConnector
     from engine import attribution_loop, direct_compiler, fallback, tool_loop
@@ -518,6 +520,8 @@ def run_query_v3(
     response = presenter.present_result(state.response_state(), catalog, as_of=as_of, recorder=recorder)
     end = {"answered": "verified", "no_data": "no_data", "unverified_fallback": "unverified",
            "clarified": "clarify", "rejected": "rejected"}.get(response["status"], "error")
+    if response["status"] == "answered" and response["verification_badge"] == PARTIAL_EVIDENCE_BADGE:
+        end = "unverified"
     recorder.link(recorder.last_seq(), end)
     recorder.finish(end)
     recorder.summarize(route=state.route, status=response["status"],

@@ -3,25 +3,33 @@
 from __future__ import annotations
 
 import math
+from collections import Counter
 from collections.abc import Mapping
 from pathlib import Path
 
 if __package__:
-    from .eval_scoring import FAILURE_LABELS
+    from .eval_scoring import BLIND_FAILURE_LABELS
     from .project_paths import PROJECT_ROOT
 else:
-    from eval_scoring import FAILURE_LABELS
+    from eval_scoring import BLIND_FAILURE_LABELS
     from project_paths import PROJECT_ROOT
 
 
 BLIND_NAME_PREFIXES = ("test_", "blind_", "paraphrase_", "v2_test_", "external_")
 _PUBLIC_PATHS = (Path("eval/dev_benchmark_v2.json"), Path("eval/multi_turn_dev_v3.json"))
 _BLIND_SPLITS = {"test", "blind", "external", "paraphrase"}
+BENCHMARK_MODE_LABELS = {"single_turn": "单轮", "multi_turn": "多轮"}
 
 _METRIC_LABELS = {
-    "runs": "评测轮数",
+    "runs": "重复评测次数",
     "total_questions": "题目总数",
     "total_attempts": "评测总次数",
+    "total_groups": "会话组总次数",
+    "groups_passed": "通过组数",
+    "group_pass_rate": "组通过率",
+    "total_turns": "会话轮次总数",
+    "turns_passed": "通过轮次",
+    "turn_accuracy": "轮次通过率",
     "numeric_passed": "数值通过次数",
     "numeric_accuracy": "数值正确率",
     "process_compliance_rate": "过程合规率",
@@ -107,7 +115,7 @@ def is_blind_benchmark(benchmark_path=None, *, benchmark=None, report=None, repo
                     sources.append(path)
         if _has_blind_name(item.get("name")):
             return True
-        for key in ("metadata", "benchmark", "questions", "records"):
+        for key in ("metadata", "benchmark", "questions", "records", "groups", "turns"):
             nested = item.get(key)
             if key == "benchmark" and isinstance(nested, (str, Path)):
                 sources.append(nested)
@@ -131,7 +139,7 @@ def _error_summary(data):
     summary = {}
     for code, count in data.items():
         if type(count) is int and count >= 0:
-            safe_code = code if code in FAILURE_LABELS else "other"
+            safe_code = code if code in BLIND_FAILURE_LABELS else "other"
             summary[safe_code] = summary.get(safe_code, 0) + count
     return summary
 
@@ -139,6 +147,11 @@ def _error_summary(data):
 def blind_summary(report: dict) -> dict:
     """保留固定指标及数值，将未知分类与错误名称匿名化。"""
     summary = _numeric_summary(report)
+    mode = report.get("benchmark_mode")
+    if isinstance(mode, str):
+        label = BENCHMARK_MODE_LABELS.get(mode, mode)
+        if label in BENCHMARK_MODE_LABELS.values():
+            summary["benchmark_mode"] = label
     if isinstance(report.get("error_distribution"), Mapping):
         summary["error_distribution"] = _error_summary(report["error_distribution"])
     if isinstance(report.get("by_category"), Mapping):
@@ -157,6 +170,12 @@ def blind_summary(report: dict) -> dict:
                 category = f"其他分类 {anonymous}"
             categories[category] = safe_metrics
         summary["by_category"] = categories
+        if "error_distribution" not in summary:
+            counts = Counter()
+            for metrics in categories.values():
+                counts.update(metrics.get("error_distribution", {}))
+            if counts:
+                summary["error_distribution"] = dict(counts)
     return summary
 
 
@@ -176,11 +195,13 @@ def export_blind_summary_excel(report: dict, excel_path: Path) -> None:
                 cell.data_type = "s"
 
     append("分类", "指标", "数值")
+    if summary.get("benchmark_mode"):
+        append("全量", "题集模式", summary["benchmark_mode"])
     for scope, metrics in [("全量", summary), *summary.get("by_category", {}).items()]:
         label = _CATEGORY_LABELS.get(scope, scope)
         for key, title in _METRIC_LABELS.items():
             if key in metrics:
                 append(label, title, metrics[key])
         for code, count in metrics.get("error_distribution", {}).items():
-            append(label, FAILURE_LABELS.get(code, "其他错误"), count)
+            append(label, BLIND_FAILURE_LABELS[code], count)
     workbook.save(excel_path)

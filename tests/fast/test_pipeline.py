@@ -535,15 +535,17 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(allowed["route"], "tool_loop")
         self.assertEqual(allowed["checklist"]["time_conditions"][0]["start"], "2027-02-01")
 
-    def test_source_requires_alias_and_department_can_resolve_conflict(self):
+    def test_source_requires_alias_and_conflicting_department_requires_confirmation(self):
         caller = Mock(return_value=_intake(
             metrics=[_metric("催回率", "coll_recovery_case_rate")],
             requested_source={"raw_text": "资金财务", "table": "dwd_loan_application"},
         ))
         result = analyze_and_route("资金财务口径的催回率是多少？", self.catalog, llm_caller=caller)
         self.assertIsNone(result["checklist"]["requested_source"])
-        self.assertEqual(result["route"], "direct_metric")
-        self.assertEqual(result["checklist"]["metrics"][0]["metric_id"], "coll_recovery_amt_rate")
+        self.assertEqual(result["route"], "clarify")
+        self.assertEqual(result["checklist"]["metrics"][0]["metric_id"], "coll_recovery_case_rate")
+        self.assertEqual({option["metric_id"] for option in result["clarification"]["options"]},
+                         {"coll_recovery_amt_rate", "coll_recovery_case_rate"})
         result = analyze_and_route("按经营日报的口径看催回率。", self.catalog, llm_caller=caller)
         self.assertEqual(result["checklist"]["requested_source"]["table"], "dws_loan_summary_daily")
 

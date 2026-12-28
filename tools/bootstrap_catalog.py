@@ -8,9 +8,10 @@ import re
 import sys
 from importlib.util import find_spec
 from os import PathLike
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Mapping
 from datetime import date, datetime, timezone
+from itertools import combinations
 from pathlib import Path
 
 if __package__ in (None, ""):
@@ -26,9 +27,18 @@ else:
 
 
 _ENUM_LIMIT = 30
+_TIME_SAMPLE_LIMIT = 30
 _SAMPLE_TIMEOUT = 5
+_MIN_INTERVAL_SAMPLES = 10
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 _WHITESPACE = " \t\n\r\v\f"
+_DATE_SAMPLE = re.compile(r"[0-9]{4}(?P<sep>[-/])[0-9]{2}(?:(?P=sep)[0-9]{2})?")
+_TIMESTAMP_SAMPLE = re.compile(
+    r"(?P<day>[0-9]{4}-[0-9]{2}-[0-9]{2})[Tt ]"
+    r"(?P<clock>[0-9]{2}:[0-9]{2}(?::[0-9]{2})?)"
+    r"(?P<fraction>[.,][0-9]+)?(?P<offset>[Zz]|[+-](?:[01][0-9]|2[0-3])(?::?[0-5][0-9])?)?"
+)
+_INTERVAL_END_TOKENS = {"from": "to", "start": "end", "begin": "end"}
 
 
 def _read_comments(comments):
@@ -66,23 +76,67 @@ def _naming(comment, name):
     return comment.get("business_name") or comment.get("name") or name, comment.get("description") or comment.get("comment") or ""
 
 
+def _time_role(name):
+    return "technical" if name.casefold().startswith(("created_", "updated_", "deleted_")) else "event"
+
+
 def _field_roles(name, declared, pk):
     name = name.casefold()
     declared = declared.upper()
-    if pk:
-        return "primary_key", None, None, 20
     temporal = re.match(r"^(?:DATE|DATETIME|TIMESTAMP|TIME)\b", declared)
     if temporal or re.search(r"(?:^|_)(date|time|timestamp|at|month|year)$", name):
-        role = "technical" if name.startswith(("created_", "updated_", "deleted_")) else "event"
         grain = ("month" if name == "month" or name.endswith("_month") else
                  "year" if name == "year" or name.endswith("_year") else
-                 "date" if declared == "DATE" or name == "date" or name.endswith("_date") else "timestamp")
-        return "time", role, grain, 65
+                 "date" if (temporal and temporal[0] == "DATE") or name == "date" or name.endswith("_date")
+                 else "timestamp")
+        return "time", _time_role(name), grain, 65
+    if pk:
+        return "primary_key", None, None, 20
     if name in {"id", "code"} or name.endswith(("_id", "_code")):
         return "dimension", None, None, 55
     if re.search(r"(?:^|_)(amt|amount|cnt|count|rate|total|qty|quantity)$", name):
         return "measure", None, None, 70
     return "dimension", None, None, 85
+
+
+def _parse_time_value(raw):
+    if not isinstance(raw, str):
+        return None
+    value = raw.strip()
+    try:
+        if _DATE_SAMPLE.fullmatch(value):
+            iso_compatible = "/" not in value
+            day = value.replace("/", "-")
+            grain = "month" if len(day) == 7 else "date"
+            return grain, datetime.fromisoformat(day + "-01" if grain == "month" else day), iso_compatible
+        match = _TIMESTAMP_SAMPLE.fullmatch(value)
+        if match:
+            day, clock, fraction, offset = match.groups()
+            # 统一小数秒和时区写法，兼容 Python 3.9 的 ISO 解析器。
+            if fraction:
+                if len(clock) != 8:
+                    return None
+                clock += "." + fraction[1:7].ljust(6, "0")
+            if offset:
+                digits = offset[1:].replace(":", "")
+                offset = "+00:00" if offset in "Zz" else f"{offset[0]}{digits[:2]}:{digits[2:] or '00'}"
+            moment = datetime.fromisoformat(f"{day}T{clock}{offset or ''}")
+            if moment.tzinfo:
+                moment = moment.astimezone(timezone.utc).replace(tzinfo=None)
+            return "timestamp", moment, True
+    except (ValueError, OverflowError):
+        return None
+    return None
+
+
+def _sample_time_grain(rows):
+    values = rows[:_TIME_SAMPLE_LIMIT]
+    parsed_items = [parsed for raw, _ in values if (parsed := _parse_time_value(raw))]
+    if not parsed_items or len(parsed_items) * 5 < len(values) * 4:
+        return None, False
+    grains = Counter(item[0] for item in parsed_items)
+    iso_compatible = all(item[2] for item in parsed_items)
+    return max(("timestamp", "date", "month"), key=grains.__getitem__), iso_compatible
 
 
 def _relations(foreign_keys, tables):
@@ -137,16 +191,24 @@ def _relations(foreign_keys, tables):
     return relations, notices
 
 
+def _sample_rows(connector, sql, limit):
+    result = connector.execute_readonly(sql, max_rows=limit, timeout_seconds=_SAMPLE_TIMEOUT)
+    if not result.get("ok") or result.get("truncated"):
+        raise SQLExecutionError("抽样查询未返回完整结果")
+    return result["rows"]
+
+
 def _sample_column(connector, table, column):
     name = sql_identifier(column)
     # SQLite 的 NOCASE 声明会隐藏大小写差异，按原始值分组再识别清洗候选。
     value = f"{name} COLLATE BINARY" if connector.dialect_name == "sqlite" else name
+    limit = max(_ENUM_LIMIT + 1, _TIME_SAMPLE_LIMIT)
     sql = (f"SELECT {value}, COUNT(*) FROM {sql_identifier(table)} WHERE {name} IS NOT NULL "
-           f"GROUP BY {value} ORDER BY COUNT(*) DESC, {value} LIMIT {_ENUM_LIMIT + 1}")
-    result = connector.execute_readonly(sql, max_rows=_ENUM_LIMIT + 1, timeout_seconds=_SAMPLE_TIMEOUT)
-    if not result.get("ok") or result.get("truncated"):
-        raise SQLExecutionError("抽样查询未返回完整结果")
-    rows = result["rows"]
+           f"GROUP BY {value} ORDER BY COUNT(*) DESC, {value} LIMIT {limit}")
+    return _sample_rows(connector, sql, limit)
+
+
+def _enum_candidates(rows, table, column, dialect):
     if len(rows) > _ENUM_LIMIT:
         return None, None, "唯一值超过 30 个"
     if not rows:
@@ -170,13 +232,53 @@ def _sample_column(connector, table, column):
     if dirty:
         rule = {
             "rule_id": f"{table}.{column}", "table": table, "field": column,
-            "mode": "lower_trim", "rule": f"lower(trim({name}))", "fallback": None,
+            "mode": "lower_trim", "rule": f"lower(trim({sql_identifier(column)}))", "fallback": None,
             "note": "自动检测到大小写或首尾空白差异，请审核规范值。",
             "dirty_examples": dirty, "review_status": "pending_review",
         }
-        if connector.dialect_name == "sqlite" and any(raw.strip() != raw.strip(" ") for raw in dirty):
-            rule.update(mode="expression", rule=f"lower(trim({name}, char(9, 10, 11, 12, 13, 32)))")
+        if dialect == "sqlite" and any(raw.strip() != raw.strip(" ") for raw in dirty):
+            rule.update(mode="expression", rule=f"lower(trim({sql_identifier(column)}, char(9, 10, 11, 12, 13, 32)))")
     return values, rule, f"抽样 {len(rows)} 个原始值，得到 {len(values)} 个候选规范值"
+
+
+def _named_intervals(columns):
+    by_tokens = defaultdict(list)
+    for column in columns:
+        by_tokens[tuple(re.findall(r"[^\W_]+", column.casefold()))].append(column)
+    pairs = {}
+    for tokens, starts in by_tokens.items():
+        for index, token in enumerate(tokens):
+            if token in _INTERVAL_END_TOKENS:
+                end_tokens = (*tokens[:index], _INTERVAL_END_TOKENS[token], *tokens[index + 1:])
+                for start in starts:
+                    for end in by_tokens.get(end_tokens, ()):
+                        pairs[start, end] = None
+    return list(pairs)
+
+
+def _sample_interval(connector, table, first, second):
+    left, right = sql_identifier(first), sql_identifier(second)
+    projection = (f"{left} COLLATE BINARY, {right} COLLATE BINARY" if connector.dialect_name == "sqlite"
+                  else f"{left}, {right}")
+    sql = (f"SELECT DISTINCT {projection} FROM {sql_identifier(table)} "
+           f"WHERE {left} IS NOT NULL AND {right} IS NOT NULL LIMIT {_TIME_SAMPLE_LIMIT}")
+    rows = _sample_rows(connector, sql, _TIME_SAMPLE_LIMIT)
+    forward = backward = equal = 0
+    for raw_left, raw_right in rows:
+        start, end = _parse_time_value(raw_left), _parse_time_value(raw_right)
+        if start is None or end is None:
+            continue
+        if start[1] < end[1]:
+            forward += 1
+        elif start[1] > end[1]:
+            backward += 1
+        else:
+            equal += 1
+    for start, end, increasing in ((first, second, forward), (second, first, backward)):
+        valid = increasing + equal
+        if valid >= _MIN_INTERVAL_SAMPLES and valid * 5 >= len(rows) * 4 and increasing * 2 > valid:
+            return start, end
+    return None
 
 
 def bootstrap_catalog(db_path_or_connector, output_dir, *, comments=None, as_of=None, llm_namer=None) -> dict:
@@ -188,11 +290,11 @@ def bootstrap_catalog(db_path_or_connector, output_dir, *, comments=None, as_of=
     observation = date.fromisoformat(as_of).isoformat() if as_of is not None else timestamp.date().isoformat()
     meta = {"version": 1, "revision": 1, "updated_at": timestamp.isoformat()}
     tables, enums, cleaning, samples, pending = {}, {}, [], [], []
+    candidate_history_tables, interval_notices = [], []
     for table, physical in connector.get_physical_schema().items():
         primary_key = [col["name"] for col in sorted(physical, key=lambda col: col["pk"]) if col["pk"]]
         table_name, table_comment = _naming(comments.get(table), table)
         fields = {}
-        timed_out = False
         for col in physical:
             column = col["name"]
             qualified = f"{table}.{column}"
@@ -203,7 +305,7 @@ def bootstrap_catalog(db_path_or_connector, output_dir, *, comments=None, as_of=
                 sensitive |= is_sensitive_column(table, column, sensitive=connector.sensitive)
             if sensitive:
                 priority = 100
-            field = fields[column] = {
+            fields[column] = {
                 "column": column, "type": col["type"], "nullable": not bool(col["notnull"]),
                 "primary_key": col["pk"], "default": col["dflt_value"],
                 "business_name": display_name, "description": description, "short_aliases": [],
@@ -211,25 +313,52 @@ def bootstrap_catalog(db_path_or_connector, output_dir, *, comments=None, as_of=
                 "name_source": "auto_extracted", "review_status": "pending_review", "review_priority": priority,
                 "status": "active", "sensitive": sensitive, "exposed": not sensitive,
             }
-            if "." not in table and any(token in col["type"].upper() for token in ("CHAR", "CLOB", "TEXT", "STRING")):
-                if sensitive:
-                    note = "敏感字段，已跳过抽样"
-                elif timed_out:
-                    note = "本表此前抽样超时，已跳过"
-                else:
-                    try:
-                        values, rule, note = _sample_column(connector, table, column)
+        enum_fields = {
+            column for column, field in fields.items() if "." not in table
+            and any(token in field["type"].upper() for token in ("CHAR", "CLOB", "TEXT", "STRING"))
+        }
+        timed_out = False
+        # 保留文本枚举的抽样顺序，避免其他字段的抽样超时影响原有优先级。
+        for column in sorted(fields, key=lambda name: name not in enum_fields):
+            field = fields[column]
+            infer_time = field["time_role"] is None
+            if not infer_time and column not in enum_fields:
+                continue
+            qualified = f"{table}.{column}"
+            if field["sensitive"]:
+                note = "敏感字段，已跳过抽样"
+            elif timed_out:
+                note = "本表此前抽样超时，已跳过"
+            else:
+                try:
+                    rows = _sample_column(connector, table, column)
+                    grain, iso_compatible = _sample_time_grain(rows) if infer_time else (None, False)
+                    if grain and iso_compatible:
+                        field.update(semantic_role="time", time_role=_time_role(column),
+                                     time_grain=grain, review_priority=65)
+                        note = "已根据样本识别为时间字段"
+                    elif grain and not iso_compatible:
+                        field.update(review_priority=95)
+                        note = (
+                            f"检测到非 ISO 日期样本（疑似 {grain}，如斜杠分隔），"
+                            "与连字符日期字符串比较不兼容，请先登记日期规范化规则再启用为时间字段"
+                        )
+                    elif column in enum_fields:
+                        values, rule, note = _enum_candidates(rows, table, column, connector.dialect_name)
                         if values:
                             enums[qualified] = values
                         if rule:
                             cleaning.append(rule)
                             field["review_priority"] = max(field["review_priority"], 95)
-                    except (QueryTimeoutError, TimeoutError):
-                        timed_out, note = True, "抽样超时，已跳过本表其余字段，请人工补填"
-                    except (SecurityViolationError, SQLExecutionError):
-                        note = "抽样未能完成，请人工补填"
-                samples.append({"field": qualified, "notice": note})
-            pending.append({"field": qualified, "review_priority": field["review_priority"]})
+                    else:
+                        continue
+                except (QueryTimeoutError, TimeoutError):
+                    timed_out, note = True, "抽样超时，已跳过本表其余字段，请人工补填"
+                except (SecurityViolationError, SQLExecutionError):
+                    note = "抽样未能完成，请人工补填"
+            samples.append({"field": qualified, "notice": note})
+        pending.extend({"field": f"{table}.{column}", "review_priority": field["review_priority"]}
+                       for column, field in fields.items())
         if llm_namer is not None:
             visible = {name: dict(field) for name, field in fields.items() if not field["sensitive"]}
             suggested = llm_namer(table, visible) if visible else {}
@@ -239,7 +368,29 @@ def bootstrap_catalog(db_path_or_connector, output_dir, *, comments=None, as_of=
                 if column in visible and f"{table}.{column}" not in comments and isinstance(value, str) and value.strip():
                     fields[column]["business_name"] = value.strip()
         times = [(name, field) for name, field in fields.items() if field["time_role"] and not field["sensitive"]]
-        times.sort(key=lambda pair: (pair[1]["time_role"] == "technical", pair[1]["nullable"]))
+        temporal_columns = [name for name, _ in times]
+        named_pairs = _named_intervals(temporal_columns)
+        paired = {column for pair in named_pairs for column in pair}
+        intervals = [{"start_column": start, "end_column": end, "evidence": "列名配对"}
+                     for start, end in named_pairs]
+        if not timed_out:
+            unpaired = [name for name, field in times if name not in paired and field["time_role"] != "technical"]
+            for first, second in combinations(unpaired, 2):
+                try:
+                    pair = _sample_interval(connector, table, first, second)
+                except (QueryTimeoutError, TimeoutError):
+                    interval_notices.append(f"{table} 的区间抽样超时，已跳过该表其余列对，请人工核对。")
+                    break
+                except (SecurityViolationError, SQLExecutionError):
+                    interval_notices.append(f"{table} 的 {first} 与 {second} 区间抽样未能完成，请人工核对。")
+                    continue
+                if pair:
+                    intervals.append({"start_column": pair[0], "end_column": pair[1], "evidence": "样本区间"})
+        if intervals:
+            candidate_history_tables.append({"table": table, "intervals": intervals})
+        end_columns = {interval["end_column"] for interval in intervals}
+        times.sort(key=lambda pair: (pair[1]["time_role"] == "technical", pair[0] in end_columns,
+                                     pair[1]["nullable"]))
         tables[table] = {
             "table": table, "class_id": table, "name": table_name, "description": table_comment,
             "domain_id": None, "primary_key": primary_key, "default_time_field": times[0][0] if times else None,
@@ -286,15 +437,24 @@ def bootstrap_catalog(db_path_or_connector, output_dir, *, comments=None, as_of=
              f"已生成 {len(tables)} 张表、{len(pending)} 个待审字段、{len(enums)} 组候选枚举。", "",
              "## 待审字段（优先级从高到低）", ""]
     lines.extend(f"- {item['field']}（{item['review_priority']}）" for item in pending)
-    lines.extend(["", "## 枚举抽样情况", ""])
+    lines.extend(["", "## 日期与枚举抽样情况", ""])
     lines.extend(f"- {item['field']}：{item['notice']}" for item in samples)
     if not samples:
-        lines.append("无符合抽样条件的文本字段。")
+        lines.append("无需要列出的字段抽样结果。")
+    if candidate_history_tables or interval_notices:
+        lines.extend(["", "## 历史/拉链表候选", "",
+                      "请核对业务主键、起止边界和区间重叠情况，再登记 temporal_scd2 关系。", ""])
+        for candidate in candidate_history_tables:
+            for interval in candidate["intervals"]:
+                lines.append(f"- {candidate['table']} 起始列 {interval['start_column']}，"
+                             f"结束列 {interval['end_column']}（{interval['evidence']}）")
+        lines.extend(f"- {notice}" for notice in interval_notices)
     if relation_notices:
         lines.extend(["", "## 待核对的物理外键", "", *(f"- {note}" for note in relation_notices)])
     (output / "bootstrap_summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return {"table_count": len(tables), "relation_count": len(relations), "enum_count": len(enums),
             "pending_review_fields": pending, "samples": samples, "relation_notices": relation_notices, "as_of": observation,
+            "candidate_history_tables": candidate_history_tables, "interval_notices": interval_notices,
             "files": [*data, "handbook.md", "bootstrap_summary.md"]}
 
 

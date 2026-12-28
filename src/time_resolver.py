@@ -55,8 +55,11 @@ _EXPRESSIONS = re.compile(
     re.IGNORECASE,
 )
 _RANGE_JOIN = re.compile(rf"\s*{_JOIN}\s*")
-_SENTENCE_END = re.compile(r"[。！？!?；;\n]")
+_SENTENCE_END = re.compile(r"[。！？!?；;\n]|(?<!\d)\.|\.(?!\d)")
 _SPACE = re.compile(r"\s*")
+_EVENT_WINDOW = re.compile(rf"(?:之后|以后|后)\s*(?P<count>{_COUNT})\s*(?P<unit>天|个?月)(?:之?内|里)")
+_YEAR_GROUPS = ("half_year", "quarter_year", "quarter_tail", "week_year", "iso_year", "month_year",
+                "short_year", "year")
 _NON_CALENDAR_QUANTITY = re.compile(
     r"[^\S\r\n]+[0-9]+(?:\.[0-9]+)?[^\S\r\n]*"
     r"(?:[期笔条次人家户元万亿折档%％]|个(?!\s*(?:工作日|星期|[天周月年日号季])))"
@@ -123,9 +126,7 @@ def _relative_period(phrase: str, observed: date) -> tuple[date, date]:
 
 def _calendar_period(match, observed, context_year):
     """返回公历区间及片段中明确指定的年份。"""
-    reference = (match["half_year"] or match["quarter_year"] or match["quarter_tail"]
-                 or match["week_year"] or match["iso_year"] or match["month_year"]
-                 or match["short_year"] or match["year"])
+    reference = next((match[key] for key in _YEAR_GROUPS if match[key]), None)
     explicit_year = _year(reference, observed) if reference else None
     year = explicit_year if explicit_year is not None else context_year
     if match["month"] or match["short_month"]:
@@ -282,6 +283,64 @@ def _resolved_item(raw, span, mode, start, end, observed, tomorrow):
     }
 
 
+def _quarter_num(text):
+    cleaned = re.sub(r"^[Qq第\s]+|\s*季(?:度)?$", "", text or "")
+    return _parse_count(cleaned)
+
+
+def _period_slot(match):
+    if match["half"]:
+        return ("half", match["half_value"])
+    if match["quarter"]:
+        return ("quarter", _quarter_num(match["quarter_before"]))
+    if match["year_quarter"]:
+        return ("quarter", _quarter_num(match["quarter_after"]))
+    if match["month"]:
+        return ("month", int(match["month_number"]))
+    if match["short_month"]:
+        return ("month", int(match["short_number"]))
+    if match["iso_date"]:
+        parts = match["iso_date"].replace("/", "-").split("-")
+        return ("month", int(parts[1])) if len(parts) >= 2 else None
+    return None
+
+
+def _following_year(text, head_match, observed):
+    start = head_match.end()
+    boundary = _SENTENCE_END.search(text, start)
+    end_pos = boundary.start() if boundary else len(text)
+    head_slot = _period_slot(head_match)
+    for match in _EXPRESSIONS.finditer(text, start, end_pos):
+        reference = next((match[key] for key in _YEAR_GROUPS if match[key]), None)
+        if not reference:
+            continue
+        if not reference[0].isdigit():
+            return None
+        # 同比或相同年内周期跨年对比（如“3月与2025年3月同比”），不得反向继承后方年份。
+        tail_probe = text[head_match.start():min(end_pos, match.end() + 6)]
+        if "同比" in tail_probe or "去年同期" in tail_probe:
+            return None
+        if head_slot is not None and _period_slot(match) == head_slot:
+            return None
+        return _year(reference, observed)
+    return None
+
+
+def _event_window(text):
+    match = _EVENT_WINDOW.search(text or "")
+    if match:
+        return match.group(), _parse_count(match["count"]), "days" if match["unit"] == "天" else "months"
+    return None
+
+
+def _rolling_period(text):
+    for match in _EXPRESSIONS.finditer(text or ""):
+        if match["rolling"] and match["direction"] in {"最近", "近", "过去", "前"}:
+            yield _parse_count(match["count"]), match["unit"].removeprefix("个")
+        elif match["rolling_year"]:
+            yield (6 if match["year_window"] == "半年" else 12), "月"
+
+
 def extract_time_coverage(text: str, as_of: str = DEFAULT_AS_OF) -> dict:
     """按原文位置返回已换算的时间及含有未识别修饰的片段。"""
     try:
@@ -309,8 +368,11 @@ def extract_time_coverage(text: str, as_of: str = DEFAULT_AS_OF) -> dict:
             unrecognized.append({"raw_text": raw, "span": span, "reason": "时间片段含有未识别的修饰或连接成分"})
         else:
             try:
+                year = context_year
+                if year is None and any(head_match[key] for key in ("half", "quarter", "month", "short_month")):
+                    year = _following_year(text, head_match, observed)
                 mode, begin, finish, explicit_year = _resolve_group(
-                    parts, observed, tomorrow, context_year, previous_period
+                    parts, observed, tomorrow, year, previous_period
                 )
             except (ValueError, OverflowError):
                 unrecognized.append({"raw_text": raw, "span": span, "reason": "日期、时间数量或区间顺序无效"})

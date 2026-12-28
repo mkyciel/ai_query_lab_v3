@@ -19,6 +19,7 @@ from openpyxl import load_workbook
 
 import app
 from catalog.editor import CatalogEditor
+from catalog.store import CatalogStore
 from db_connector import SQLiteConnector
 from project_paths import CATALOG_DIR, DB_PATH, DEFAULT_AS_OF, EVAL_RUNS_DIR
 from security_policy import sql_identifier
@@ -137,7 +138,7 @@ class WebAppTests(unittest.TestCase):
         self.assertEqual(headers.get_content_type(), "text/html")
         self.assertEqual(headers["Cache-Control"], "no-store")
         page = body.decode()
-        for label in ("问数", "评测看板", "元数据", "调用审计"):
+        for label in ("问数", "评测看板", "元数据", "调用审计", "questions", "groups", "multi_turn_dev_v3.json"):
             self.assertIn(label, page)
         for path, kind in (("/app.css", "text/css"), ("/app.js", "text/javascript"),
                            ("/trace_inspector.js", "text/javascript"), ("/metadata_editor.js", "text/javascript")):
@@ -235,6 +236,42 @@ class WebAppTests(unittest.TestCase):
             self.read(path, nested)
             self.assertEqual(run.call_args.kwargs["turn_id"], "t_first")
             self.assertEqual(run.call_args.kwargs["clarification_choice"], payload["clarification_choice"])
+
+    def test_partial_attribution_uses_registered_unverified_endpoint(self):
+        def intake(question, catalog, *, recorder, **options):
+            path = ("time", "guard", "split", "map", "recheck", "omit", "ambig", "route")
+            for source, target in zip(path, (*path[1:], "attr_ctx")):
+                recorder.record_step(source, exit_edge=f"{source}_to_{target}")
+            return {"checklist": {"intent": "attribution"}, "route": "attribution_loop",
+                    "route_reason": "测试归因", "llm_calls": 0}
+
+        def data(*args, **options):
+            recorder = args[-1]
+            for source, target in (("attr_ctx", "attr_decide"), ("attr_decide", "attr_verify")):
+                recorder.record_step(source, exit_edge=f"{source}_to_{target}")
+            recorder.record_step("attr_verify")
+            return {
+                "status": "answered", "verification": {"passed": True, "level": "passed"},
+                "attribution_report": {
+                    "unverified_evidence_ids": ["sample"],
+                    "baseline_vs_target_period": {
+                        "target": {"start": "2026-01-01", "end_exclusive": "2026-02-01"},
+                        "baseline_notice": "按前期对照。",
+                    },
+                },
+            }
+
+        catalog = CatalogStore(self.catalog, self.editor.connector)
+        with patch.object(app.pipeline.intake_router, "analyze_and_route", side_effect=intake), patch.object(
+            app.pipeline, "_run_data", side_effect=data
+        ):
+            result = app.pipeline.run_query_v3("测试归因", catalog=catalog, config={}, eval_mode=True)
+        self.assertEqual(result["status"], "answered")
+        self.assertEqual(result["verification_badge"], "部分证据未核实")
+        flow = result["flow_trace"]
+        self.assertEqual(flow["end"], "unverified")
+        self.assertEqual(flow["steps"][-1]["exit_edge"], "present_to_unverified")
+        self.assertFalse(flow["incomplete"])
 
     def test_metadata_field_batch_table_impact_and_rollback(self):
         snapshot = self.metadata("snapshot?scope=phase1")
@@ -397,6 +434,58 @@ class WebAppTests(unittest.TestCase):
             finally:
                 release.set()
             self.wait_for_blind("cancelled")
+
+    def test_blind_multiturn_upload_and_reimport_via_http(self):
+        private = "本轮题面仅保存在内存 4a3f"
+        sql = "SELECT 3819 /* 本轮参考标记 */"
+        fixture = {"groups": [{"id": private, "turns": [
+            {"question": "请选择口径", "expected_status": "clarified"},
+            {"question": private, "expected_status": "answered", "clarification_choice": {"metric_id": "sample"},
+             "turn_id": "t_pending", "expected_sql": sql, "expected_rows": [[3819]]},
+            {"question": "继续核对", "expected_status": "answered", "expected_rows": [[3819]]},
+        ]}]}
+
+        def runner(question, *, session, eval_mode, clarification_choice=None, turn_id=None, **options):
+            self.assertTrue(eval_mode)
+            if question == "请选择口径":
+                return {"status": "clarified", "answer_text": "请确认",
+                        "session": {"turns": [{"turn_id": "t_pending", "status": "clarified"}]}}
+            if question == private:
+                self.assertEqual(clarification_choice, {"metric_id": "sample"})
+                self.assertEqual(turn_id, "t_pending")
+                self.assertEqual(session["turns"][0]["status"], "clarified")
+                return {"status": "answered", "sql": sql, "rows": [[3819]], "verification": {"status": "passed"},
+                        "session": {"turns": [{"turn_id": "t_pending", "status": "answered"}]}}
+            self.assertEqual(session["turns"][0]["status"], "answered")
+            self.assertIsNone(turn_id)
+            return {"status": "clarified", "answer_text": "再次确认"}
+
+        path = "/api/v3/blind-eval"
+        with patch.object(app.blind_eval_runner, "_load_query_runner", return_value=runner):
+            self.assertEqual(self.read(f"{path}/start", {"benchmark": fixture})["benchmark_mode"], "multi_turn")
+            state = self.wait_for_blind("finished")
+        self.assertEqual(state["summary"]["groups_passed"], 0)
+        self.assertEqual(state["summary"]["turns_passed"], 2)
+        self.assertEqual(state["summary"]["turn_accuracy"], 2 / 3)
+        self.assertEqual(state["error_labels"]["false_clarify"], "误反问")
+        self.assertEqual(self.read(f"{path}/details")["details"][1]["question"]["question"], private)
+        archive = self.read(f"{path}/export?format=json")
+        self.assertEqual(archive["summary"]["error_distribution"], {"false_clarify": 1})
+        status, _, body = self.request(f"{path}/export")
+        self.assertEqual(status, 200)
+        book = load_workbook(BytesIO(body), read_only=True)
+        self.addCleanup(book.close)
+        cells = list(book.active.values)
+        self.assertIn(("全量", "误反问", 1), cells)
+        for data in (json.dumps(archive, ensure_ascii=False), str(cells)):
+            self.assertNotIn(private, data)
+            self.assertNotIn(sql, data)
+        restored = self.read(f"{path}/start", {"benchmark": archive})
+        self.assertEqual(restored["status"], "imported")
+        self.assertEqual(restored["summary"], state["summary"])
+        self.assertEqual(self.read(f"{path}/details")["details"], [])
+        self.assertEqual(list(self.runs.iterdir()), [])
+        self.assertEqual(list(self.logs.iterdir()), [])
 
     def test_distractor_evaluates_only_in_memory(self):
         before = {path.name: path.read_bytes() for path in self.catalog.glob("*.json")}

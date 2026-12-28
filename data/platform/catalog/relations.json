@@ -1553,6 +1553,266 @@
       "valid_interval": null,
       "nullable": null,
       "join_grain": "所属借款的放款自然月、MOB、产品类别、风险等级"
+    },
+    {
+      "source": "custom",
+      "fanout_risk": true,
+      "fanout_note": "按用户编号和业务日期关联，取生效日含当天、失效日不含当天的唯一版本。",
+      "label": "展期生效时间对应的用户风险拉链",
+      "time_field": "effective_time",
+      "valid_interval": {
+        "valid_from": "valid_from",
+        "valid_to": "valid_to",
+        "from_inclusive": true,
+        "to_inclusive": false
+      },
+      "relation_id": "DwdRepayLoanExtension_DwdUserRiskLevelHist_at_effective_time",
+      "from_table": "dwd_repay_loan_extension",
+      "to_table": "dwd_user_risk_level_hist",
+      "join_columns": [
+        {
+          "from_column": "user_id",
+          "to_column": "user_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "temporal_scd2",
+      "from_column": "user_id",
+      "to_column": "user_id"
+    },
+    {
+      "source": "custom",
+      "fanout_risk": true,
+      "fanout_note": "按用户编号和业务日期关联，取生效日含当天、失效日不含当天的唯一版本。",
+      "label": "展期生效时间对应的用户城市拉链",
+      "time_field": "effective_time",
+      "valid_interval": {
+        "valid_from": "valid_from",
+        "valid_to": "valid_to",
+        "from_inclusive": true,
+        "to_inclusive": false
+      },
+      "relation_id": "DwdRepayLoanExtension_DwdUserCityLevelHist_at_effective_time",
+      "from_table": "dwd_repay_loan_extension",
+      "to_table": "dwd_user_city_level_hist",
+      "join_columns": [
+        {
+          "from_column": "user_id",
+          "to_column": "user_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "temporal_scd2",
+      "from_column": "user_id",
+      "to_column": "user_id"
+    },
+    {
+      "source": "custom",
+      "fanout_risk": true,
+      "fanout_note": "按用户编号和业务日期关联，取生效日含当天、失效日不含当天的唯一版本。",
+      "label": "展期申请时间对应的用户风险拉链",
+      "time_field": "request_time",
+      "valid_interval": {
+        "valid_from": "valid_from",
+        "valid_to": "valid_to",
+        "from_inclusive": true,
+        "to_inclusive": false
+      },
+      "relation_id": "DwdRepayLoanExtension_DwdUserRiskLevelHist_at_request_time",
+      "from_table": "dwd_repay_loan_extension",
+      "to_table": "dwd_user_risk_level_hist",
+      "join_columns": [
+        {
+          "from_column": "user_id",
+          "to_column": "user_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "temporal_scd2",
+      "from_column": "user_id",
+      "to_column": "user_id"
+    },
+    {
+      "source": "custom",
+      "fanout_risk": true,
+      "fanout_note": "按用户编号和业务日期关联，取生效日含当天、失效日不含当天的唯一版本。",
+      "label": "展期申请时间对应的用户城市拉链",
+      "time_field": "request_time",
+      "valid_interval": {
+        "valid_from": "valid_from",
+        "valid_to": "valid_to",
+        "from_inclusive": true,
+        "to_inclusive": false
+      },
+      "relation_id": "DwdRepayLoanExtension_DwdUserCityLevelHist_at_request_time",
+      "from_table": "dwd_repay_loan_extension",
+      "to_table": "dwd_user_city_level_hist",
+      "join_columns": [
+        {
+          "from_column": "user_id",
+          "to_column": "user_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "temporal_scd2",
+      "from_column": "user_id",
+      "to_column": "user_id"
+    },
+    {
+      "source": "custom",
+      "fanout_risk": true,
+      "fanout_note": "按用户编号和业务日期关联，取生效日含当天、失效日不含当天的唯一版本。",
+      "label": "提前结清完成时间对应的用户风险拉链",
+      "time_field": "settlement_time",
+      "valid_interval": {
+        "valid_from": "valid_from",
+        "valid_to": "valid_to",
+        "from_inclusive": true,
+        "to_inclusive": false
+      },
+      "relation_id": "DwdRepayEarlySettlement_DwdUserRiskLevelHist_at_settlement_time",
+      "from_table": "dwd_repay_early_settlement",
+      "to_table": "dwd_user_risk_level_hist",
+      "join_columns": [
+        {
+          "from_column": "user_id",
+          "to_column": "user_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "temporal_scd2",
+      "from_column": "user_id",
+      "to_column": "user_id"
+    },
+    {
+      "source": "custom",
+      "fanout_risk": true,
+      "fanout_note": "按用户编号和业务日期关联，取生效日含当天、失效日不含当天的唯一版本。",
+      "label": "提前结清完成时间对应的用户城市拉链",
+      "time_field": "settlement_time",
+      "valid_interval": {
+        "valid_from": "valid_from",
+        "valid_to": "valid_to",
+        "from_inclusive": true,
+        "to_inclusive": false
+      },
+      "relation_id": "DwdRepayEarlySettlement_DwdUserCityLevelHist_at_settlement_time",
+      "from_table": "dwd_repay_early_settlement",
+      "to_table": "dwd_user_city_level_hist",
+      "join_columns": [
+        {
+          "from_column": "user_id",
+          "to_column": "user_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "temporal_scd2",
+      "from_column": "user_id",
+      "to_column": "user_id"
+    },
+    {
+      "source": "custom",
+      "fanout_risk": true,
+      "fanout_note": "按用户编号和业务日期关联，取生效日含当天、失效日不含当天的唯一版本。",
+      "label": "提前结清申请时间对应的用户风险拉链",
+      "time_field": "request_time",
+      "valid_interval": {
+        "valid_from": "valid_from",
+        "valid_to": "valid_to",
+        "from_inclusive": true,
+        "to_inclusive": false
+      },
+      "relation_id": "DwdRepayEarlySettlement_DwdUserRiskLevelHist_at_request_time",
+      "from_table": "dwd_repay_early_settlement",
+      "to_table": "dwd_user_risk_level_hist",
+      "join_columns": [
+        {
+          "from_column": "user_id",
+          "to_column": "user_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "temporal_scd2",
+      "from_column": "user_id",
+      "to_column": "user_id"
+    },
+    {
+      "source": "custom",
+      "fanout_risk": true,
+      "fanout_note": "按用户编号和业务日期关联，取生效日含当天、失效日不含当天的唯一版本。",
+      "label": "提前结清申请时间对应的用户城市拉链",
+      "time_field": "request_time",
+      "valid_interval": {
+        "valid_from": "valid_from",
+        "valid_to": "valid_to",
+        "from_inclusive": true,
+        "to_inclusive": false
+      },
+      "relation_id": "DwdRepayEarlySettlement_DwdUserCityLevelHist_at_request_time",
+      "from_table": "dwd_repay_early_settlement",
+      "to_table": "dwd_user_city_level_hist",
+      "join_columns": [
+        {
+          "from_column": "user_id",
+          "to_column": "user_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "temporal_scd2",
+      "from_column": "user_id",
+      "to_column": "user_id"
+    },
+    {
+      "source": "custom",
+      "fanout_risk": true,
+      "fanout_note": "按用户编号和业务日期关联，取生效日含当天、失效日不含当天的唯一版本。",
+      "label": "案件入催日期对应的用户风险拉链",
+      "time_field": "entry_date",
+      "valid_interval": {
+        "valid_from": "valid_from",
+        "valid_to": "valid_to",
+        "from_inclusive": true,
+        "to_inclusive": false
+      },
+      "relation_id": "DwdCollCase_DwdUserRiskLevelHist_at_entry_date",
+      "from_table": "dwd_coll_case",
+      "to_table": "dwd_user_risk_level_hist",
+      "join_columns": [
+        {
+          "from_column": "user_id",
+          "to_column": "user_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "temporal_scd2",
+      "from_column": "user_id",
+      "to_column": "user_id"
+    },
+    {
+      "source": "custom",
+      "fanout_risk": true,
+      "fanout_note": "按用户编号和业务日期关联，取生效日含当天、失效日不含当天的唯一版本。",
+      "label": "案件入催日期对应的用户城市拉链",
+      "time_field": "entry_date",
+      "valid_interval": {
+        "valid_from": "valid_from",
+        "valid_to": "valid_to",
+        "from_inclusive": true,
+        "to_inclusive": false
+      },
+      "relation_id": "DwdCollCase_DwdUserCityLevelHist_at_entry_date",
+      "from_table": "dwd_coll_case",
+      "to_table": "dwd_user_city_level_hist",
+      "join_columns": [
+        {
+          "from_column": "user_id",
+          "to_column": "user_id"
+        }
+      ],
+      "cardinality": "N:1",
+      "relation_kind": "temporal_scd2",
+      "from_column": "user_id",
+      "to_column": "user_id"
     }
   ],
   "version": 1,

@@ -662,10 +662,12 @@
     return key.endsWith("_ms") ? ms(value) : percent(value);
   }
 
-  function metricTiles(summary, timing = summary) {
-    return el("div", {class: "metric-grid"}, measures.map(([key, label]) =>
+  function metricTiles(summary, timing = summary, extra = []) {
+    return el("div", {class: "metric-grid"}, [...extra.map(([label, value]) =>
+      el("div", {class: "metric-tile"}, el("span", {class: "muted"}, label), el("strong", {}, value))),
+      ...measures.map(([key, label]) =>
       el("div", {class: "metric-tile"}, el("span", {class: "muted"}, label),
-        el("strong", {}, metricValue(key, key.endsWith("_ms") ? timing[key] : summary[key], timing.runs)))));
+        el("strong", {}, metricValue(key, key.endsWith("_ms") ? timing[key] : summary[key], timing.runs))))]);
   }
 
   function categories(categoriesData, runs) {
@@ -683,19 +685,23 @@
   }
 
   function detailList(rows, blind = false) {
-    if (!rows.length) return empty("暂无逐题结果");
+    if (!rows.length) return empty("暂无明细");
     return el("div", {class: "object-list"}, rows.map(row => {
       const score = blind ? row.score || {} : row;
       const result = blind ? row.result || {} : row;
-      const title = detailTitle(blind ? row.question?.id : row.question_id, row.run, score);
+      const title = blind && row.turn_index != null ?
+        `第 ${row.run} 次评测 · ${row.group_id} 组第 ${row.turn_index} 轮 · ${score.process_compliant ? "通过" : "未通过"}` :
+        detailTitle(blind ? row.question?.id : row.question_id, row.run, score);
       const item = el("details", {class: "trace-block"}, el("summary", {}, title));
       item.addEventListener("toggle", () => {
         if (!item.open || item.childElementCount > 1) return;
-        const reason = score.business_failure_reason || score.failure_reason || score.numeric_failure_reason;
+        const reason = (blind && blindState.error_labels?.[score.blind_failure_code]) ||
+          score.business_failure_reason || score.failure_reason || score.numeric_failure_reason;
         const diagnostics = score.stage_diagnostics;
+        const referenceSQL = row.question?.ground_truth_sql || row.question?.expected_sql;
         item.append(el("div", {class: "stack"},
           el("p", {}, blind ? row.question?.question : row.question),
-          blind && row.question?.ground_truth_sql ? fold("参考 SQL", el("pre", {}, row.question.ground_truth_sql)) : null,
+          blind && referenceSQL ? fold("参考 SQL", el("pre", {}, referenceSQL)) : null,
           reason ? el("p", {class: "notice warn"}, reason) : null,
           diagnostics ? pairs([["表召回率", percent(diagnostics.table_recall)],
             ["字段召回率", percent(diagnostics.field_recall)], ["数值命中率", percent(diagnostics.value_hit_rate)]]) : null,
@@ -821,23 +827,45 @@
   let blindRequest = 0;
   let blindTimer = null;
 
+  function blindSummary(state) {
+    const summary = state.summary;
+    const extra = [["题目总数", summary.total_questions], ["已评测次数", summary.total_attempts]];
+    if (state.benchmark_mode === "multi_turn") {
+      extra.push(["通过组数", `${summary.groups_passed} / ${summary.total_groups}`],
+        ["组通过率", percent(summary.group_pass_rate)],
+        ["通过轮次", `${summary.turns_passed} / ${summary.total_turns}`],
+        ["轮次通过率", percent(summary.turn_accuracy)]);
+    }
+    const errors = [["全量", summary], ...Object.entries(summary.by_category || {})]
+      .flatMap(([category, metrics]) => Object.entries(metrics.error_distribution || {})
+        .map(([code, count]) => [categoryNames[category] || category, state.error_labels?.[code] || "其他错误", count]));
+    return [metricTiles(summary, summary, extra), el("section", {class: "stack"},
+      el("h4", {}, "脱敏错因分布"),
+      errors.length ? table(["分类", "错因", "次数"], errors) : empty("暂无错因记录"))];
+  }
+
   function displayBlind(state) {
     clearTimeout(blindTimer);
     blindState = state;
     const active = ["running", "cancelling"].includes(state.status);
     const count = state.completed_attempts || 0;
     const total = state.total_attempts || 0;
-    $("blind-state").replaceChildren(state.status_label || "暂无任务");
+    const multi = state.benchmark_mode === "multi_turn";
+    const mode = state.job_id ? (multi ? "多轮 · " : "单轮 · ") : "";
+    $("blind-state").replaceChildren(mode + (state.status_label || "暂无任务"));
     $("blind-state").className = `badge ${active ? "blue" : state.status === "failed" ? "bad" : "neutral"}`;
     $("blind-progress").max = Math.max(1, total);
     $("blind-progress").value = count;
-    $("blind-count").textContent = `${count} / ${total}`;
+    $("blind-count").textContent = multi ?
+      `${count} / ${total} 轮${active ? ` · ${state.completed_groups} / ${state.total_groups} 组` : ""}` :
+      `${count} / ${total}`;
     $("blind-form").querySelector("button").disabled = active;
     $("blind-cancel").disabled = state.status !== "running";
     $("blind-clear").disabled = active || !state.job_id;
-    $("blind-details").disabled = count === 0;
+    $("blind-details").textContent = multi ? "查看逐轮明细" : "查看逐题明细";
+    $("blind-details").disabled = count === 0 || state.status === "imported";
     $("blind-export").hidden = $("blind-export-json").hidden = !state.summary;
-    $("blind-summary").replaceChildren(...(state.summary ? [metricTiles(state.summary)] : []));
+    $("blind-summary").replaceChildren(...(state.summary ? blindSummary(state) : []));
     if (state.error) feedback($("blind-message"), state.error, "error");
     if (active) blindTimer = setTimeout(pollBlind, 900);
   }
@@ -895,7 +923,9 @@
       const result = await api("/api/v3/blind-eval/details");
       if (current === blindState.job_id) $("blind-detail-list").replaceChildren(detailList(result.details, true));
     } catch (error) { feedback($("blind-message"), error.message, "error"); }
-  }).finally(() => { $("blind-details").disabled = !(blindState.completed_attempts > 0); }));
+  }).finally(() => {
+    $("blind-details").disabled = !(blindState.completed_attempts > 0) || blindState.status === "imported";
+  }));
 
   $("distractor-form").addEventListener("submit", event => {
     event.preventDefault();

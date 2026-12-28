@@ -312,7 +312,8 @@ class Phase1Round1Tests(unittest.TestCase):
                                                    start="2026-06-01", end_exclusive="2026-07-01")],
                              temporal_relation="after_main")])
         sql = f"""SELECT SUM(c.approved_amount) FROM {CREDIT} AS c
-                  WHERE EXISTS (SELECT 1 FROM {LOAN} AS l WHERE l.credit_apply_id = c.credit_apply_id
+                  WHERE c.credit_status = 'approved'
+                    AND EXISTS (SELECT 1 FROM {LOAN} AS l WHERE l.credit_apply_id = c.credit_apply_id
                     AND l.loan_status = 'disbursed' AND l.disbursement_time >= '2026-06-01'
                     AND l.disbursement_time < '2026-07-01' AND l.disbursement_time > c.decision_time)"""
         self.assertTrue(self.verify(checklist, sql)["passed"])

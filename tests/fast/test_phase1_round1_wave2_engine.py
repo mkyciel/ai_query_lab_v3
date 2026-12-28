@@ -171,7 +171,7 @@ class Wave2EngineTests(unittest.TestCase):
         self.verify(template.format(filters[1].replace("2026-06", "2026-07")), checklist, rule="V3")
         self.verify(template.format(filters[3].replace("2026-06", "2026-05")), checklist, rule="V3")
 
-    def test_7d_explicit_month_field_survives_a_different_metric_time(self):
+    def test_7d_month_group_stays_on_metric_table_and_verifies_a_physical_month(self):
         metric_item = metric("loan_suc_order_cnt", "成功放款笔数")
         for alias, raw, hint in (
             ("放款批次月", "按放款批次月", BATCH_MONTH),
@@ -183,14 +183,13 @@ class Wave2EngineTests(unittest.TestCase):
                 routed = self.route(f"成功放款笔数按{alias}分组", metrics=[metric_item],
                                     group_by=[group(hint, "month", raw)])
                 groups = routed["checklist"]["group_by"]
-                self.assertEqual([item["field"] for item in groups], [BATCH_MONTH])
-                checklist = {"metrics": [{"id": "m1", "raw_text": "数量"}], "group_by": groups}
-                self.verify(f"SELECT cohort_month, COUNT(*) FROM {VINTAGE} GROUP BY 1", checklist)
-                self.verify(f"SELECT substr(disbursement_time,1,7), COUNT(*) FROM {LOAN} GROUP BY 1",
-                            checklist, rule="V5")
+                self.assertEqual([item["field"] for item in groups], [f"{LOAN}.disbursement_time"])
         routed = self.route("成功放款笔数按月分组", metrics=[metric_item],
                             group_by=[group(BATCH_MONTH, "month", "按月")])
         self.assertEqual(routed["checklist"]["group_by"][0]["field"], f"{LOAN}.disbursement_time")
+        checklist = {"metrics": [{"id": "m1", "raw_text": "数量"}], "group_by": [group(BATCH_MONTH, "month")]}
+        self.verify(f"SELECT cohort_month, COUNT(*) FROM {VINTAGE} GROUP BY 1", checklist)
+        self.verify(f"SELECT substr(disbursement_time,1,7), COUNT(*) FROM {LOAN} GROUP BY 1", checklist, rule="V5")
 
     def test_7e_yoy_baseline_is_not_a_second_required_period(self):
         variants = (
@@ -298,14 +297,11 @@ class Wave2EngineTests(unittest.TestCase):
                     time = {"raw_text": period, "time_event": field}
                     selection = dict(item)
                     (time if field else selection)["evidence_text"] = evidence
-                    policies = self.catalog._data["policies"]
-                    # 由目录建立口语与事件的关联，未登记时的反问由审查回归覆盖。
-                    aliases = [*policies["synonym_groups"], ["领取", "领到手"]]
-                    with patch.dict(policies, synonym_groups=aliases):
-                        routed = self.route(question, metrics=[selection], time_conditions=[time])
+                    routed = self.route(question, metrics=[selection], time_conditions=[time])
                     if evidence != valid:
                         self.assertEqual(routed["route"], "clarify", routed)
-                        self.assertFalse(routed["checklist"].get("chosen_caliber_notes"))
+                        self.assertFalse(any("已按问句依据" in note
+                                             for note in routed["checklist"].get("chosen_caliber_notes", ())))
                         continue
                     self.assertNotEqual(routed["route"], "clarify", routed)
                     answer = present_result({"status": "answered", "checklist": routed["checklist"]}, self.catalog)
@@ -420,6 +416,7 @@ class Wave2EngineTests(unittest.TestCase):
                                         "raw_text": "审批之后成功放款", "temporal_relation": "after_main"}]}
         query = f"""SELECT SUM(c.approved_amount) FROM {CREDIT} c
             WHERE c.decision_time >= '2026-01-01' AND c.decision_time < '2027-01-01'
+            AND c.credit_status = 'approved'
             AND EXISTS (SELECT 1 FROM {LOAN} l WHERE l.credit_apply_id = c.credit_apply_id
                 AND l.loan_status = 'disbursed' AND l.disbursement_time {{}} c.decision_time)"""
         for op in (">", ">="):
@@ -438,7 +435,7 @@ class Wave2EngineTests(unittest.TestCase):
         routed = self.route(question, **check)
         self.assertIsNone(routed["checklist"]["exists_conditions"][0].get("temporal_relation"))
         check["exists_conditions"][0] = child
-        query = f"""SELECT SUM(l.disbursed_amount) FROM {LOAN} l WHERE EXISTS (
+        query = f"""SELECT SUM(l.disbursed_amount) FROM {LOAN} l WHERE l.loan_status = 'disbursed' AND EXISTS (
                 SELECT 1 FROM {repay} p WHERE p.loan_apply_id = l.loan_apply_id {{}})"""
         self.verify(query.format("AND p.overdue_days > 0"), check)
         self.verify(query.format(""), check, rule="V4")
@@ -547,7 +544,8 @@ class Wave2EngineTests(unittest.TestCase):
         result = self.route(question, metrics=[metric("mkt_coupon_grant_cnt", "优惠券")],
                             time_conditions=[{"raw_text": "2026年5月", "time_event": f"{COUPON}.claim_time",
                                               "evidence_text": "领到手"}])
-        self.assertEqual(result["route"], "clarify")
+        self.assertNotEqual(result["route"], "clarify", result)
+        self.assertEqual(result["checklist"]["time_conditions"][0]["time_event"], f"{COUPON}.claim_time")
 
     def test_review_reverse_time_checks_other_fields_and_recognizes_snapshot_boundaries(self):
         check = {"metrics": [metric("credit_apply_order_cnt", "授信申请量")],
@@ -707,7 +705,7 @@ class Wave2EngineTests(unittest.TestCase):
                  "filters": [{"field": f"{repay}.repayment_status", "operator": "=",
                               "value": "overdue", "raw_text": "逾期", "match": "inferred"}]}
         check = {"metrics": [metric("loan_suc_amt", "放款金额")], "exists_conditions": [child]}
-        query = f"""SELECT SUM(l.disbursed_amount) FROM {LOAN} l WHERE EXISTS (
+        query = f"""SELECT SUM(l.disbursed_amount) FROM {LOAN} l WHERE l.loan_status = 'disbursed' AND EXISTS (
             SELECT 1 FROM {repay} p WHERE p.loan_apply_id = l.loan_apply_id AND ({{}}))"""
         self.verify(query.format("p.repayment_status = 'overdue' OR p.overdue_days > 0"), check)
         strict = dict(check, exists_conditions=[dict(child, filters=[
@@ -732,7 +730,7 @@ class Wave2EngineTests(unittest.TestCase):
                                   "raw_text": "成功借过钱", "match": "inferred"}]}
         approved = {"metrics": [metric("credit_suc_amt", "获批额度")],
                     "exists_conditions": [condition]}
-        sql = f"""SELECT SUM(c.approved_amount) FROM {CREDIT} c WHERE EXISTS (
+        sql = f"""SELECT SUM(c.approved_amount) FROM {CREDIT} c WHERE c.credit_status = 'approved' AND EXISTS (
             SELECT 1 FROM {LOAN} l WHERE l.credit_apply_id = c.credit_apply_id
              AND l.disbursement_time >= c.decision_time AND l.loan_status = 'disbursed')"""
         self.verify(sql, approved)
@@ -1050,7 +1048,8 @@ class Wave2EngineTests(unittest.TestCase):
     def test_root_projected_conditional_aggregates_require_entity_operator_and_threshold(self):
         check = {"metrics": [metric("loan_suc_user_cnt", "客户数")],
                  "aggregate_conditions": [{"entity_key": f"{LOAN}.user_id", "agg_expr": "COUNT(*) >= 2"}]}
-        query = f"""WITH sizes AS (SELECT user_id, COUNT(*) n FROM {LOAN} GROUP BY user_id)
+        query = f"""WITH sizes AS (SELECT user_id, COUNT(*) n FROM {LOAN}
+                    WHERE loan_status = 'disbursed' GROUP BY user_id)
                     SELECT {{}} FROM sizes"""
         for expression in ("COUNT(CASE WHEN n >= 2 THEN user_id END)", "COUNT(*) FILTER(WHERE 2 <= n)",
                            "SUM(CASE WHEN n >= 2 THEN 1 ELSE 0 END)"):
