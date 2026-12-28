@@ -230,14 +230,44 @@ def run_fallback(
     last_runnable_sql: str | None, last_runnable_result: dict | None, last_verification: dict | None,
     as_of: str = DEFAULT_AS_OF, scope: str | None = None, config: dict | None = None,
     context: QueryContext | None = None, shadow_compare: bool = False, timeout_sec: float = 8.0,
-    llm_caller=None, runnable_trials=None,
+    llm_caller=None, runnable_trials=None, recorder=None,
 ) -> dict:
+    if recorder:
+        step = recorder.start_step("fallback", raw_input={"verification": last_verification})
+    model_calls = 0
+    technical = {}
+
+    def finish(result):
+        if recorder:
+            recorder.finish_step(step, llm_call_count=model_calls, raw_output=result,
+                                 output_summary={"status": result["status"],
+                                                 "说明": result.get("unverified_reason") or result.get("reason")},
+                                 **technical)
+            if result["status"] == "rejected":
+                recorder.link(step, "present", rejected=True)
+        return result
+
     if (last_verification or {}).get("level") == "security_blocked":
-        return rejected_result(catalog, as_of, last_verification)
+        return finish(rejected_result(catalog, as_of, last_verification))
     toolbox = UnifiedToolbox(catalog, connector, as_of=as_of, context=context, scope=scope)
     catalog = toolbox.catalog
-    caller = llm_caller or call_llm_audited
-    deadline = monotonic() + max(0, min(timeout_sec, 8))
+    actual_caller = llm_caller or call_llm_audited
+
+    def caller(stage, request, messages, **kwargs):
+        nonlocal model_calls
+        model_calls += 1
+        if recorder:
+            technical["prompt"] = messages
+        response = actual_caller(stage, request, messages, **kwargs)
+        if recorder:
+            technical["model_reply"] = response
+        return response
+
+    if __package__ == "src.engine":
+        from ..flow_definition import FALLBACK_TIMEOUT_SECONDS
+    else:
+        from flow_definition import FALLBACK_TIMEOUT_SECONDS
+    deadline = monotonic() + max(0, min(timeout_sec, FALLBACK_TIMEOUT_SECONDS))
     execution_db = ReadonlyExecution(connector, catalog, deadline=deadline)
     previous = None
     trials = runnable_trials if runnable_trials is not None else [(last_runnable_sql, last_runnable_result)]
@@ -248,7 +278,7 @@ def run_fallback(
             previous = _reuse_trial(sql, execution, toolbox, execution_db)
             break
         except SecurityViolationError as error:
-            return rejected_result(catalog, as_of, execution_verification(error))
+            return finish(rejected_result(catalog, as_of, execution_verification(error)))
         except SQLExecutionError:
             pass
 
@@ -260,12 +290,12 @@ def run_fallback(
     else:
         result = _regenerate(question, checklist, toolbox, execution_db, as_of, config, caller)
     if result["status"] == "rejected":
-        return result
+        return finish(result)
     reason = _unverified_reason(last_verification)
-    return {
+    return finish({
         **result, "needs_fallback": False, "verification": last_verification,
         "unverified_reason": reason, "verification_badge": "答案未核实",
         "answer_text": ("答案未核实。" + reason if result["status"] == "unverified_fallback"
                         else f"暂时无法返回查询结果。{result.get('reason', '')}"),
         "shadow_comparison": shadow,
-    }
+    })

@@ -281,6 +281,13 @@ class AttributionTests(unittest.TestCase):
         self.assertTrue(rendered["ok"], rendered["issues"])
         self.assertEqual(rendered["report"]["key_findings"][0]["conclusion"], "净增 20，试跑读取 7 条记录。")
         self.assertIn("{{ref:change}}", draft["key_findings"][0]["conclusion"])
+        labeled = deepcopy(draft)
+        labeled["citations"][1]["row_key"] = "baseline"
+        labeled["key_findings"][0]["conclusion"] = "partner_api 一项变化 {{ref:count}}，其余三个大区涉及两个环节，净增 {{ref:change}}。"
+        labeled_calls = {"dry": {**calls["dry"], "sql": "SELECT 'baseline' AS period, COUNT(*) FROM observations",
+                                 "result": {"ok": True, "columns": ["period", "observations_seen"],
+                                            "rows": [["baseline", 7]]}}}
+        self.assertTrue(render_and_verify_attribution_report(labeled, {table_id: table}, labeled_calls, self.catalog)["ok"])
 
         def rejection(change, code, *, changed_calls=None):
             altered = deepcopy(draft)

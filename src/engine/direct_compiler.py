@@ -77,6 +77,11 @@ def _cleaning_rules(info):
     return [rule for rule in info["cleaning_rules"] if rule.get("mode") != "guidance"]
 
 
+def _raw_enum_aliases(entry, rule):
+    query_only = {alias.strip().casefold() for alias in rule.get("query_only_aliases", ())}
+    return [alias for alias in entry.get("aliases", ()) if alias.strip().casefold() not in query_only]
+
+
 def _cleaned_column(column, info):
     for rule in _cleaning_rules(info):
         mode = rule.get("mode")
@@ -85,7 +90,7 @@ def _cleaned_column(column, info):
             branches = []
             for code, entry in info["enums"].items():
                 terms = sorted({str(term).strip().lower() for term in
-                                (code, entry.get("label"), *entry.get("aliases", ())) if term is not None})
+                                (code, entry.get("label"), *_raw_enum_aliases(entry, rule)) if term is not None})
                 values = ", ".join(map(_literal, terms))
                 branches.append(f"WHEN {normalized} IN ({values}) THEN {_literal(code)}")
             if not branches:
@@ -245,7 +250,7 @@ def _scalar_custom(metric, catalog, conditions, observed):
     ranged = [item for item in conditions if item.get("time_mode") != "as_of_snapshot"]
     if len(ranged) > 1 or any(item.get("time_event") not in (None, "", default) for item in conditions):
         raise DirectCompilationError("自定义指标需要一个登记时间口径")
-    period = catalog._data["metrics"]["business_period"]
+    period = catalog._data["policies"].get("business_period") or catalog._data["metrics"]["business_period"]
     bindings = {"as_of": observed, "period_start": period["start_date"], "period_end": period["end_date"]}
     placeholders = {node.name for node in tree.find_all(exp.Placeholder)}
     if ranged:

@@ -323,7 +323,9 @@ class VerifierTests(_DatabaseTestCase):
             def verify(sql, **conditions):
                 execution = connector.execute_readonly(sql)
                 self.assertEqual(execution["rows"], [[1]])
-                return verify_before_delivery(_checklist("qa_total", **conditions), sql, execution, catalog, connector)
+                checklist = _checklist("qa_total", **conditions)
+                checklist["metrics"][0]["match"] = "exact"
+                return verify_before_delivery(checklist, sql, execution, catalog, connector)
 
             sql = "WITH qa_primary AS (SELECT * FROM qa_isolated) SELECT COUNT(*) FROM qa_primary"
             rejected = verify(sql)

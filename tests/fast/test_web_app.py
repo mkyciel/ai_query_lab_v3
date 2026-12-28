@@ -233,7 +233,7 @@ class WebAppTests(unittest.TestCase):
         self.assertIn("enums", snapshot["enums_and_cleaning"])
         priorities = [item["review_priority"] for item in snapshot["pending_review_fields"]]
         self.assertEqual(priorities, sorted(priorities, reverse=True))
-        row = self.editable_field()
+        row = next(item for item in snapshot["pending_review_fields"] if not item.get("is_core_sensitive"))
         table, column = row["table"], row["column"]
         identifier = f"{table}.{column}"
         self.assertEqual(self.metadata("impact", {"target_type": "field", "target_id": identifier})["target_id"],
@@ -244,13 +244,13 @@ class WebAppTests(unittest.TestCase):
         saved = self.metadata("fields/update", {"table": table, "column": column,
                               "patch": {"business_name": "网页测试字段名"}, "mark_reviewed": True})
         self.assertTrue(saved["ok"])
-        after = self.metadata("snapshot")
+        after = self.metadata("snapshot?scope=phase1")
         self.assertEqual(len(after["pending_review_fields"]), 50)
         self.assertEqual(after["tables"][table]["fields"][column]["name_source"], "manual")
         updates = [{"table": field["table"], "column": field["column"], "mark_reviewed": True}
                    for field in after["pending_review_fields"]]
         self.metadata("fields/batch", {"updates": updates})
-        self.assertEqual(self.metadata("snapshot")["pending_review_fields"], [])
+        self.assertEqual(self.metadata("snapshot?scope=phase1")["pending_review_fields"], [])
         self.metadata("tables/update", {"table": table, "patch": {"description": "网页测试说明"}})
         revisions = self.metadata("revisions")
         self.assertEqual([row["revision"] for row in revisions], [3, 2, 1, 0])
@@ -258,7 +258,7 @@ class WebAppTests(unittest.TestCase):
         baseline = self.catalog / "revisions" / "rev_0000_init"
         restored = self.metadata("revisions/rollback", {"revision_id": "rev_0000_init"})
         self.assertEqual(restored["revision"], 4)
-        self.assertEqual(len(self.metadata("snapshot")["pending_review_fields"]), 51)
+        self.assertEqual(len(self.metadata("snapshot?scope=phase1")["pending_review_fields"]), 51)
         for path in baseline.iterdir():
             self.assertEqual((self.catalog / path.name).read_bytes(), path.read_bytes())
 

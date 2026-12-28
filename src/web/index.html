@@ -60,6 +60,7 @@
         </div>
       </section>
       <div id="query-result" class="stack" aria-live="polite" aria-busy="false"></div>
+      <div id="query-flow"></div>
     </section>
 
     <section id="panel-eval" role="tabpanel" aria-labelledby="tab-eval" hidden>
@@ -123,13 +124,18 @@
     <section id="panel-metadata" role="tabpanel" aria-labelledby="tab-metadata" hidden>
       <div class="page-heading">
         <div><h2>元数据治理</h2><p id="metadata-version">管理目录定义、审核字段和恢复历史版本。</p></div>
-        <label>目录范围<select id="metadata-scope"><option value="phase1">阶段 1</option><option value="all">全量目录</option></select></label>
+        <label>目录范围<select id="metadata-scope"><option value="all" selected>全量目录</option><option value="phase1">阶段 1</option></select></label>
       </div>
+      <div id="metadata-tools" class="card governance-tools" role="group" aria-label="目录全局工具"></div>
       <div id="metadata-root" class="metadata-layout"></div>
     </section>
 
     <section id="panel-audit" role="tabpanel" aria-labelledby="tab-audit" hidden>
       <div class="page-heading"><div><h2>调用审计</h2><p>按阶段回看模型请求、工具调用与词元消耗。</p></div></div>
+      <section class="card stack audit-flow" aria-label="最近问数执行链路">
+        <div class="section-head"><h3>最近问数执行链路</h3><span class="muted">保留最近 200 次</span></div>
+        <div id="audit-flows" aria-live="polite"></div>
+      </section>
       <section class="card">
         <form id="audit-form" class="toolbar">
           <label>执行阶段<input id="audit-stage" list="audit-stages" placeholder="全部阶段"><datalist id="audit-stages"></datalist></label>

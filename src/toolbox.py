@@ -110,12 +110,12 @@ def _preview(value, size):
 
 def _clip(result, budget, *, drop=(), notice=_TRUNCATION):
     """保留有效 JSON，优先按指定顺序移除完整条目。"""
-    if len(_json(result)) <= budget and not result.get("truncated"):
+    if len(_json(result).encode("utf-8")) <= budget and not result.get("truncated"):
         return result
     result.update(truncated=True, truncation_notice=notice)
     for key in drop:
         entries = result.get(key)
-        while entries and len(_json(result)) > budget:
+        while entries and len(_json(result).encode("utf-8")) > budget:
             if isinstance(entries, dict):
                 entries.pop(next(reversed(entries)))
             else:
@@ -123,7 +123,7 @@ def _clip(result, budget, *, drop=(), notice=_TRUNCATION):
     if "rows" in result and result.get("total_fetched_truncated") is not None:
         result["total_fetched_truncated"] |= result["row_count"] > len(result["rows"])
         result["row_count"] = len(result["rows"])
-    while len(_json(result)) > budget:
+    while len(_json(result).encode("utf-8")) > budget:
         candidates = []
 
         def collect(value):
@@ -247,6 +247,7 @@ class UnifiedToolbox:
     def __init__(
         self, catalog: CatalogStore, connector: SQLiteConnector, *, as_of: str = DEFAULT_AS_OF,
         context: QueryContext | None = None, scope: str | None = None,
+        dry_run_row_limit: int = 20,
     ):
         # 目录的单项读取和日期查询使用实例作用域，独立视图可避免修改共享实例。
         self.catalog = catalog if scope in (None, catalog.scope) else type(catalog)(
@@ -258,6 +259,7 @@ class UnifiedToolbox:
         self.as_of = as_of
         self.context = context
         self.scope = scope
+        self.dry_run_row_limit = dry_run_row_limit
         self.tool_trace = []
         self.verifier_callback = None
 
@@ -620,7 +622,7 @@ class UnifiedToolbox:
     def _run_sql(self, sql, max_rows):
         if not _positive(max_rows):
             return _error("INVALID_PARAM", "试跑行数必须是正整数")
-        execution = self.connector.execute_readonly(sql, max_rows=min(max_rows, 20), context=self._query_context())
+        execution = self.connector.execute_readonly(sql, max_rows=min(max_rows, self.dry_run_row_limit), context=self._query_context())
         columns = list(execution["columns"])
         rows = [[_sql_cell(value) for value in row] for row in execution["rows"]]
         width_truncated = len(_json(columns)) > 3300

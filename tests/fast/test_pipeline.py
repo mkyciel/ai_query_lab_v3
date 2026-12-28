@@ -445,7 +445,9 @@ class PipelineTests(unittest.TestCase):
         self.assertIsNone(checklist["group_by"][0]["point_in_time"])
         self.assertEqual(checklist["time_conditions"][0]["time_event"], "dwd_user_info.register_time")
         contract = json.loads(caller.call_args.args[2][0]["content"].splitlines()[-1])
-        self.assertEqual(contract["intent"], "data_query|hybrid_query|policy_qa|clarify_needed|reject")
+        self.assertEqual(set(contract["intent"].split("|")), {
+            "attribution_analysis", "data_query", "hybrid_query", "policy_qa", "clarify_needed", "reject",
+        })
 
     def test_unmapped_time_checks_a_single_registered_time_column(self):
         checklist = {"metrics": [_metric("注册用户数", "user_reg_cnt")],

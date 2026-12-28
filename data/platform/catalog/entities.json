@@ -1095,9 +1095,10 @@
           "default": null,
           "business_name": "活动投放渠道",
           "short_aliases": [
-            "活动投放渠道"
+            "活动投放渠道",
+            "投放渠道"
           ],
-          "name_source": "auto_extracted",
+          "name_source": "manual",
           "review_status": "approved",
           "review_priority": 28.0,
           "semantic_role": "dimension",
@@ -1310,10 +1311,12 @@
           "default": null,
           "business_name": "活动实际发生的支出",
           "short_aliases": [
-            "支出"
+            "支出",
+            "实际花费",
+            "活动实际支出"
           ],
-          "name_source": "auto_direct",
-          "review_status": "auto_ok",
+          "name_source": "manual",
+          "review_status": "approved",
           "review_priority": 0.0,
           "semantic_role": "measure",
           "status": "active",
@@ -1949,7 +1952,10 @@
           "description": "动作记录入仓时间",
           "unit_or_enum": "时间戳"
         }
-      }
+      },
+      "notes": [
+        "统计已实际执行/已发出/打过电话/发过短信的催收触达记录（排除未完成记录）时，须限定 action_status = 'completed'，触达渠道优先使用已规范化的 contact_channel，发生时间使用 action_time。"
+      ]
     },
     "dwd_coll_case": {
       "table": "dwd_coll_case",
@@ -4480,9 +4486,11 @@
             "申请的合同借款本金",
             "实际申请的合同借款本金",
             "合同借款本金",
-            "本金"
+            "本金",
+            "申请金额",
+            "借款申请金额"
           ],
-          "name_source": "auto_extracted",
+          "name_source": "manual",
           "review_status": "approved",
           "review_priority": 12.0,
           "semantic_role": "measure",
@@ -4789,9 +4797,11 @@
           "business_name": "划款交易的实际净到账金额",
           "short_aliases": [
             "划款交易的实际净到账金额",
-            "实际净到账金额"
+            "实际净到账金额",
+            "实际到卡金额",
+            "到卡金额"
           ],
-          "name_source": "auto_extracted",
+          "name_source": "manual",
           "review_status": "approved",
           "review_priority": 14.0,
           "semantic_role": "measure",

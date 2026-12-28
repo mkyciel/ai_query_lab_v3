@@ -17,25 +17,25 @@ from sqlglot.optimizer.scope import traverse_scope
 if __package__ == "src.engine":
     from ..catalog.store import CatalogStore
     from ..db_connector import QueryContext, QueryTimeoutError, SQLiteConnector
-    from ..intake_router import checklist_verification_notices, dump_json, security_rejection
+    from ..intake_router import dump_json, security_rejection
     from ..llm_audit import call_llm_audited, cancel_chat_requests_on
     from ..model_config import load_config, parse_json
     from ..project_paths import DEFAULT_AS_OF
     from ..security_policy import SQLExecutionError, SecurityViolationError, _validate_readonly_sql
     from ..time_resolver import resolve_time_expression
     from ..toolbox import UnifiedToolbox, _matches_type, _reject_constant, _strict_json_object
-    from ..verifier import VerificationResult, verify_before_delivery
+    from ..verifier import VerificationResult, flow_verification_checks, verify_before_delivery
 else:
     from catalog.store import CatalogStore
     from db_connector import QueryContext, QueryTimeoutError, SQLiteConnector
-    from intake_router import checklist_verification_notices, dump_json, security_rejection
+    from intake_router import dump_json, security_rejection
     from llm_audit import call_llm_audited, cancel_chat_requests_on
     from model_config import load_config, parse_json
     from project_paths import DEFAULT_AS_OF
     from security_policy import SQLExecutionError, SecurityViolationError, _validate_readonly_sql
     from time_resolver import resolve_time_expression
     from toolbox import UnifiedToolbox, _matches_type, _reject_constant, _strict_json_object
-    from verifier import VerificationResult, verify_before_delivery
+    from verifier import VerificationResult, flow_verification_checks, verify_before_delivery
 
 
 _FENCED_SQL = re.compile(r"```sql\s*(.*?)```", re.I | re.S)
@@ -282,7 +282,7 @@ def run_tool_loop(
     as_of: str = DEFAULT_AS_OF, scope: str | None = None, config: dict | None = None,
     thinking_mode: str | None = None, context: QueryContext | None = None, llm_caller=None,
     max_main_steps: int = 7, max_verify_retries: int = 2, max_total_tokens: int = _MAX_TOTAL_TOKENS,
-    soft_timeout_sec: float = 25.0, verification_checklist: dict | None = None,
+    soft_timeout_sec: float = 25.0, verification_checklist: dict | None = None, recorder=None,
 ) -> dict:
     from .fallback import is_exploratory_probe_sql
 
@@ -304,13 +304,18 @@ def run_tool_loop(
     main_steps = retries = 0
     tool_calls_total = tool_calls_valid = 0
     reviewing = semantic_review_used = submitted = reminded = False
+    verify_step = None
 
     def review(**evidence):
         nonlocal semantic_review_used, tool_calls_total
         if semantic_review_used or not budget.available():
             return {}
         semantic_review_used = True
-        response = budget.call("轻量语义复核", [
+        nonlocal verify_step
+        if recorder:
+            recorder.finish_step(verify_step, exit_edge="verify_to_review", output_summary="部分条件需要语义复核")
+            review_step = recorder.start_step("review")
+        review_messages = [
             {"role": "system", "content": (
                 "按未确认条件的零起始顺序返回 JSON 对象。filters 每项含 index 和实际筛选的 field（表.字段）。"
                 "group_by 每项含 index 和满足要求的候选 field。exists_conditions 每项含 index 和 covered，"
@@ -318,17 +323,26 @@ def run_tool_loop(
                 "对 inferred 筛选，使用实际子表谓词核对原文含义。关联键等式本身不能证明筛选已满足。无法追溯或确认的项省略。"
             )},
             {"role": "user", "content": dump_json(evidence)},
-        ], max_tokens=450, thinking_mode="disabled", response_format={"type": "json_object"})
-        _, supplied = _calls(response)
-        tool_calls_total += supplied
-        return parse_json(response.get("content"))
+        ]
+        response = None
+        try:
+            response = budget.call("轻量语义复核", review_messages, max_tokens=450, thinking_mode="disabled",
+                                   response_format={"type": "json_object"})
+            _, supplied = _calls(response)
+            tool_calls_total += supplied
+            return parse_json(response.get("content"))
+        finally:
+            if recorder:
+                recorder.finish_step(review_step, llm_call_count=1, exit_edge="review_to_verify",
+                                     prompt=review_messages, model_reply=response, output_summary="合并语义复核结论")
+                verify_step = recorder.start_step("verify")
 
     submission = None
 
     def verify(sql, execution, verifier_db, semantic_reviewer=None):
         verification = verify_before_delivery(
             verify_checklist, sql, execution, catalog, verifier_db, path_type="tool_loop",
-            as_of=as_of, semantic_reviewer=semantic_reviewer,
+            as_of=as_of, semantic_reviewer=semantic_reviewer, question=question,
         )
         source = (checklist.get("requested_source") or {}).get("table")
         if verification["level"] in {"passed", "passed_with_notes", "unverified"} and source and source not in verification.get("used_tables", ()):
@@ -357,21 +371,38 @@ def run_tool_loop(
                                      "no_data" if verification.get("is_empty_no_data") else "answered"),
                           "sql": sql, "execution_result": execution, "verification": verification,
                           "answer_text": explanation if not unverified else "",
-                          "unverified_reason": " ".join(checklist_verification_notices(checklist)) or None,
+                          "unverified_reason": (" ".join(verification.get("checklist_notices") or ()) or None)
+                          if unverified else None,
                           "policy_citations": [item for item in policy_citations if item in doc_ids],
                           "needs_fallback": False}
 
     def submit(*, sql, explanation="", policy_citations=()):
-        nonlocal verified_trial, submitted
+        nonlocal verified_trial, submitted, verify_step
         submitted = True
         execution = None
+        if recorder:
+            recorder.link(recorder.last_seq(), "submit")
+            sql_step = recorder.start_step("submit", raw_input={"sql": sql})
         try:
             execution = execution_db.execute_readonly(sql, context=toolbox._query_context())
         except SQLExecutionError as error:
             verification = execution_verification(error)
+            if recorder:
+                recorder.finish_step(sql_step, output_summary="SQL 执行未成功", raw_output=str(error))
+                if verification["level"] == "security_blocked":
+                    recorder.link(sql_step, "present", rejected=True)
         else:
+            if recorder:
+                recorder.finish_step(sql_step, exit_edge="submit_to_verify", raw_output=execution,
+                                     output_summary=f"SQL 已执行，返回 {len(execution['rows'])} 行")
+                verify_step = recorder.start_step("verify")
             reviewer = review if not semantic_review_used and budget.available() else None
             verification = verify(sql, execution, execution_db, reviewer)
+            if recorder:
+                recorder.finish_step(verify_step, output_summary="已完成交付前核对",
+                                     checks=flow_verification_checks(verification), raw_output=verification)
+                if verification["level"] == "security_blocked":
+                    recorder.link(verify_step, "present", rejected=True)
             if verification["level"] != "security_blocked":
                 runnable_trials.append((sql, execution))
                 verified_trial = (sql, execution, verification)
@@ -395,6 +426,11 @@ def run_tool_loop(
             retries += 1
         else:
             main_steps += 1
+        if recorder:
+            recorder.link(recorder.last_seq(), "decide")
+            decision_step = recorder.start_step("decide")
+            request_messages = list(messages)
+        response = None
         try:
             response = budget.call("工具循环", messages, tools=schemas, thinking_mode=thinking_mode)
         except TimeoutError:
@@ -402,6 +438,15 @@ def run_tool_loop(
         except (RuntimeError, OSError, ValueError):
             stop_reason = "模型调用中断，未能完成交付前核对。"
             break
+        finally:
+            if recorder:
+                recorder.finish_step(decision_step, llm_call_count=1, prompt=request_messages, model_reply=response,
+                                     output_summary="模型已返回决策" if response else "未取得模型决策",
+                                     checks=[{"rule": "主循环轮次", "actual": main_steps, "expected": main_limit},
+                                             {"rule": "核对退回次数", "actual": retries, "expected": retry_limit},
+                                             {"rule": "累计 Token", "actual": budget.tokens,
+                                              "expected": budget.max_tokens},
+                                             {"rule": "剩余秒数", "actual": max(0, round(budget.deadline - monotonic(), 2))}])
 
         content = response.get("content") or ""
         calls, supplied = _calls(response)
@@ -414,24 +459,35 @@ def run_tool_loop(
             assistant["reasoning_content"] = reasoning
         messages.append(assistant)
         submitted_this_turn = False
-        for index, call in enumerate(calls, 1):
+        final_call = next((call for call in calls if call["function"]["name"] == "submit_answer" and
+                           _unexecuted_call_is_valid(call["function"], parameter_schemas)), None)
+        probes = [call for call in calls if call is not final_call]
+        ordered = [*probes, *([final_call] if final_call else [])]
+        tool_step, offset = None, len(toolbox.tool_trace)
+        if probes and recorder:
+            recorder.finish_step(decision_step, exit_edge="decide_to_tool")
+            tool_step = recorder.start_step("tool")
+        for index, call in enumerate(ordered, 1):
+            if call is final_call and tool_step is not None:
+                recorder.finish_step(tool_step, output_summary="本轮工具执行完毕", raw_output=toolbox.tool_trace[offset:])
+                tool_step = None
             function = call["function"]
             name = function["name"]
             previous_verification = last_verification
-            # 一轮最多核对一份最终提交，但仍检查后续 SQL 工具调用的安全拦截。
-            if name == "submit_answer" and submitted_this_turn:
-                toolbox.verifier_callback = None
+            toolbox.verifier_callback = submit if call is final_call else None
             tool_result, valid = toolbox.execute_tool_call(name, function["arguments"])
+            toolbox.verifier_callback = submit
             tool_calls_valid += int(valid)
             if (name == "submit_answer" and submission is not None and last_verification is not previous_verification
                     and tool_result.get("table_choice_reason")):
                 submission["table_choice_reason"] = tool_result["table_choice_reason"]
-            toolbox.verifier_callback = submit
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": dump_json(tool_result)})
             if tool_result.get("error_code") == "SECURITY_BLOCKED":
                 submission = rejected_result(catalog, as_of, execution_verification(
                     SecurityViolationError(tool_result.get("message") or tool_result.get("error") or "SQL 未通过访问校验")
                 ))
+                if recorder:
+                    recorder.link(recorder.last_seq(), "present", rejected=True)
             if submission and submission["status"] == "rejected":
                 break
             if name == "submit_answer" and valid and last_verification is not previous_verification:
@@ -447,9 +503,11 @@ def run_tool_loop(
             if monotonic() >= budget.deadline:
                 break
         else:
-            index = len(calls)
+            index = len(ordered)
+        if tool_step is not None:
+            recorder.finish_step(tool_step, output_summary="本轮工具执行完毕", raw_output=toolbox.tool_trace[offset:])
         tool_calls_valid += sum(_unexecuted_call_is_valid(call["function"], parameter_schemas)
-                                for call in calls[index:])
+                                for call in ordered[index:])
         if not calls and (sql := extract_sql(content)):
             submit(sql=sql)
             submitted_this_turn = True
@@ -478,9 +536,19 @@ def run_tool_loop(
             else:
                 runnable_trials[-1] = (runnable_sql, runnable_result)
         if verification is None:
+            if recorder:
+                recorder.link(recorder.last_seq(), "verify")
+                verify_step = recorder.start_step("verify", raw_input={"sql": runnable_sql})
             verification = verify(runnable_sql, runnable_result, execution_db)
+            if recorder:
+                recorder.finish_step(verify_step, output_summary="已核对可用试跑",
+                                     checks=flow_verification_checks(verification), raw_output=verification)
         finish_submission(runnable_sql, runnable_result, verification)
+        if recorder and verification["level"] == "security_blocked":
+            recorder.link(recorder.last_seq(), "present", rejected=True)
 
+    if recorder and submission is None:
+        recorder.link(recorder.last_seq(), "fallback")
     return {
         **(submission or {"status": "error", "needs_fallback": True, "stop_reason": stop_reason}),
         "last_runnable_sql": runnable_sql,

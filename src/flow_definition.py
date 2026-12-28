@@ -9,6 +9,7 @@ import sqlite3
 from collections import Counter, OrderedDict
 from contextlib import closing
 from copy import deepcopy
+from datetime import datetime, timezone
 from pathlib import Path
 from threading import RLock
 from time import monotonic
@@ -18,15 +19,17 @@ if __package__ == "src":
     from .engine import tool_loop
     from .llm_audit import _redact, _request_secrets
     from .model_config import load_config
+    from .project_paths import PROJECT_ROOT
     from .security_policy import effective_sensitive_columns
 else:
     from engine import tool_loop
     from llm_audit import _redact, _request_secrets
     from model_config import load_config
+    from project_paths import PROJECT_ROOT
     from security_policy import effective_sensitive_columns
 
 
-FLOW_DEFINITION_VERSION = "2.0"
+FLOW_DEFINITION_VERSION = "2.1"
 QUESTION_TIMEOUT_SECONDS = 35
 INTAKE_RETRY_LIMIT = 1
 SUPPLEMENT_LIMIT = 1
@@ -125,9 +128,18 @@ EDGES = (
     _edge("route", "decide", "需要使用模型工具", parallel="data"),
     _edge("route", "psearch", "需要检索制度，复合题并行查数", parallel="policy"),
     _edge("route", "attr_ctx", "需要波动归因", parallel="data"),
+    _edge("route", "fallback", "进入数据执行前已耗尽预算", style="fallback", parallel="data"),
+    *(_edge(source, "fallback", "直算结束后模型预算已耗尽", style="fallback")
+      for source in ("compile", "exec", "dcheck")),
     _edge("compile", "exec", "生成标准查询"), _edge("exec", "dcheck", "标准查询执行成功"),
     *(_edge(node, "decide", "直算不支持、执行失败或核对未通过", style="fallback")
       for node in ("compile", "exec", "dcheck")),
+    _edge("decide", "decide", "模型未提交可执行操作，继续决策", style="return"),
+    _edge("tool", "submit", "执行完探查工具后提交 SQL"),
+    _edge("tool", "verify", "预算用完，核对最后一次试跑"),
+    _edge("decide", "verify", "预算用完，核对已完成的试跑"),
+    _edge("tool", "fallback", "试跑结束时预算用完", style="fallback"),
+    _edge("submit", "fallback", "执行失败且预算用完", style="fallback"),
     _edge("decide", "tool", "执行一批工具"), _edge("tool", "decide", "返回本轮工具结果"),
     _edge("decide", "submit", "模型提交 SQL"), _edge("submit", "verify", "查询执行成功"),
     _edge("submit", "decide", "查询执行失败", style="return"),
@@ -137,10 +149,13 @@ EDGES = (
     _edge("decide", "fallback", "工具循环预算用完", style="fallback"),
     _edge("psearch", "pread", "检索已完成；复合题的数据路径也已完成"),
     _edge("psearch", "present", "未找到相关章节"),
+    _edge("attr_ctx", "fallback", "算表占用归因预算，直接整理已取得证据", style="fallback"),
     _edge("attr_ctx", "attr_decide", "算表完成"), _edge("attr_ctx", "present", "归因取数失败或无数据"),
-    _edge("attr_decide", "attr_decide", "继续试跑或交叉下钻"),
+    _edge("attr_decide", "attr_decide", "未提交工具操作，提示模型重试", style="return"),
     _edge("attr_decide", "tool", "继续试跑或查询归因资料"),
     _edge("tool", "attr_decide", "返回归因所需的工具结果"),
+    _edge("tool", "attr_verify", "工具执行完成，核对同轮提交的报告"),
+    _edge("attr_verify", "fallback", "归因报告核对失败且退回预算耗尽", style="fallback"),
     _edge("attr_decide", "attr_verify", "提交归因报告"),
     _edge("attr_decide", "fallback", "归因循环预算用完", style="fallback"),
     _edge("attr_verify", "attr_decide", "证据核对退回", style="return"),
@@ -149,9 +164,9 @@ EDGES = (
                               ("fallback", "兜底完成"), ("pread", "制度解读完成"),
                               ("attr_verify", "归因核对完成"))),
     *(_edge(node, "pread", "复合题的数据路径结束，制度检索完成后解读", parallel="join")
-      for node in ("dcheck", "verify", "fallback", "attr_verify")),
+      for node in ("dcheck", "verify", "fallback", "attr_verify", "attr_ctx")),
     *(_edge(node, "present", "触及敏感数据，立即拒答", "_rejected", style="reject")
-      for node, *_ in _NODES if node != "present"),
+      for node in ("guard", "recheck", "exec", "dcheck", "tool", "submit", "verify", "fallback", "attr_ctx", "attr_verify")),
     *(_edge("present", end, label) for end, label in _ENDS.items()),
 )
 _EDGE_INDEX = {edge["id"]: edge for edge in EDGES}
@@ -169,6 +184,10 @@ _CREDENTIAL = re.compile(
 _KEY_TOKEN = re.compile(r"(?i)\b(?:sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9_]{12,}|AKIA[A-Z0-9]{16})\b")
 _EXTRA_SECRET_KEYS = frozenset({"password", "passwd", "secret", "client_secret", "refresh_token", "token"})
 _DATA_END_NODES = frozenset(edge["from"] for edge in EDGES if edge["parallel"] == "join")
+
+
+def get_end_label(end):
+    return _ENDS[end]
 
 
 def get_flow_definition() -> dict:
@@ -252,6 +271,8 @@ class FlowRecorder:
         if not isinstance(self.trace_id, str) or not _TRACE_ID.fullmatch(self.trace_id):
             raise ValueError("链路编号格式无效")
         self.eval_mode = eval_mode
+        self.created_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+        self.metadata = {}
         self._started = monotonic()
         self._lock = RLock()
         self._steps = []
@@ -341,7 +362,7 @@ class FlowRecorder:
     def record_step(self, node_id, *, status="完成", started_ms=None, elapsed_ms=None,
                     input_summary=None, output_summary=None, checks=None, exit_edge=None,
                     raw_input=None, raw_output=None, prompt=None, model_reply=None,
-                    branch=None, previous_seq=None):
+                    branch=None, previous_seq=None, llm_call_count=0):
         """写入一次节点访问，返回 seq。并行分支或合流可显式传入一个或多个前驱。"""
         with self._lock:
             try:
@@ -367,7 +388,7 @@ class FlowRecorder:
                 safe_branch = _summary(self._redact(branch)) if branch is not None else None
                 self._visits[node_id] += 1
                 step = {"seq": seq, "node_id": node_id, "visit": self._visits[node_id],
-                        "started_ms": started, "elapsed_ms": elapsed}
+                        "started_ms": started, "elapsed_ms": elapsed, "llm_call_count": llm_call_count}
                 if safe_branch is not None:
                     step["branch"] = safe_branch
                 self._set_step(step, status=status, input_summary=input_summary, output_summary=output_summary,
@@ -423,13 +444,15 @@ class FlowRecorder:
 
     def finish_step(self, seq, *, status="完成", elapsed_ms=None, input_summary=None,
                     output_summary=None, checks=None, exit_edge=None, raw_input=None, raw_output=None,
-                    prompt=None, model_reply=None):
+                    prompt=None, model_reply=None, llm_call_count=None):
         with self._lock:
             try:
                 if type(seq) is not int or not 1 <= seq <= len(self._steps):
                     self._mark_incomplete()
                     return
                 step = self._steps[seq - 1]
+                if llm_call_count is not None:
+                    step["llm_call_count"] = llm_call_count
                 step["elapsed_ms"] = max(0, self._now_ms() - step["started_ms"] if elapsed_ms is None else int(elapsed_ms))
                 self._set_step(step, status=status, input_summary=input_summary, output_summary=output_summary,
                                checks=checks, exit_edge=exit_edge, raw_input=raw_input, raw_output=raw_output,
@@ -439,6 +462,35 @@ class FlowRecorder:
                         self._check_transition(step, following["node_id"])
             except (ValueError, TypeError, AttributeError, OverflowError, RecursionError):
                 self._mark_incomplete()
+
+    def last_seq(self, branch=None):
+        with self._lock:
+            return self._last.get(branch)
+
+    def link(self, seq, target, *, rejected=False):
+        """登记已完成节点的实际下一个节点，保留原有耗时。"""
+        with self._lock:
+            if type(seq) is not int or not 1 <= seq <= len(self._steps):
+                self._mark_incomplete()
+                return
+            step = self._steps[seq - 1]
+            edge_id = f"{step['node_id']}_to_{target}" + ("_rejected" if rejected else "")
+            if _EDGE_INDEX.get(edge_id, {}).get("from") != step["node_id"]:
+                self._mark_incomplete()
+                return
+            existing = step["exit_edge"]
+            if isinstance(existing, list):
+                lane = _EDGE_INDEX[edge_id]["parallel"]
+                updated = [edge_id if _EDGE_INDEX[item]["parallel"] == lane else item for item in existing]
+                step["exit_edge"] = list(dict.fromkeys(updated if edge_id in updated else [*updated, edge_id]))
+            else:
+                step["exit_edge"] = edge_id
+
+    def summarize(self, **metadata):
+        try:
+            self.metadata = {key: _summary(self._redact(value)) for key, value in metadata.items()}
+        except (ValueError, TypeError, AttributeError, OverflowError, RecursionError):
+            self._mark_incomplete()
 
     def finish(self, end):
         """记录实际终点并返回主响应使用的链路摘要。"""
@@ -462,9 +514,15 @@ class FlowRecorder:
 
     @property
     def flow_trace(self):
+        return self._trace_summary(bounded=True)
+
+    def _trace_summary(self, *, bounded):
         with self._lock:
             result = {"trace_id": self.trace_id, "definition_version": self._definition["version"], "end": self._end,
                       "incomplete": self.incomplete, "incomplete_reason": self.incomplete_reason, "steps": []}
+            if not bounded:
+                result["steps"] = deepcopy(self._steps)
+                return result
             # 为截断提示预留空间，并同时兼顾两种 JSON 字符串编码。
             occupied = max(len(_json_bytes(result, ascii_only=ascii_only)) for ascii_only in (False, True)) + 150
             for step in self._steps:
@@ -483,14 +541,16 @@ class FlowRecorder:
 
     def _archive(self):
         with self._lock:
-            return {"flow_trace": self.flow_trace, "step_details": self.step_details,
-                    "definition": deepcopy(self._definition)}
+            return {"flow_trace": self._trace_summary(bounded=False), "step_details": self.step_details,
+                    "definition": deepcopy(self._definition),
+                    "metadata": {"trace_id": self.trace_id, "created_at": self.created_at, "end": self._end,
+                                 **self.metadata}}
 
 
 class FlowTraceStore:
     """最近 200 次日常记录按原定义留存，评测记录仅保存在当前实例内存。"""
 
-    def __init__(self, runtime_dir):
+    def __init__(self, runtime_dir=PROJECT_ROOT / "data" / "runtime"):
         self.path = Path(runtime_dir) / "flow_traces.sqlite3"
         self._memory = OrderedDict()
         self._lock = RLock()
@@ -515,6 +575,11 @@ class FlowTraceStore:
                         )
                     """)
                     db.execute("""
+                        CREATE TABLE IF NOT EXISTS trace_metadata (
+                            trace_id TEXT PRIMARY KEY REFERENCES traces(trace_id) ON DELETE CASCADE, payload BLOB NOT NULL
+                        )
+                    """)
+                    db.execute("""
                         CREATE TABLE IF NOT EXISTS details (
                             trace_id TEXT NOT NULL REFERENCES traces(trace_id) ON DELETE CASCADE,
                             step_seq TEXT NOT NULL, payload BLOB NOT NULL, PRIMARY KEY (trace_id, step_seq)
@@ -523,6 +588,7 @@ class FlowTraceStore:
                     db.execute("DELETE FROM traces WHERE trace_id = ?", (trace_id,))
                     db.execute("INSERT INTO traces (trace_id, summary, definition) VALUES (?, ?, ?)",
                                (trace_id, _json_bytes(entry["flow_trace"]), _json_bytes(entry["definition"])))
+                    db.execute("INSERT INTO trace_metadata VALUES (?, ?)", (trace_id, _json_bytes(entry["metadata"])))
                     db.executemany("INSERT INTO details (trace_id, step_seq, payload) VALUES (?, ?, ?)",
                                    ((trace_id, seq, _json_bytes(value)) for seq, value in entry["step_details"].items()))
                     db.execute("DELETE FROM traces WHERE history_seq IN (SELECT history_seq FROM traces "
@@ -569,6 +635,31 @@ class FlowTraceStore:
     def get_definition(self, trace_id):
         return self._read(trace_id, "definition", "SELECT definition FROM traces WHERE trace_id = ?")
 
+    def get_record(self, trace_id):
+        trace = self.get_trace(trace_id)
+        if trace is None:
+            return None
+        metadata = self._read(trace_id, "metadata", "SELECT payload FROM trace_metadata WHERE trace_id = ?")
+        return {**(metadata or {}), "flow_trace": trace, "definition": self.get_definition(trace_id)}
+
+    def list_recent(self, limit=50):
+        with self._lock:
+            try:
+                with closing(sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                    return [{key: row.get(key) for key in (
+                        "trace_id", "created_at", "question", "route", "end", "latency_ms", "llm_call_count",
+                    )} for (payload,) in db.execute(
+                        "SELECT m.payload FROM traces AS t JOIN trace_metadata AS m USING (trace_id) "
+                        "ORDER BY t.history_seq DESC LIMIT ?", (limit,)
+                    ) if (row := json.loads(payload))]
+            except (OSError, sqlite3.Error, ValueError):
+                return []
+
     def clear_eval(self):
         with self._lock:
             self._memory.clear()
+
+    clear_memory = clear_eval
+
+
+FLOW_TRACE_STORE = FlowTraceStore()

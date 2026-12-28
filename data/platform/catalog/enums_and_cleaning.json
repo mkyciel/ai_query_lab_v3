@@ -6,14 +6,16 @@
         "aliases": [
           "male",
           "男",
-          "Male"
+          "Male",
+          "男性"
         ]
       },
       "female": {
         "label": "女",
         "aliases": [
           "female",
-          "女"
+          "女",
+          "女性"
         ]
       },
       "unknown": {
@@ -2455,6 +2457,10 @@
         "Female",
         "女",
         "未知"
+      ],
+      "query_only_aliases": [
+        "男性",
+        "女性"
       ]
     },
     {

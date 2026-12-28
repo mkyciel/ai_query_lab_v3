@@ -40,6 +40,15 @@ _COVERAGE_STOPWORDS = frozenset({
 })
 
 
+def _handbook_sections(handbook):
+    matches = list(_CHUNKS.finditer(handbook))
+    return [
+        {"doc_id": match[1], "title": match[2].strip(),
+         "content": handbook[match.end():matches[index + 1].start() if index + 1 < len(matches) else None].strip()}
+        for index, match in enumerate(matches)
+    ]
+
+
 def _fill_table_defaults(name, table):
     """为物理表及其字段补齐目录读取契约。"""
     table["table"] = name
@@ -398,12 +407,7 @@ class CatalogStore:
                            for name, entry in data["entities"]["tables"].items()}
             except (KeyError, TypeError, AttributeError) as error:
                 raise ValueError(f"统一语义目录结构无效（{error}）") from error
-            matches = list(_CHUNKS.finditer(handbook))
-            data["chunks"] = [
-                {"doc_id": match[1], "title": match[2].strip(),
-                 "content": handbook[match.end():matches[index + 1].start() if index + 1 < len(matches) else None].strip()}
-                for index, match in enumerate(matches)
-            ]
+            data["chunks"] = _handbook_sections(handbook)
             data["policy_search_rows"] = [
                 _search_row(item, [item["doc_id"], item["title"]], item["content"], frozenset()) for item in data["chunks"]
             ]

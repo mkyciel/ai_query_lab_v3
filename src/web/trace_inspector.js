@@ -58,7 +58,7 @@ window.TraceInspector = (() => {
   const {el, show, badge, empty, table, fold, pairs, ms} = window.WorkbenchUI;
   const routes = {
     direct_metric: "标准指标直算", tool_loop: "模型工具循环",
-    policy_qa: "制度问答", reject: "合规拒答", clarify: "澄清确认"
+    policy_qa: "制度问答", attribution_loop: "波动归因分析", reject: "合规拒答", clarify: "澄清确认"
   };
   const intents = {
     data_query: "数据查询", hybrid_query: "数据与制度", policy_qa: "制度问答",
@@ -214,7 +214,7 @@ window.TraceInspector = (() => {
           usage.reasoning_tokens ?? data.reasoning_tokens].map(show).join(" / ")],
       ["目录版本", data.catalog_revision]]);
     return el("div", {class: "stack"},
-      fold("查询清单", checklistView(data.checklist), true),
+      fold("完整查询清单", checklistView(data.checklist)),
       fold("程序路径判定依据", routeView(data)),
       fold("模型工具调用轨迹", toolView(data.tool_trace)),
       fold("交付前核对闸门 · V1–V7", verificationView(data)),
@@ -223,4 +223,500 @@ window.TraceInspector = (() => {
   }
 
   return {render, outcome, results, routes};
+})();
+
+window.ExecutionFlow = (() => {
+  const {el, show, badge, empty, fold, pairs, ms} = window.WorkbenchUI;
+  const prefix = "/api/v3";
+  const definitionCache = new WeakMap();
+  const detailCache = new Map();
+  const stageLabels = ["接收与准备", "理解问题并选路", "分流执行", "整理结果与终点状态"];
+  const branchOrder = ["direct", "loop", "attribution", "policy"];
+  const endIcons = {
+    verified: ["✓", "good"], no_data: ["∅", "neutral"], unverified: ["!", "warn"],
+    clarify: ["?", "blue"], rejected: ["⊘", "bad"], error: ["×", "bad"]
+  };
+  const edgeLabels = {
+    active: "本次走过", returned: "退回或兜底", refused: "安全拒答", idle: "登记路径"
+  };
+  const failedStatus = /return|fail|error|block|reject|退回|未通过|不通过|失败|拒答|拦截/i;
+  const list = value => value == null ? [] : Array.isArray(value) ? value : [value];
+  let graphId = 0;
+  let exitActiveFullscreen = null;
+
+  function getDefinition(api) {
+    if (!definitionCache.has(api)) {
+      definitionCache.set(api, api(`${prefix}/flow-definition`).then(response => response.definition ?? response)
+        .catch(error => { definitionCache.delete(api); throw error; }));
+    }
+    return definitionCache.get(api);
+  }
+
+  function getDetail(api, traceId, seq) {
+    const path = `${prefix}/flow-traces/${encodeURIComponent(traceId)}/steps/${encodeURIComponent(seq)}`;
+    if (!detailCache.has(path)) {
+      if (detailCache.size >= 200) detailCache.delete(detailCache.keys().next().value);
+      detailCache.set(path, api(path).catch(error => { detailCache.delete(path); throw error; }));
+    }
+    return detailCache.get(path);
+  }
+
+  function svgElement(name, attributes = {}) {
+    const item = document.createElementNS("http://www.w3.org/2000/svg", name);
+    for (const [key, value] of Object.entries(attributes)) item.setAttribute(key, value);
+    return item;
+  }
+
+  function legibleLines(value, fallback) {
+    const entries = list(value);
+    if (!entries.length) return empty(fallback);
+    return el("ul", {class: "trace-items"}, entries.map(item => el("li", {}, show(item))));
+  }
+
+  function stepFailed(step, edgeIndex) {
+    return failedStatus.test(step.status) || list(step.exit_edge).some(id =>
+      ["return", "fallback", "reject"].includes(edgeIndex.get(id)?.style));
+  }
+
+  function stepEdges(step, edgeIndex) {
+    return list(step?.exit_edge).map(id => edgeIndex.get(id)).filter(edge => edge?.from === step.node_id);
+  }
+
+  // 将线布在节点周围的空隙内。优先用三段正交线，长距离连线可共用横向通道。
+  function wireRoute(from, to, boxes, width, height, track) {
+    const offset = (track % 5 - 2) * 3;
+    const port = (box, side) => ({x: side === 1 ? box.right : box.left, y: box.y + offset});
+    const free = (a, b) => boxes.every(box => {
+      const minX = Math.min(a.x, b.x), maxX = Math.max(a.x, b.x);
+      const minY = Math.min(a.y, b.y), maxY = Math.max(a.y, b.y);
+      return maxX <= box.left || minX >= box.right || maxY <= box.top - 3 || minY >= box.bottom + 3;
+    });
+    const channels = [12, height - 12, ...boxes.flatMap(box => [box.top - 9, box.bottom + 9])]
+      .filter(y => y > 4 && y < height - 4);
+    const horizontal = to.left >= from.right ? [[1, -1], [1, 1], [-1, -1], [-1, 1]] :
+      from.left >= to.right ? [[-1, 1], [1, 1], [-1, -1], [1, -1]] : [[1, 1], [-1, -1]];
+    let best = null;
+    let bestCost = Infinity;
+    function offer(points) {
+      let cost = 0;
+      for (let i = 1; i < points.length; i++) {
+        const a = points[i - 1], b = points[i];
+        if (!free(a, b)) return;
+        cost += Math.abs(a.x - b.x) + Math.abs(a.y - b.y) + 5;
+      }
+      if (cost < bestCost) { bestCost = cost; best = points; }
+    }
+    for (const [startSide, endSide] of horizontal) {
+      const a = port(from, startSide);
+      const b = port(to, endSide);
+      if (from === to) {
+        const x = a.x + startSide * (14 + track % 4 * 3);
+        offer([{x: a.x, y: a.y - 9}, {x, y: a.y - 9}, {x, y: a.y + 9}, {x: a.x, y: a.y + 9}]);
+        continue;
+      }
+      const startX = a.x + startSide * (10 + track % 5 * 2);
+      const endX = b.x + endSide * (10 + track % 5 * 2);
+      const between = (a.x + b.x) / 2 + offset;
+      if ((between - a.x) * startSide > 0 && (between - b.x) * endSide > 0) {
+        offer([a, {x: between, y: a.y}, {x: between, y: b.y}, b]);
+      }
+      if (startX < 3 || endX < 3 || Math.max(startX, endX) > width - 3) continue;
+      if (startSide === endSide) {
+        const outside = startSide === 1 ? Math.max(startX, endX) : Math.min(startX, endX);
+        offer([a, {x: outside, y: a.y}, {x: outside, y: b.y}, b]);
+      }
+      for (const y of channels) {
+        if (y === a.y || y === b.y) continue;
+        offer([a, {x: startX, y: a.y}, {x: startX, y}, {x: endX, y}, {x: endX, y: b.y}, b]);
+      }
+    }
+    return best;
+  }
+
+  function roundedPath(points) {
+    const distinct = points.filter((point, i) => i === 0 ||
+      point.x !== points[i - 1].x || point.y !== points[i - 1].y);
+    const toward = (a, b) => {
+      const distance = Math.hypot(b.x - a.x, b.y - a.y);
+      const ratio = Math.min(7 / distance, .45);
+      return `${a.x + (b.x - a.x) * ratio} ${a.y + (b.y - a.y) * ratio}`;
+    };
+    let path = `M ${distinct[0].x} ${distinct[0].y}`;
+    for (let i = 1; i < distinct.length - 1; i++) {
+      const point = distinct[i];
+      path += ` L ${toward(point, distinct[i - 1])} Q ${point.x} ${point.y} ${toward(point, distinct[i + 1])}`;
+    }
+    const last = distinct[distinct.length - 1];
+    return `${path} L ${last.x} ${last.y}`;
+  }
+
+  function render(definition, data, api) {
+    const trace = data?.flow_trace;
+    const steps = [...(trace?.steps || [])].sort((a, b) => a.seq - b.seq);
+    const nodes = new Map(definition.nodes.map(node => [node.id, node]));
+    const ends = new Map(definition.end_states.map(end => [end.id, end]));
+    const edgeIndex = new Map(definition.edges.map(edge => [edge.id, edge]));
+    const seen = new Map();
+    for (const step of steps) {
+      if (!seen.has(step.node_id)) seen.set(step.node_id, []);
+      seen.get(step.node_id).push(step);
+    }
+    const activeEdges = new Set(steps.flatMap(step => stepEdges(step, edgeIndex).map(edge => edge.id)));
+    const traceId = data?.trace_id ?? trace?.trace_id;
+    const id = ++graphId;
+    let mode = trace ? "run" : "all";
+    let selected = steps[0]?.node_id ?? definition.nodes[0]?.id;
+    let cursor = steps[0];
+    let technical = false;
+    const cards = new Map();
+    const arrows = new Map();
+    const button = (title, callback, attrs = {}) => el("button", {type: "button", onclick: callback, ...attrs}, title);
+    const canvas = el("div", {class: "flow-canvas", role: "group", "aria-label": "执行链路四阶段"});
+    const wires = svgElement("svg", {class: "flow-wires", "aria-hidden": "true"});
+    const markerDefs = svgElement("defs");
+    for (const style of Object.keys(edgeLabels)) {
+      const marker = svgElement("marker", {id: `flow-${id}-${style}`, viewBox: "0 0 10 10",
+        refX: 9, refY: 5, markerWidth: 8, markerHeight: 8, markerUnits: "userSpaceOnUse", orient: "auto"});
+      marker.append(svgElement("path", {d: "M 0 1 L 9 5 L 0 9 L 2.5 5 Z", class: `flow-arrow ${style}`}));
+      markerDefs.append(marker);
+    }
+    const paths = svgElement("g");
+    wires.append(markerDefs, paths);
+    canvas.append(wires);
+    const detail = el("section", {class: "flow-details stack", "aria-label": "节点详情"});
+    const count = el("span", {class: "flow-step-count", role: "status"});
+    const allButton = button("看完整链路", () => { mode = "all"; refresh(); });
+    const runButton = button("看本次执行", () => { mode = "run"; refresh(); }, {disabled: !trace});
+    const previous = button("◀ 上一步", () => move(-1));
+    const next = button("下一步 ▶", () => move(1));
+    const full = button("⛶ 全屏展示", () => setFullscreen(!shell.classList.contains("is-fullscreen")),
+      {"aria-pressed": "false"});
+    const differentVersion = trace && trace.definition_version !==
+      (data.current_definition_version ?? definition.definition_version ?? definition.version);
+    const legend = el("div", {class: "flow-legend"}, Object.entries(edgeLabels).map(([style, label]) =>
+      el("span", {}, el("i", {class: style, "aria-hidden": "true"}), label)));
+    const shell = el("section", {class: "card flow-shell stack", "aria-label": "执行链路图"},
+      el("div", {class: "flow-toolbar"},
+        el("h3", {}, "执行链路图"),
+        el("div", {class: "flow-modes", role: "group", "aria-label": "链路查看模式"}, allButton, runButton),
+        el("div", {class: "flow-stepper", role: "group", "aria-label": "执行步骤"}, previous, count, next),
+        full),
+      trace?.incomplete ? el("p", {class: "notice warn", role: "status"},
+        "本次链路记录不完整（相邻步骤存在未登记跳转，不自动补线）") : null,
+      differentVersion ? el("p", {class: "notice warn"}, "该记录生成后程序链路已更新") : null,
+      trace?.truncated ? el("p", {class: "notice warn"}, trace.truncation_notice || "链路摘要已截断") : null,
+      el("div", {class: "flow-scroll"}, canvas),
+      legend, detail,
+      data?.legacy ? fold("完整清单 / 工具调用 / 最终 SQL 速览",
+        window.TraceInspector.render(data.legacy, {showResults: false})) : null);
+
+    function choose(nodeId, step, focus = false) {
+      selected = nodeId;
+      if (step) cursor = step;
+      refresh();
+      if (focus) cards.get(nodeId)?.focus({preventScroll: true});
+    }
+
+    function move(direction) {
+      const position = cursor ? steps.indexOf(cursor) : -1;
+      const step = steps[position + direction];
+      if (!step) return;
+      mode = "run";
+      choose(step.node_id, step, shell.contains(document.activeElement) &&
+        document.activeElement.matches(".flow-node, .flow-end"));
+      cards.get(step.node_id)?.scrollIntoView({block: "nearest", inline: "nearest"});
+    }
+
+    function showTechnical(outlet, step) {
+      const seq = step?.seq ?? step?.detail_ref;
+      if (!traceId || seq == null) {
+        outlet.replaceChildren(empty("这一步没有可读取的技术详情"));
+        return;
+      }
+      outlet.replaceChildren(empty("正在读取技术详情…"));
+      getDetail(api, traceId, seq).then(response => {
+        const result = response.details ?? response.detail ?? response;
+        const blocks = [["raw_input", "完整输入"], ["raw_output", "完整输出"],
+          ["prompt", "模型提示词"], ["model_reply", "模型原始回复"]]
+          .filter(([key]) => result[key] != null)
+          .map(([key, label]) => el("section", {}, el("h4", {}, label), el("pre", {}, show(result[key]))));
+        outlet.replaceChildren(...(blocks.length ? blocks : [empty("这一步未记录技术详情")]));
+      }).catch(error => outlet.replaceChildren(el("p", {class: "notice bad"}, error.message),
+        button("重试", () => showTechnical(outlet, step))));
+    }
+
+    function notVisited(node) {
+      const terminal = ends.get(trace?.end);
+      const route = steps.find(step => step.node_id === "route");
+      const branches = stepEdges(route, edgeIndex).map(edge => nodes.get(edge.to)?.swimlane).filter(Boolean);
+      const lane = definition.swimlanes.find(item => item.id === node.swimlane);
+      const names = [...new Set(branches)].map(key => definition.swimlanes.find(item => item.id === key)?.name || key);
+      const end = terminal ? `，终点为“${terminal.name}”` : "";
+      if (trace.incomplete || trace.truncated) return `现有记录中未找到这一步${end}。链路记录可能缺少部分步骤。`;
+      if (!route && terminal) return `本次在选择执行路径前结束，终点为“${terminal.name}”。`;
+      if (branches.length && !branches.includes(node.swimlane) && branchOrder.includes(node.swimlane)) {
+        return `选路时进入了${names.join("、")}${end}。“${lane?.name ?? node.name}”中的这一步未被执行。`;
+      }
+      return `本次${names.length ? `选路后进入${names.join("、")}` : "执行过程中"}未进入这一步${end}。`;
+    }
+
+    function detailView() {
+      detail.replaceChildren();
+      const node = nodes.get(selected);
+      const run = mode === "run";
+      const visits = seen.get(selected) || [];
+      const step = run ? (cursor?.node_id === selected ? cursor : visits[0]) : null;
+      const endState = ends.get(selected);
+      if (!node) {
+        detail.append(endState ? el("div", {}, el("h4", {}, endState.name, " · 终点状态"),
+          empty(run && trace?.end === selected ? "本次执行停在此状态。" : "这是链路中登记的终点状态。")) :
+          empty("当前定义未收录这一步"));
+        return;
+      }
+      const actor = node.actor?.includes("模型") && !node.actor.startsWith("程序") ? "model" : "program";
+      const bad = step && stepFailed(step, edgeIndex);
+      const state = step ? bad ? ["本次退回或未过", "warn"] : ["本次已执行", "good"] : ["本次没走到", "neutral"];
+      const outlet = el("div", {class: "flow-technical stack", hidden: !technical, "aria-live": "polite"});
+      const tech = button("技术详情", () => {
+        technical = !technical;
+        outlet.hidden = !technical;
+        tech.setAttribute("aria-pressed", technical);
+        if (technical) showTechnical(outlet, step);
+        else outlet.replaceChildren();
+      }, {"aria-pressed": technical, disabled: step == null});
+      const checks = list(step?.checks);
+      const exits = stepEdges(step, edgeIndex);
+      const nextText = exits.length ? exits.map(edge => ends.has(edge.to) ?
+        `结束并标记为“${ends.get(edge.to).name}”` :
+        nodes.has(edge.to) ? `进入“${nodes.get(edge.to).name}”` : "去向未登记").join("；") :
+        "未记录已登记的后续去向";
+      const section = (title, body, className = "") => el("section", {class: `flow-detail-tile ${className}`},
+        el("h4", {}, title), body);
+      detail.append(el("div", {class: "flow-toolbar flow-detail-head"},
+        el("h3", {}, node.name), badge(`由${node.actor}完成`, `flow-actor ${actor}`), run ? badge(...state) : null,
+        run && visits.length > 1 ? el("div", {class: "flow-modes", role: "group", "aria-label": "访问次数"},
+          visits.map((entry, i) => button(`第 ${entry.visit ?? i + 1} 次`, () => {
+            choose(node.id, entry);
+            detail.querySelector(".flow-modes [aria-pressed=true]")?.focus({preventScroll: true});
+          }, {"aria-pressed": entry === step}))) : null, tech),
+        el("div", {class: "flow-detail-grid"},
+          section("这一步做什么", legibleLines(node.purpose, "此节点暂无说明")),
+          section("本次输入", step ? legibleLines(step.input_summary, "未记录输入摘要") :
+            run ? el("div", {}, el("strong", {}, "为什么没走到"), el("p", {}, notVisited(node))) :
+              legibleLines(node.input, "此节点暂无输入说明")),
+          section("本次输出", legibleLines(step ? step.output_summary : run ? null : node.output,
+            run ? "未记录本次输出" : "此节点暂无输出说明")),
+          section("本次怎么判断的", step ? el("div", {class: "stack"},
+            checks.length ? el("ul", {class: "flow-checks"}, checks.map(check => {
+              const status = check?.passed === true ? ["✓", "通过", "good"] :
+                check?.passed === false ? ["✕", "未通过", "bad"] : ["·", "未记录结论", "neutral"];
+              return el("li", {}, badge(`${status[0]} ${status[1]}`, status[2]),
+                el("div", {}, el("strong", {}, check?.rule ?? show(check)),
+                  check?.actual != null ? el("p", {}, show(check.actual)) : null));
+            })) : empty("未记录核对项"),
+            el("p", {}, el("strong", {}, "接下来"), " · ", nextText)) :
+            empty(run ? "这一步未执行" : "运行问数后可查看实际核对结果")),
+          section("判断规则", legibleLines(node.rule, "此节点暂无判断规则"), "wide")),
+        outlet);
+      if (technical && step) showTechnical(outlet, step);
+      else outlet.hidden = true;
+    }
+
+    function nodeCard(node) {
+      const actor = node.actor?.includes("模型") && !node.actor.startsWith("程序") ? "model" : "program";
+      const visits = seen.get(node.id) || [];
+      const duration = visits.reduce((total, step) => total + (Number(step.elapsed_ms) || 0), 0);
+      const card = button(el("span", {class: "flow-node-content"},
+        el("span", {class: "flow-node-title"}, node.name),
+        el("span", {class: "flow-node-meta"}, badge(node.actor, `flow-actor ${actor}`),
+          visits.length ? el("span", {class: "flow-run-mark flow-time"}, ms(duration)) : null,
+          visits.length > 1 ? el("span", {class: "flow-run-mark flow-repeats"}, `×${visits.length}`) : null)),
+        () => choose(node.id, seen.get(node.id)?.[0]), {class: `flow-node ${actor}`});
+      if (visits.length) card.append(el("span", {class: "flow-run-mark flow-seq", "aria-label": `首次执行序号 ${visits[0].seq}`}, visits[0].seq));
+      if (visits.some(step => stepFailed(step, edgeIndex))) card.classList.add("flow-returned");
+      cards.set(node.id, card);
+      return card;
+    }
+
+    const group = lane => {
+      const members = definition.nodes.filter(node => node.swimlane === lane.id);
+      return el("section", {class: "flow-branch"}, el("h5", {}, lane.name),
+        el("div", {class: "flow-branch-nodes"}, members.map(nodeCard)));
+    };
+    const groups = [[], [], [], []];
+    for (const lane of definition.swimlanes) {
+      const stage = lane.id === "prepare" ? 0 : lane.id === "intake" ? 1 : lane.id === "presentation" ? 3 : 2;
+      groups[stage].push(lane);
+    }
+    groups[2].sort((a, b) => (branchOrder.indexOf(a.id) + 5) % 5 - (branchOrder.indexOf(b.id) + 5) % 5);
+    const endings = el("section", {class: "flow-end-list"}, el("h5", {}, "终点状态"),
+      definition.end_states.map(end => {
+        const [symbol, tone] = endIcons[end.id] || ["·", "neutral"];
+        const card = button(el("span", {class: "flow-end-label"},
+          el("span", {class: "flow-end-icon", "aria-hidden": "true"}, symbol), end.name),
+          () => choose(end.id), {class: `flow-end ${tone}`});
+        cards.set(end.id, card);
+        return card;
+      }));
+    canvas.append(...groups.map((lanes, i) => el("section", {class: `flow-lane flow-stage-${i + 1}`},
+      el("h4", {class: "flow-lane-title"}, el("span", {"aria-hidden": "true"}, i + 1),
+        i < 2 && lanes.length === 1 ? lanes[0].name : stageLabels[i]),
+      i === 2 ? lanes.map(group) : lanes.flatMap(lane =>
+        definition.nodes.filter(node => node.swimlane === lane.id).map(nodeCard)),
+      i === 3 ? endings : null)));
+    // 保留定义中尚未归入泳道的节点，以便查看新版本或历史版本。
+    for (const node of definition.nodes) if (!cards.has(node.id)) canvas.querySelector(".flow-stage-3").append(nodeCard(node));
+
+    function paintWires() {
+      if (!canvas.isConnected || !canvas.clientWidth) return;
+      const rect = canvas.getBoundingClientRect();
+      const boxes = new Map([...cards].map(([key, card]) => {
+        const box = card.getBoundingClientRect();
+        return [key, {left: box.left - rect.left, right: box.right - rect.left,
+          top: box.top - rect.top, bottom: box.bottom - rect.top, y: (box.top + box.bottom) / 2 - rect.top}];
+      }));
+      const obstacles = [...boxes.values()];
+      paths.replaceChildren();
+      arrows.clear();
+      for (const [i, edge] of definition.edges.entries()) {
+        const from = boxes.get(edge.from), to = boxes.get(edge.to);
+        if (!from || !to) continue;
+        const points = wireRoute(from, to, obstacles, rect.width, rect.height, i);
+        if (!points) continue;
+        const path = svgElement("path", {d: roundedPath(points)});
+        const title = svgElement("title");
+        title.textContent = edge.condition || "";
+        path.append(title);
+        arrows.set(edge.id, path);
+      }
+      refreshWires();
+    }
+
+    function refreshWires() {
+      const current = new Set(stepEdges(cursor, edgeIndex).map(edge => edge.id));
+      const front = [];
+      for (const edge of definition.edges) {
+        const path = arrows.get(edge.id);
+        if (!path) continue;
+        const active = mode === "run" && activeEdges.has(edge.id);
+        const semantic = edge.style === "reject" || edge.to === "rejected" ? "refused" :
+          ["return", "fallback"].includes(edge.style) ? "returned" : "idle";
+        const style = active && semantic === "idle" ? "active" : active || mode === "all" ? semantic : "idle";
+        path.setAttribute("class", `flow-wire ${style}${active ? " travelled" : ""}${mode === "run" && current.has(edge.id) ? " current" : ""}`);
+        path.setAttribute("marker-end", `url(#flow-${id}-${style})`);
+        if (active) front.push(path);
+        else paths.append(path);
+      }
+      paths.append(...front);
+      legend.querySelector(".idle").parentElement.lastChild.textContent = mode === "run" ? "本次未走到" : edgeLabels.idle;
+    }
+
+    function refresh() {
+      const run = mode === "run";
+      canvas.classList.toggle("flow-run", run);
+      allButton.setAttribute("aria-pressed", !run);
+      runButton.setAttribute("aria-pressed", run);
+      const index = steps.indexOf(cursor);
+      count.textContent = trace ? `步骤 ${index + 1} / ${steps.length}` : "暂无执行记录";
+      previous.disabled = index <= 0;
+      next.disabled = index >= steps.length - 1;
+      for (const [key, card] of cards) {
+        const isEnd = ends.has(key);
+        const visited = isEnd ? trace?.end === key : seen.has(key);
+        card.setAttribute("aria-pressed", selected === key);
+        card.classList.toggle("flow-visited", run && visited);
+        card.classList.toggle("flow-off", run && !visited);
+        if (!isEnd && seen.has(key)) {
+          const seq = card.querySelector(".flow-seq");
+          const visit = cursor?.node_id === key ? cursor : seen.get(key)[0];
+          seq.textContent = visit.seq;
+          seq.setAttribute("aria-label", `执行序号 ${visit.seq}`);
+        }
+      }
+      refreshWires();
+      detailView();
+    }
+
+    function exitFullscreen() {
+      setFullscreen(false);
+    }
+
+    function onFullscreenKeydown(event) {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      const dialog = event.target.closest?.("dialog[open]");
+      if (dialog && !dialog.contains(shell)) return;
+      event.preventDefault();
+      exitFullscreen();
+    }
+
+    function setFullscreen(active) {
+      if (active === shell.classList.contains("is-fullscreen")) return;
+      if (active) {
+        exitActiveFullscreen?.();
+        exitActiveFullscreen = exitFullscreen;
+        document.addEventListener("keydown", onFullscreenKeydown);
+      } else {
+        exitActiveFullscreen = null;
+        document.removeEventListener("keydown", onFullscreenKeydown);
+      }
+      shell.classList.toggle("is-fullscreen", active);
+      full.textContent = active ? "✕ 退出全屏" : "⛶ 全屏展示";
+      full.setAttribute("aria-pressed", String(active));
+      document.body.classList.toggle("flow-fullscreen-open", active);
+      requestAnimationFrame(paintWires);
+    }
+
+    shell.addEventListener("keydown", event => {
+      if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey ||
+          !["ArrowLeft", "ArrowRight"].includes(event.key)) return;
+      if (event.target.closest("input, textarea, select, pre")) return;
+      const direction = event.key === "ArrowLeft" ? -1 : 1;
+      if (mode === "all" && event.target.closest(".flow-node, .flow-end")) {
+        const order = [...canvas.querySelectorAll(".flow-node, .flow-end")];
+        const target = order[order.indexOf(event.target) + direction];
+        target?.focus();
+        target?.click();
+        event.preventDefault();
+      } else if (steps.length) {
+        event.preventDefault();
+        move(direction);
+      }
+    });
+    // 容器替换或关闭画布时断开尺寸监听。
+    const observer = new ResizeObserver(paintWires);
+    observer.observe(canvas);
+    for (const card of cards.values()) observer.observe(card);
+    shell.disposeFlow = () => {
+      exitFullscreen();
+      observer.disconnect();
+    };
+    refresh();
+    return shell;
+  }
+
+  function mount(container, api, data = null) {
+    container.querySelector(".flow-shell")?.disposeFlow();
+    const loading = el("section", {class: "card stack"}, el("h3", {}, "执行链路图"), empty("正在读取链路定义…"));
+    container.replaceChildren(loading);
+    getDefinition(api).then(current => {
+      if (!loading.isConnected || loading.closest("dialog")?.open === false) return;
+      const historic = data?.definition ?? data?.flow_definition ?? data?.flow_trace?.definition ?? data?.flow_trace?.flow_definition;
+      const definition = historic?.nodes && historic?.edges ? historic : current;
+      if (!definition.nodes?.length || !Array.isArray(definition.edges) ||
+          !Array.isArray(definition.swimlanes) || !Array.isArray(definition.end_states)) {
+        throw new Error("服务返回的链路定义不完整");
+      }
+      loading.replaceWith(render(definition, data && {...data, current_definition_version:
+        current.definition_version ?? current.version}, api));
+    }).catch(error => {
+      if (!loading.isConnected || loading.closest("dialog")?.open === false) return;
+      loading.replaceChildren(el("h3", {}, "执行链路图"),
+        el("p", {class: "notice warn"}, `暂时无法读取链路定义。 ${error.message}`),
+        el("div", {class: "actions"}, el("button", {type: "button", onclick: () => mount(container, api, data)}, "重试")),
+        data?.legacy ? fold("完整清单 / 工具调用 / 最终 SQL 速览",
+          window.TraceInspector.render(data.legacy, {showResults: false})) : null);
+    });
+  }
+
+  return {mount};
 })();

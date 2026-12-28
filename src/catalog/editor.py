@@ -10,8 +10,9 @@ import re
 from collections import defaultdict
 from contextlib import contextmanager
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
+from string import Formatter
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import RLock
 
@@ -21,7 +22,7 @@ from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.qualify import qualify
 from sqlglot.optimizer.scope import traverse_scope
 
-from .store import _JSON_FILES, _join_graph, _metric_tables, _safe_paths, _text, _validate_catalog
+from .store import _CHUNKS, _JSON_FILES, _handbook_sections, _join_graph, _metric_tables, _safe_paths, _text, _validate_catalog
 
 if __package__ == "src.catalog":
     from ..db_connector import QueryContext, SQLiteConnector
@@ -52,7 +53,11 @@ _FIELD_EDITABLE = {
     "time_role", "time_grain", "time_aliases", "clarify_candidate", "clarify_note",
     "description", "unit_or_enum", *_REFERENCE_KEYS,
 }
-_TABLE_EDITABLE = {"name", "description", "default_time_field", "source_aliases", "search_aliases", "usage_scope"}
+_TABLE_EDITABLE = {"name", "description", "default_time_field", "source_aliases", "search_aliases",
+                   "usage_scope", "domain_id", "notes", "field_relationships"}
+_INTENT_KEYS = {"data_only", "policy_only", "hybrid_data_policy", "attribution_analysis"}
+_QUALITY_SYSTEM = ("physical_schema_drift", "primary_key_uniqueness", "foreign_key_integrity")
+_LOCKED_RULES = {"sensitive_column", "write_operation"}
 _PHYSICAL_RELATION_EDITABLE = {"label", "fanout_risk", "fanout_note"}
 _FORMULA_REF = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
 
@@ -137,6 +142,68 @@ def _field_ref(data, reference, table=None):
         raise ValueError(f"字段引用 {reference} 必须采用「表.字段」格式")
     _field(data, table, column)
     return table, column
+
+
+def _rows(value, location):
+    if not isinstance(value, list):
+        raise ValueError(f"{location}须为对象列表")
+    return [_object(row, location) for row in value]
+
+
+def _regex_list(value, location):
+    patterns = _strings(value, location)
+    for pattern in patterns:
+        try:
+            re.compile(pattern)
+        except re.error as error:
+            raise ValueError(f"{location}含无效的匹配表达式（{error}）") from None
+    return patterns
+
+
+def _validate_synonyms(value):
+    if not isinstance(value, list):
+        raise ValueError("同义词组须为列表")
+    groups, used, seen, warnings = [], set(), set(), set()
+    for raw in value:
+        terms = {}
+        for word in _strings(raw, "同义词组"):
+            terms.setdefault(_text(word), word.strip())
+        keys = frozenset(terms)
+        if len(keys) < 2 or keys in seen:
+            raise ValueError("每组须含至少两个不同词语，同义词组不得重复")
+        warnings.update(used & keys)
+        used.update(keys)
+        seen.add(keys)
+        groups.append(list(terms.values()))
+    return groups, [f"词语「{word}」在多个同义词组出现" for word in sorted(warnings)]
+
+
+def _domain_ids(domains):
+    ids = set()
+    for entry in domains:
+        identifier = _nonempty(entry.get("domain_id") or entry.get("id"), "表业务域编号")
+        if identifier in ids or any(entry.get(key, identifier) != identifier for key in ("id", "domain_id")):
+            raise ValueError("表业务域编号须唯一且一致")
+        _nonempty(entry.get("name"), "业务域名称")
+        ids.add(identifier)
+    return ids
+
+
+def _domain_references(data, identifier):
+    tables = [{"table": key, "name": row.get("name")} for key, row in data["entities"]["tables"].items()
+              if row.get("domain_id") == identifier]
+    metrics = [{"metric_id": row["metric_id"], "name": row.get("name")} for row in data["metrics"]["metrics"]
+               if row.get("domain") == identifier]
+    return tables, metrics
+
+
+def _iso_day(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+        raise ValueError("日期须采用有效的 YYYY-MM-DD 格式")
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        raise ValueError("日期须采用有效的 YYYY-MM-DD 格式") from None
 
 
 def _field_view(field):
@@ -314,8 +381,13 @@ class CatalogEditor:
 
     def _save(self, original, data, section, target_type, target_id, summary, before, after):
         self._validate_for_save(data)
-        name = _JSON_FILES[section]
-        updated = {**original, name: _json_bytes(data[section])}
+        sections = (section,) if isinstance(section, str) else section
+        updated = dict(original)
+        for item in sections:
+            if item == "handbook":
+                updated["handbook.md"] = data[item].encode("utf-8")
+            else:
+                updated[_JSON_FILES[item]] = _json_bytes(data[item])
         return self._commit(original, updated, target_type, target_id, summary, before, after)
 
     def _validate_for_save(self, data):
@@ -388,7 +460,7 @@ class CatalogEditor:
                            if field.split(".", 1)[0] in allowed}
         values["cleaning_rules"] = [row for row in values["cleaning_rules"] if row["table"] in allowed]
         return {
-            **data, "scope": scope, "revision": revision["revision"], "revision_id": revision["revision_id"],
+            **data, **self._strategy_snapshot(data), "scope": scope, "revision": revision["revision"], "revision_id": revision["revision_id"],
             "pending_review_fields": pending, "core_sensitive_columns": sorted(core),
             "cross_table_alias_inconsistencies": alias_inconsistencies,
             "catalog_stats": {
@@ -399,6 +471,262 @@ class CatalogEditor:
                 "cross_table_alias_inconsistencies": len(alias_inconsistencies),
             },
         }
+
+    @staticmethod
+    def _strategy_snapshot(data):
+        policies = data["policies"]
+        guard = policies.get("guardrail_rules", {})
+        return {
+            "handbook_sections": _handbook_sections(data["handbook"]),
+            "synonyms": policies.get("synonym_groups", []),
+            "security_rules": {
+                "architecture_summary": guard.get("architecture_summary", ""),
+                "core_sensitive_columns": [{"column": key, "locked": True}
+                                           for key in sorted(core_sensitive_columns())],
+                "sensitive_column_aliases": guard.get("sensitive_column_aliases", []),
+                "in_domain_patterns": guard.get("in_domain_patterns", []),
+                "rules": [{**row, "locked": row["id"] in _LOCKED_RULES}
+                          for row in guard.get("security_rules", [])],
+            },
+            "intent_examples": policies.get("intent_examples", {}),
+            "attribution_guidance": policies.get("attribution_guidance", []),
+            "domains_and_period": {key: policies.get(key, default) for key, default in (
+                ("domains", []), ("metric_domains", []), ("business_period", {}), ("default_as_of", DEFAULT_AS_OF),
+            )},
+            "quality_rules": policies.get("data_quality_rules", {
+                "system_rules": dict.fromkeys(_QUALITY_SYSTEM, True), "custom_rules": [],
+            }),
+        }
+
+    def get_strategy(self, key):
+        with self._transaction(read_only=True):
+            _, data = self._load()
+            return self._strategy_snapshot(data)[key]
+
+    def update_strategy(self, key, payload):
+        with self._transaction():
+            files, data = self._load()
+            before = self._strategy_snapshot(data)[key]
+            policies = data["policies"]
+            warnings = []
+            section = "policies"
+            if key == "handbook_sections":
+                section = "handbook"
+                sections = _rows(payload.get("sections"), "手册章节")
+                ids, blocks = set(), []
+                for item in sections:
+                    identifier = _nonempty(item.get("doc_id"), "章节编号")
+                    title = _nonempty(item.get("title"), "章节标题")
+                    content = _nonempty(item.get("content"), "章节正文")
+                    if (not re.fullmatch(r"DOC-[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*", identifier)
+                            or identifier in ids or "\n" in title or "\r" in title or _CHUNKS.search(content)):
+                        raise ValueError("章节编号须为唯一的 DOC- 编号，标题须单行，正文不能嵌入其他章节标题")
+                    ids.add(identifier)
+                    blocks.append(f"## [{identifier}] {title}\n\n{content}")
+                header = _CHUNKS.split(data["handbook"], maxsplit=1)[0].strip()
+                data["handbook"] = "\n\n".join(filter(None, [header, *blocks])) + "\n"
+            elif key == "synonyms":
+                policies["synonym_groups"], warnings = _validate_synonyms(payload.get("synonym_groups"))
+            elif key == "security_rules":
+                self._update_security(policies, payload)
+            elif key == "intent_examples":
+                existing = policies.get("intent_examples", {})
+                examples = payload.get("examples", payload.get("intent_examples", payload))
+                if isinstance(examples, dict) and "examples" in examples:
+                    examples = examples["examples"]
+                _patch_keys(examples, _INTENT_KEYS, "意图例句")
+                policies["intent_examples"] = {
+                    **existing, "examples": {tag: _strings(items, "意图例句") for tag, items in examples.items()},
+                }
+            elif key == "attribution_guidance":
+                guidance = _strings(payload.get("attribution_guidance", payload.get("guidance")), "归因取数指导")
+                if not guidance:
+                    raise ValueError("归因取数指导至少需要一条")
+                if any(re.search(rf"(?<![A-Za-z0-9_]){re.escape(column)}(?![A-Za-z0-9_])", line, re.I)
+                       for line in guidance for column in core_sensitive_columns()):
+                    raise ValueError("归因取数指导不能引用核心敏感列")
+                policies[key] = guidance
+            elif key == "domains_and_period":
+                self._update_domains(data, before, payload)
+            elif key == "quality_rules":
+                policies["data_quality_rules"] = self._validate_quality(data, before, payload)
+            else:
+                raise ValueError("未知的策略编辑类型")
+            after = self._strategy_snapshot(data)[key]
+            saved = self._save(files, data, section, key, key, "更新目录治理配置", before, after)
+            return {**saved, "warnings": warnings}
+
+    @staticmethod
+    def _update_security(policies, payload):
+        security_rules = payload.get("security_rules", payload)
+        if isinstance(security_rules, list):
+            payload = {**payload, "rules": payload.get("rules", security_rules)}
+        else:
+            payload = _object(security_rules, "安全与拒答规则")
+        guard = policies.setdefault("guardrail_rules", {})
+        if "core_sensitive_columns" in payload:
+            columns = payload["core_sensitive_columns"]
+            if not isinstance(columns, list) or any(
+                isinstance(row, dict) and (row.get("locked", True) is not True or row.get("enabled", True) is not True
+                                           or row.get("active", True) is not True or row.get("exposed", False) is not False
+                                           or row.get("sensitive", True) is not True
+                                           or row.get("status", "sensitive") != "sensitive")
+                for row in columns
+            ) or {row.get("column") if isinstance(row, dict) else row for row in columns} != set(core_sensitive_columns()):
+                raise ValueError("禁止删除或停用核心敏感列保护")
+        original = {row["id"]: row for row in guard.get("security_rules", [])}
+        if "rules" in payload:
+            rules = _rows(payload["rules"], "安全规则")
+            identifiers = [_nonempty(row.get("id"), "安全规则编号") for row in rules]
+            if len(set(identifiers)) != len(identifiers) or not _LOCKED_RULES <= set(identifiers):
+                raise ValueError("禁止删除敏感列或写库保护规则，规则编号须唯一")
+            updated = []
+            for row in rules:
+                identifier = row["id"]
+                old = original.get(identifier, {})
+                if identifier in _LOCKED_RULES and (
+                    row.get("kind", identifier) != identifier or row.get("enabled", True) is not True
+                    or row.get("locked", True) is not True or row.get("active", True) is not True
+                    or row.get("hard_patterns", old.get("hard_patterns")) != old.get("hard_patterns")
+                ):
+                    raise ValueError("禁止停用或修改敏感列及写库硬底线")
+                editable = {"name", "answer_text", "description", "source_note", "hard_boundary_summary",
+                            "block_scope", "allow_scope", "patterns", "external_domain_patterns"}
+                if not old:
+                    old = {"id": identifier, "kind": _nonempty(row.get("kind"), "规则类型")}
+                merged = {**old, **{key: value for key, value in row.items() if key in editable}}
+                if "answer_text" in row:
+                    answer = _nonempty(row["answer_text"], "拒答话术")
+                    try:
+                        if any(field is not None and (field not in {"as_of", "domains"} or spec or conversion)
+                               for _, field, spec, conversion in Formatter().parse(answer)):
+                            raise ValueError("不支持的占位符")
+                    except ValueError:
+                        raise ValueError("拒答话术仅支持观测日和业务域占位符") from None
+                for key in ("patterns", "external_domain_patterns"):
+                    if key in merged:
+                        merged[key] = _regex_list(merged[key], "规则匹配词")
+                updated.append(merged)
+            guard["security_rules"] = updated
+        for key in ("sensitive_column_aliases", "in_domain_patterns"):
+            if key in payload:
+                guard[key] = (_regex_list(payload[key], "业务范围匹配词") if key == "in_domain_patterns"
+                              else _strings(payload[key], "敏感列别名"))
+        if "architecture_summary" in payload:
+            guard["architecture_summary"] = _nonempty(payload["architecture_summary"], "安全架构说明")
+
+    @staticmethod
+    def _update_domains(data, before, payload):
+        policies = data["policies"]
+        domains = _rows(payload.get("domains", before["domains"]), "表业务域")
+        domain_ids = _domain_ids(domains)
+        metric_domains = _strings(payload.get("metric_domains", before["metric_domains"]), "指标业务域")
+        if len(metric_domains) != len(set(metric_domains)):
+            raise ValueError("指标业务域不能重复")
+        for key in ("domains", "metric_domains"):
+            old_ids = _domain_ids(before[key]) if key == "domains" else set(before[key])
+            new_ids = domain_ids if key == "domains" else set(metric_domains)
+            blocked = []
+            for identifier in sorted(old_ids - new_ids):
+                tables, metrics = _domain_references(data, identifier)
+                refs = [row["table"] for row in tables] if key == "domains" else [row["metric_id"] for row in metrics]
+                if refs:
+                    blocked.append(f"{identifier}（{', '.join(refs)}）")
+            if blocked:
+                raise ValueError(f"以下业务域仍被引用，无法删除：{'、'.join(blocked)}")
+        period = _object(payload.get("business_period", before["business_period"]), "业务周期")
+        as_of = payload.get("default_as_of", before["default_as_of"])
+        if _iso_day(period.get("start_date")) > _iso_day(period.get("end_date")):
+            raise ValueError("业务周期开始日不能晚于结束日")
+        _iso_day(as_of)
+        if (period != before["business_period"] or as_of != before["default_as_of"]) and payload.get(
+            "confirmed_period_change"
+        ) is not True:
+            raise ValueError("修改业务周期或默认观测日会影响相对时间换算及评测基准，请先确认")
+        policies.update(domains=domains, metric_domains=metric_domains, business_period=period, default_as_of=as_of)
+
+    def _validate_quality(self, data, before, payload):
+        switches = payload.get("system_rules", before["system_rules"])
+        _patch_keys(switches, set(_QUALITY_SYSTEM), "系统质量规则")
+        if any(type(enabled) is not bool for enabled in switches.values()):
+            raise ValueError("系统质量规则开关须为布尔值")
+        custom = _rows(payload.get("custom_rules", before["custom_rules"]), "自定义质量规则")
+        ids = set(_QUALITY_SYSTEM)
+        for row in custom:
+            key = _nonempty(row.get("rule_id"), "质量规则编号")
+            if key in ids or type(row.get("enabled", True)) is not bool:
+                raise ValueError("质量规则编号须唯一，启用状态须为布尔值")
+            ids.add(key)
+            for field in ("name", "sql", "severity", "description"):
+                _nonempty(row.get(field), f"质量规则 {key} 的 {field}")
+            self._execute(data, row["sql"], f"质量规则 {key}")
+        return {"system_rules": {**before["system_rules"], **switches}, "custom_rules": custom}
+
+    def run_quality_rules(self):
+        with self._transaction(read_only=True):
+            _, data = self._load()
+        config = self._strategy_snapshot(data)["quality_rules"]
+        results = []
+        def audit(key, name, queries):
+            count, samples, error = 0, [], None
+            try:
+                for sql in queries:
+                    total = self._execute(data, f"SELECT COUNT(*) FROM ({sql.rstrip().rstrip(';')}) AS anomalies", name)
+                    found = total["rows"][0][0]
+                    count += found
+                    if found and len(samples) < 5:
+                        samples.extend(self._execute(data, sql, name, max_rows=5-len(samples))["rows"])
+            except ValueError as failure:
+                error = str(failure)
+            results.append({"rule_id": key, "name": name, "passed": not error and count == 0,
+                            "anomaly_count": None if error else count, "sample_rows": samples,
+                            "message": error or (f"发现 {count} 条异常" if count else "通过，未发现异常")})
+
+        switches = config["system_rules"]
+        if switches.get("physical_schema_drift"):
+            error = None
+            try:
+                _validate_catalog(data, self.connector.get_physical_schema())
+            except (ValueError, SQLExecutionError) as failure:
+                error = str(failure)
+            results.append({"rule_id": "physical_schema_drift", "name": "物理结构一致性", "passed": not error,
+                            "anomaly_count": int(bool(error)), "sample_rows": [], "message": error or "目录与物理结构一致"})
+        if switches.get("primary_key_uniqueness"):
+            queries = []
+            for table, entry in data["entities"]["tables"].items():
+                columns = ", ".join(map(sql_identifier, entry.get("primary_key") or ()))
+                if columns:
+                    queries.append(f"SELECT {columns}, COUNT(*) FROM {sql_identifier(table)} "
+                                   f"GROUP BY {columns} HAVING COUNT(*) > 1")
+            audit("primary_key_uniqueness", "主键唯一性", queries)
+        if switches.get("foreign_key_integrity"):
+            def foreign_key_queries():
+                keys = defaultdict(list)
+                for key in self.connector.get_foreign_keys():
+                    keys[key["from_table"], key["to_table"], key["id"]].append(key)
+                tables = data["entities"]["tables"]
+                for (from_table, to_table, _), columns in keys.items():
+                    source, target = map(sql_identifier, (from_table, to_table))
+                    primary_key = tables.get(to_table, {}).get("primary_key") or ()
+                    pairs = []
+                    for key in sorted(columns, key=lambda row: row["seq"]):
+                        seq = key["seq"]
+                        from_column, to_column = key["from_column"], key.get("to_column")
+                        if not to_column and 0 <= seq < len(primary_key):
+                            to_column = primary_key[seq]
+                        if not to_column:
+                            raise ValueError(f"外键 {from_table}.{from_column} 引用表 {to_table}，无法解析目标列")
+                        pairs.append((sql_identifier(from_column), sql_identifier(to_column)))
+                    nonnull = " AND ".join(f"s.{left} IS NOT NULL" for left, _ in pairs)
+                    matching = " AND ".join(f"s.{left} = t.{right}" for left, right in pairs)
+                    yield (f"SELECT {', '.join('s.' + left for left, _ in pairs)} FROM {source} AS s "
+                           f"WHERE {nonnull} AND NOT EXISTS (SELECT 1 FROM {target} AS t WHERE {matching})")
+
+            audit("foreign_key_integrity", "外键完整性", foreign_key_queries())
+        for row in config["custom_rules"]:
+            if row.get("enabled", True):
+                audit(row["rule_id"], row["name"], [row["sql"]])
+        return {"ok": True, "passed": all(row["passed"] for row in results), "results": results}
 
     def update_field(self, table: str, column: str, patch: dict, *, mark_reviewed: bool = False) -> dict:
         return self._update_fields([{
@@ -562,6 +890,8 @@ class CatalogEditor:
             table, column = after.get("table"), after.get("field")
             _field(data, table, column)
             location = f"清洗规则 {rule_id}（{table}.{column}）"
+            if "query_only_aliases" in after:
+                after["query_only_aliases"] = _strings(after["query_only_aliases"], f"{location}的问句专用别名")
             expressions = _cleaning_expressions(after)
             if not expressions and after.get("mode") in ("expression", "sql", "sql_expression"):
                 raise ValueError(f"{location}须提供 SQL 表达式")
@@ -676,8 +1006,21 @@ class CatalogEditor:
             after = deepcopy(patch)
             if "name" in after:
                 _nonempty(after["name"], f"表 {table} 的名称")
+            if "usage_scope" in after and after["usage_scope"] not in ("default", "explicit_only"):
+                raise ValueError("表使用范围须为 default 或 explicit_only")
+            if "domain_id" in after and after["domain_id"] not in _domain_ids(data["policies"].get("domains", [])):
+                raise ValueError("请选择已登记的表业务域")
             if after.get("default_time_field") is not None:
-                _field(data, table, after["default_time_field"])
+                if _field(data, table, after["default_time_field"]).get("status") != "active":
+                    raise ValueError("默认时间字段必须为本表现行字段")
+            if "description" in after and not isinstance(after["description"], str):
+                raise ValueError("表说明须为文本")
+            if "notes" in after and not isinstance(after["notes"], str):
+                _strings(after["notes"], "表使用说明")
+            if "field_relationships" in after:
+                for relationship in _rows(after["field_relationships"], "字段关系"):
+                    for column in _strings(relationship.get("fields"), "字段关系列"):
+                        _field(data, table, column)
             for key in ("source_aliases", "search_aliases"):
                 if key in after:
                     _strings(after[key], f"表 {table} 的 {key}")
@@ -791,7 +1134,7 @@ class CatalogEditor:
         if candidate.get("default_time_field") is not None:
             _field_ref(data, candidate["default_time_field"])
         tables, _ = _sql_references(sql, data, location)
-        period = data["metrics"].get("business_period", {})
+        period = data["policies"].get("business_period") or data["metrics"].get("business_period", {})
         params = {"as_of": DEFAULT_AS_OF, "period_start": period.get("start_date"), "period_end": period.get("end_date")}
         for extra_sql in _metric_extra_queries(candidate, data):
             extra_tables, _ = _sql_references(extra_sql, data, location)
@@ -843,6 +1186,8 @@ class CatalogEditor:
             return self._commit(original, updated, "rollback", revision_id, f"恢复目录到版本 {revision_id}",
                                 {key: old_data[key] for key in sections}, {key: new_data[key] for key in sections})
 
+    rollback_to_revision = rollback_revision
+
     def preview_impact(self, target_type: str, target_id: str) -> dict:
         _nonempty(target_id, "影响分析对象编号")
         with self._transaction(read_only=True):
@@ -855,6 +1200,11 @@ class CatalogEditor:
         if target_type == "table":
             tables.add(target_id)
             referenced_fields.update((target_id, column) for column in _table(data, target_id)["fields"])
+        elif target_type == "domain":
+            table_refs, metric_refs = _domain_references(data, target_id)
+            return {"target_type": "domain", "target_id": target_id, "tables": table_refs, "metrics": metric_refs,
+                    "relations": [], "cleaning_rules": [], "field_references": [],
+                    "summary": f"涉及 {len(table_refs)} 张表和 {len(metric_refs)} 个指标"}
         elif target_type in ("field", "enum"):
             referenced_fields.add(_field_ref(data, target_id))
         elif target_type == "cleaning_rule":

@@ -32,10 +32,20 @@ class _ChatCompletionError(RuntimeError):
 _SUPPRESS_DISK = ContextVar("suppress_llm_audit_disk", default=False)
 _CAPTURED_CALLS = ContextVar("captured_llm_calls", default=())
 _PROMPT_SECTIONS = ContextVar("llm_prompt_sections", default=())
+_TRACE_ID = ContextVar("llm_trace_id", default=None)
 _CANCEL_EVENTS = ContextVar("llm_cancel_events", default=())
 _LOG_LOCK = Lock()
 _SECRET_FIELDS = frozenset({"authorization", "proxy_authorization", "api_key", "apikey", "embedding_api_key", "x_api_key", "access_token"})
 _BEARER_VALUE = re.compile(r"(?i)\bbearer[ \t]+[A-Za-z0-9._~+/=-]+")
+
+
+@contextmanager
+def associate_flow_trace(trace_id):
+    token = _TRACE_ID.set(trace_id)
+    try:
+        yield
+    finally:
+        _TRACE_ID.reset(token)
 
 
 @contextmanager
@@ -300,6 +310,8 @@ def call_llm_audited(
         "reasoning_tokens": 0,
         "tool_calls": [],
     }
+    if trace_id := _TRACE_ID.get():
+        entry["trace_id"] = trace_id
     secrets = ()
     try:
         settings = load_config() if config is None else config

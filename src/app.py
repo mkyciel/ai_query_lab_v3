@@ -17,6 +17,9 @@ from urllib.parse import parse_qs, urlsplit
 if __package__:
     from . import blind_eval_runner, distractor_eval, eval_isolation, llm_audit, model_config, pipeline
     from .catalog.editor import CatalogEditor
+    from .catalog.spreadsheet import export_workbook, import_workbook
+    from .flow_definition import FLOW_TRACE_STORE, get_flow_definition
+    from .quick_regression import QuickRegression
     from .catalog.store import CatalogStore
     from .project_paths import DEFAULT_AS_OF, EVAL_DIR, EVAL_RUNS_DIR, PROJECT_ROOT, WEB_DIR
 else:
@@ -27,6 +30,9 @@ else:
     import model_config
     import pipeline
     from catalog.editor import CatalogEditor
+    from catalog.spreadsheet import export_workbook, import_workbook
+    from flow_definition import FLOW_TRACE_STORE, get_flow_definition
+    from quick_regression import QuickRegression
     from catalog.store import CatalogStore
     from project_paths import DEFAULT_AS_OF, EVAL_DIR, EVAL_RUNS_DIR, PROJECT_ROOT, WEB_DIR
 
@@ -55,6 +61,11 @@ METADATA_WRITES = {
     "relations/delete": ("delete_relation", ("relation_id",)),
     "revisions/rollback": ("rollback_revision", ("revision_id",)),
 }
+STRATEGIES = {
+    "quality-rules": "quality_rules", "handbook": "handbook_sections", "synonyms": "synonyms",
+    "security-rules": "security_rules", "intent-examples": "intent_examples",
+    "attribution-guidance": "attribution_guidance", "domains-and-period": "domains_and_period",
+}
 MODEL_FIELDS = {"provider", "base_url", "model", "api_key", "timeout_seconds", "thinking_mode"}
 # 早期公开报告没有来源字段。只识别仓库登记的五份对比报告。
 STAGE0_FILES = {
@@ -66,7 +77,7 @@ REPORT_DETAIL = {
     "question_id", "id", "run", "category", "status", "numeric_passed", "process_compliant",
     "failure_reason", "numeric_failure_reason", "business_failure_reason", "condition_review",
     "route", "actual_route", "route_reason", "checklist", "verification", "tool_trace",
-    "trace_steps", "sql", "rows", "columns", "display_columns", "formatted_rows", "answer_text",
+    "trace_steps", "flow_summary", "sql", "rows", "columns", "display_columns", "formatted_rows", "answer_text",
     "verification_badge", "unverified_reason", "data_cutoff_notice", "metric_summary", "citations",
     "query_conditions_summary", "chosen_caliber_notice", "tool_calls_total", "tool_calls_valid",
     "latency_ms", "llm_call_count", "total_tokens", "token_usage", "catalog_revision", "stage_diagnostics",
@@ -278,6 +289,7 @@ class Workbench:
         self.blind = blind_eval_runner.BlindEvalManager(runs_dir=runs_dir)
         self.distractor_e2e = distractor_eval.DistractorE2EManager()
         self.config_lock = Lock()
+        self.quick_regression = QuickRegression()
         self.audit_details = deque(maxlen=100)
         self.audit_lock = Lock()
 
@@ -306,7 +318,7 @@ class Workbench:
     @staticmethod
     def audit_key(row):
         return tuple(row.get(key) for key in (
-            "timestamp", "stage", "model", "status", "elapsed_ms", "total_tokens",
+            "timestamp", "stage", "model", "status", "elapsed_ms", "total_tokens", "trace_id",
         ))
 
     def examples(self, scope):
@@ -318,11 +330,19 @@ class Workbench:
             picks.setdefault(item.get("category"), item)
         representatives = list(picks.values())
         examples = (representatives + [item for item in questions if item not in representatives])[:8]
-        as_of = benchmark.get("as_of", DEFAULT_AS_OF)
+        catalog.reload_if_changed()
+        policies = catalog._data["policies"]
+        as_of = policies.get("default_as_of", benchmark.get("as_of", DEFAULT_AS_OF))
         tables = catalog.list_tables()
         latest = catalog.get_table_max_dates(as_of)
+        period = policies.get("business_period", benchmark.get("business_period"))
+        if period:
+            start = period.get("start") or period.get("start_date")
+            end = period.get("end") or period.get("end_date")
+            period = {**period, "start": start, "end": end, "start_date": start, "end_date": end}
         return {
-            "scope": scope, "as_of": as_of, "business_period": benchmark.get("business_period"),
+            "scope": scope, "as_of": as_of,
+            "business_period": period,
             "table_count": len(tables),
             "scopes": {key: len(catalog.get_scope_tables(key)) for key in ("phase1", "all")},
             "tables": [{"id": item["table"], "name": item.get("name"), "latest_date": latest.get(item["table"])}
@@ -338,14 +358,47 @@ class Workbench:
         if path == "/api/v3/examples":
             return self.examples(_scope(param("scope", "all")))
         if path == "/api/v3/metadata/snapshot":
-            data = self.editor.get_governance_snapshot(_scope(param("scope", "phase1")))
+            data = self.editor.get_governance_snapshot(_scope(param("scope", "all")))
             return {
                 **{key: data[key] for key in (
                     "scope", "revision", "revision_id", "pending_review_fields", "core_sensitive_columns",
-                    "metrics", "relations", "catalog_stats",
+                    "metrics", "relations", "catalog_stats", "cross_table_alias_inconsistencies",
+                    *STRATEGIES.values(),
                 )},
                 "tables": data["entities"]["tables"], "enums_and_cleaning": data["values"],
             }
+        if path == "/api/v3/flow-definition":
+            return get_flow_definition()
+        if path == "/api/v3/flow-traces":
+            try:
+                limit = int(param("limit", "50"))
+            except ValueError:
+                raise RequestError("链路条数须为整数") from None
+            return {"traces": FLOW_TRACE_STORE.list_recent(_positive(limit, "链路条数", 200))}
+        if match := re.fullmatch(r"/api/v3/flow-traces/([A-Za-z0-9_-]+)(?:/steps/([0-9]+))?", path):
+            trace_id, seq = match.groups()
+            record = FLOW_TRACE_STORE.get_record(trace_id)
+            if record is None:
+                raise RequestError("未找到该次查询链路", 404)
+            if seq is None:
+                return record
+            details = FLOW_TRACE_STORE.get_step_details(trace_id, int(seq))
+            if details is None and not any(step["seq"] == int(seq) for step in record["flow_trace"]["steps"]):
+                raise RequestError("未找到该链路步骤", 404)
+            return {"trace_id": trace_id, "seq": int(seq), "details": details or {}}
+        operation = path.removeprefix("/api/v3/metadata/")
+        if operation in STRATEGIES:
+            key = STRATEGIES[operation]
+            data = self.editor.get_strategy(key)
+            return {{"handbook_sections": "sections", "synonyms": "synonym_groups",
+                     "attribution_guidance": "attribution_guidance"}[key]: data} if isinstance(data, list) else data
+        if operation == "quick-regression/status":
+            return self.quick_regression.status(param("job_id"))
+        if match := re.fullmatch(r"/api/v3/metadata/tables/([A-Za-z0-9_]+)", path):
+            entry = self.editor.get_governance_snapshot()["entities"]["tables"].get(match[1])
+            if entry is None:
+                raise RequestError("目录中未找到指定表", 404)
+            return entry
         if path == "/api/v3/metadata/revisions":
             return self.editor.list_revisions(limit=2**63 - 1)
         if path == "/api/v3/eval-reports":
@@ -394,8 +447,9 @@ class Workbench:
                 raise RequestError("思考模式只能设为启用或停用")
             return pipeline.run_query_v3(
                 question.strip(), scope=_scope(payload.get("scope", "all")),
-                as_of=_observation_day(payload.get("as_of", DEFAULT_AS_OF)), thinking_mode=mode,
+                as_of=_observation_day(payload["as_of"]) if "as_of" in payload else None, thinking_mode=mode,
                 config=model_config.load_config(), llm_caller=self.call_model,
+                catalog=CatalogStore(self.editor.catalog_dir, self.editor.connector, scope=_scope(payload.get("scope", "all"))),
             )
         if path == "/api/v3/blind-eval/start":
             benchmark = payload.get("benchmark", payload.get("benchmark_payload", payload))
@@ -410,7 +464,9 @@ class Workbench:
         if path == "/api/v3/blind-eval/cancel":
             return self.blind.cancel_job(payload.get("job_id"))
         if path == "/api/v3/blind-eval/clear":
-            return self.blind.clear_job()
+            result = self.blind.clear_job()
+            FLOW_TRACE_STORE.clear_memory()
+            return result
         if path == "/api/v3/distractor-eval":
             scope = _scope(payload.get("scope", "phase1"))
             catalog = CatalogStore(self.editor.catalog_dir, self.editor.connector, scope=scope)
@@ -452,10 +508,38 @@ class Workbench:
         if path == "/api/v3/distractor-e2e/cancel":
             return self.distractor_e2e.cancel_job(payload.get("job_id"))
         if path == "/api/v3/distractor-e2e/clear":
-            return self.distractor_e2e.clear_job()
+            result = self.distractor_e2e.clear_job()
+            FLOW_TRACE_STORE.clear_memory()
+            return result
         prefix = "/api/v3/metadata/"
         if path.startswith(prefix):
             operation = path.removeprefix(prefix)
+            if operation in STRATEGIES:
+                return self.editor.update_strategy(STRATEGIES[operation], payload)
+            if operation == "quality-rules/run":
+                return self.editor.run_quality_rules()
+            if match := re.fullmatch(r"tables/([A-Za-z0-9_]+)", operation):
+                if match[1] != "update":
+                    return self.editor.update_table_meta(match[1], payload.get("patch", payload))
+            if operation in {"import/preview", "import/apply"}:
+                return import_workbook(self.editor, payload.get("filename"), payload.get("content_base64"),
+                                       apply=operation == "import/apply", expected_revision=payload.get("expected_revision"),
+                                       workbook_sha256=payload.get("workbook_sha256"))
+            if operation == "quick-regression/start":
+                scope = _scope(payload.get("scope", "all"))
+                benchmark = _public_benchmark()
+                catalog = CatalogStore(self.editor.catalog_dir, self.editor.connector, scope=scope)
+                questions = _public_questions(benchmark, catalog)
+                settings = model_config.load_config()
+                def run_query(question, **options):
+                    return pipeline.run_query_v3(question, catalog=catalog, config=settings, **options)
+                return self.quick_regression.start(
+                    payload.get("mode", "sample12"), questions, _public_reports(self.runs_dir), run_query,
+                    scope=scope, as_of=benchmark.get("as_of", DEFAULT_AS_OF),
+                    concurrency=_positive(payload.get("concurrency", 4), "并发数", 32),
+                )
+            if operation == "quick-regression/cancel":
+                return self.quick_regression.cancel(payload.get("job_id"))
             if operation == "cleaning/preview":
                 engine = CleaningPreview(self.editor.catalog_dir, self.editor.connector)
                 return engine.upsert_cleaning_rule(payload.get("rule"))
@@ -533,8 +617,13 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 return params.get(key, [default])[-1]
 
             state = self.server.workbench
-            if method == "POST":
-                self._json(state.write(url.path, self._payload()))
+            if method in ("POST", "PUT"):
+                result = state.write(url.path, self._payload())
+                self._json(result, 400 if url.path == "/api/v3/metadata/import/apply" and not result["ok"] else 200)
+            elif url.path == "/api/v3/metadata/export.xlsx":
+                self._send(export_workbook(state.editor, _scope(param("scope", "all"))),
+                           "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                           filename="metadata.xlsx")
             elif url.path in STATIC:
                 filename, content_type = STATIC[url.path]
                 asset = WEB_DIR / filename
@@ -583,6 +672,9 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self._handle("GET")
+
+    def do_PUT(self):
+        self._handle("PUT")
 
     def do_POST(self):
         self._handle("POST")

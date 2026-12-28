@@ -342,8 +342,17 @@ def run_phase1_eval(*, scope="phase1", include_non_sql=True, runs=3, concurrency
                 result = detail["result"]
                 question = detail["question"]
                 loss, review = _condition_diagnostic(question, result, detail["score"])
+                trace = result.get("flow_trace") or {}
+                steps = trace.get("steps") or []
+                flow_summary = {
+                    "end": trace.get("end"),
+                    "nodes": list(dict.fromkeys(step["node_id"] for step in steps)),
+                    "edges": list(dict.fromkeys(edge for step in steps for edge in (
+                        step["exit_edge"] if isinstance(step.get("exit_edge"), list) else [step.get("exit_edge")]
+                    ) if edge)),
+                }
                 records.append({
-                    **detail["score"], "run": run, "is_sql": bool(question.get("ground_truth_sql")),
+                    **detail["score"], "run": run, "flow_summary": flow_summary, "is_sql": bool(question.get("ground_truth_sql")),
                     **{key: result.get(key) for key in _RESULT_DETAILS}, **_tool_counts(result),
                     "verification": _verification_details(result.get("verification")),
                     "route": result.get("route"), "condition_loss": loss, "condition_review": review,

@@ -3,11 +3,16 @@
 window.MetadataEditor = (() => {
   const {el, show, badge, empty, table, fold, pairs} = window.WorkbenchUI;
   const prefix = "/api/v3/metadata";
-  const menus = [
-    ["pending", "待 PM 审核字段"], ["tables", "表与字段目录"], ["enums", "字段取值与别名"],
-    ["cleaning", "脏数据清洗规则"], ["metrics", "指标管理"], ["relations", "表关联关系"],
-    ["revisions", "改动记录与恢复"]
+  const menuGroups = [
+    ["常用治理", [["pending", "待审字段"], ["tables", "表与字段"], ["enums", "取值与别名"],
+      ["cleaning", "脏值清洗"], ["metrics", "指标管理"], ["relations", "表关联关系"]]],
+    ["策略与知识", [["handbook", "知识库手册"], ["synonyms", "同义词组"], ["security", "安全与拒答"],
+      ["intents", "意图与归因指导"], ["quality", "数据质量规则"], ["domains", "业务域与数据周期"]]],
+    ["版本与审计", [["revisions", "版本历史与回滚"]]]
   ];
+  const menus = menuGroups.flatMap(([, items]) => items);
+  const array = value => Array.isArray(value) ? value : [];
+  const normalize = value => String(value ?? "").normalize("NFKC").trim().toLocaleLowerCase("zh-CN");
   const sourceNames = {auto_extracted: "自动提取", manual: "人工修改", auto_direct: "直接采用"};
   const roles = {measure: "度量", dimension: "维度", time: "时间", history_attr: "历史属性", primary_key: "主键"};
   const fieldStatuses = {active: "正常", sensitive: "敏感", deprecated: "废弃"};
@@ -26,8 +31,10 @@ window.MetadataEditor = (() => {
   ];
   const tableSchema = [
     ["name", "表中文名", "required"], ["description", "表说明", "long"],
-    ["default_time_field", "默认时间字段", "nullable"], ["usage_scope", "使用范围"],
-    ["source_aliases", "数据源别名", "list"], ["search_aliases", "检索别名", "list"]
+    ["domain_id", "业务域", "nullable"], ["default_time_field", "默认时间字段", "nullable"],
+    ["usage_scope", "使用范围", {default: "默认可用", explicit_only: "仅明确指定时使用"}],
+    ["source_aliases", "数据源别名", "list"], ["search_aliases", "检索别名", "list"],
+    ["notes", "备注", "long"]
   ];
   const cleaningSchema = [
     ["rule_id", "规则编号", "required"], ["table", "目标表", "required"], ["field", "目标字段", "required"],
@@ -35,7 +42,8 @@ window.MetadataEditor = (() => {
       guidance: "清洗指导", like: "模糊匹配", glob: "通配匹配", regex: "正则匹配",
       trim: "去除首尾空格", lower: "转小写", upper: "转大写"}],
     ["rule", "规则表达式或说明", "long"], ["pattern", "匹配模式", "optional"],
-    ["fallback", "兜底处理", "nullable"], ["note", "备注", "long"], ["dirty_examples", "脏值示例", "list"]
+    ["fallback", "兜底处理", "nullable"], ["note", "备注", "long"], ["dirty_examples", "脏值示例", "list"],
+    ["query_only_aliases", "问句专用别名", "list"]
   ];
   const metricSchema = [
     ["metric_id", "指标编号", "required"], ["name", "指标名称", "required"],
@@ -85,7 +93,8 @@ window.MetadataEditor = (() => {
 
   function control(spec, value, disabled = false, options = null) {
     const [key, label, type] = spec;
-    const attrs = {"aria-label": label, disabled, required: type === "required"};
+    const required = type === "required" || type === "required_sql";
+    const attrs = {"aria-label": label, disabled, required};
     let input;
     if (options || type && typeof type === "object") {
       input = select(options || type, value ?? "", options ? "请选择" : null);
@@ -95,12 +104,12 @@ window.MetadataEditor = (() => {
     } else if (type === "boolean") {
       input = el("input", {...attrs, type: "checkbox"});
       input.checked = value === true;
-    } else if (["json", "long", "sql", "lines"].includes(type)) {
+    } else if (["json", "long", "sql", "lines", "required_sql"].includes(type)) {
       input = el("textarea", {...attrs, rows: type === "long" ? 2 : 4});
       input.value = value == null ? "" : type === "json" ? JSON.stringify(value, null, 2) :
         type === "lines" && Array.isArray(value) ? value.join("\n") : value;
     } else {
-      input = el("input", {...attrs, type: "text"});
+      input = el("input", {...attrs, type: type === "date" ? "date" : "text"});
       input.value = Array.isArray(value) ? value.join("、") : value ?? "";
     }
 
@@ -114,7 +123,7 @@ window.MetadataEditor = (() => {
         try { return JSON.parse(text); }
         catch { throw new Error(`${label}须为有效的 JSON`); }
       }
-      if (type === "required" && !text) throw new Error(`请填写${label}`);
+      if (required && !text) throw new Error(`请填写${label}`);
       if (type === "optional") return text || undefined;
       if (type === "nullable" || type === "sql" || type && typeof type === "object") return text || null;
       return text;
@@ -142,14 +151,16 @@ window.MetadataEditor = (() => {
   function mount(root, {api, busy, showDialog}) {
     const scope = document.getElementById("metadata-scope");
     const version = document.getElementById("metadata-version");
+    const tools = document.getElementById("metadata-tools");
     const navigation = el("nav", {class: "card metadata-nav", "aria-label": "元数据分类"});
-    const pane = el("section", {class: "card stack", "aria-label": "目录管理"});
+    const pane = el("section", {class: "card stack metadata-editor-pane", "aria-label": "目录管理"});
     root.append(navigation, pane);
     let snapshot;
     let menu = "pending";
     let tableName = "";
     let enumField = "";
     let loadSequence = 0;
+    let showTableEditor = false;
     const fieldDrafts = new Map();
     const notices = el("p", {class: "feedback", role: "status"});
 
@@ -161,7 +172,7 @@ window.MetadataEditor = (() => {
     async function load() {
       const sequence = ++loadSequence;
       try {
-        const result = await api(`${prefix}/snapshot?scope=${scope.value}`);
+        const result = await api(`${prefix}/snapshot?scope=${encodeURIComponent(scope.value)}`);
         if (sequence !== loadSequence) return;
         snapshot = result;
         version.textContent = `${snapshot.catalog_stats.tables} 张表 · ${snapshot.catalog_stats.fields} 个字段 · 当前版本 ${snapshot.revision_id}`;
@@ -193,17 +204,74 @@ window.MetadataEditor = (() => {
       return api(`${prefix}/impact`, {target_type: type, target_id: id});
     }
 
+    function goTo(key) {
+      menu = key;
+      message("");
+      render();
+    }
+
+    function jumpFromImpact(event, type, row) {
+      const loadAll = async () => {
+        if (scope.value === "all") return;
+        scope.value = "all";
+        await load();
+      };
+      const jump = async () => {
+        if (type === "field") {
+          const key = row.field || row.reference || row.target_id || "";
+          const [tableId, column] = key.split(".");
+          const target = row.table || tableId;
+          if (!snapshot.tables[target]) await loadAll();
+          if (!snapshot.tables[target]) {
+            message("当前目录中找不到引用对象", "error");
+            return;
+          }
+          tableName = target;
+          if (row.attribute === "enums") {
+            enumField = key;
+            goTo("enums");
+          } else {
+            showTableEditor = Boolean(row.table);
+            goTo("tables");
+            if (row.table) pane.querySelector("[data-table-editor]")?.focus();
+            else if (snapshot.tables[target].fields[column]) fieldEditor(target, snapshot.tables[target].fields[column]);
+            else message("未找到引用字段，已打开所属表", "error");
+          }
+          return;
+        }
+        const options = {
+          metric: ["metrics", () => snapshot.metrics.metrics, "metric_id", metricEditor],
+          relation: ["relations", () => snapshot.relations.relations, "relation_id", relationEditor],
+          cleaning: ["cleaning", () => snapshot.enums_and_cleaning.cleaning_rules, "rule_id", cleaningEditor]
+        };
+        const [view, entries, key, edit] = options[type];
+        const find = () => entries().find(item => item[key] === row[key]);
+        if (!find()) await loadAll();
+        goTo(view);
+        const target = find();
+        if (target) edit(target);
+        else message("当前目录中找不到引用对象", "error");
+      };
+      const dialog = event.currentTarget.closest("dialog");
+      if (dialog?.open) {
+        dialog.addEventListener("close", jump, {once: true});
+        dialog.close();
+      } else jump();
+    }
+
     function impactBody(impact) {
       const list = [
-        ["相关指标", impact.metrics, row => [row.name || row.metric_id, row.reason]],
-        ["关联关系", impact.relations, row => [row.label || row.relation_id, row.reason]],
-        ["清洗规则", impact.cleaning_rules, row => [row.rule_id, row.reason]],
-        ["字段引用", impact.field_references, row => [row.reference, row.reason]]
+        ["相关指标", "metric", impact.metrics, row => row.name || row.metric_id],
+        ["关联关系", "relation", impact.relations, row => row.label || row.relation_id],
+        ["清洗规则", "cleaning", impact.cleaning_rules, row => row.rule_id],
+        ["字段引用", "field", impact.field_references, row => row.field || row.reference || row.table]
       ];
       return el("div", {class: "stack"},
         el("p", {class: "notice blue"}, `${impact.target_id} · ${impact.summary}`),
-        list.filter(([, rows]) => rows?.length).map(([label, rows, fn]) =>
-          fold(label, table(["对象", "引用依据"], rows.map(fn)))));
+        list.filter(([, , rows]) => rows?.length).map(([label, type, rows, labelFor]) =>
+          fold(label, table(["对象", "引用依据", "操作"], rows.map(row => [
+            labelFor(row), row.reason, action("跳转编辑", event => jumpFromImpact(event, type, row))
+          ])), true)));
     }
 
     function impactButton(type, id, outlet = message) {
@@ -269,15 +337,7 @@ window.MetadataEditor = (() => {
 
       function fieldPatch() {
         for (const item of fields) if (!item.input.reportValidity()) throw new Error(`请校验字段 ${id} 的${item.label}`);
-        const patch = {...fieldDrafts.get(id)};
-        if (patch.status === "sensitive" || patch.sensitive === true) {
-          patch.status = "sensitive";
-          patch.sensitive = true;
-          patch.exposed = false;
-        } else if (patch.sensitive === false && field.status === "sensitive" && !patch.status) {
-          patch.status = "active";
-        }
-        return patch;
+        return normalizeFieldPatch({...fieldDrafts.get(id)}, field);
       }
 
       function rowSave(mark) {
@@ -343,23 +403,89 @@ window.MetadataEditor = (() => {
         [id, `${value.business_name || id} · ${id}`]));
     }
 
+    function normalizeFieldPatch(patch, field) {
+      if (patch.status === "sensitive" || patch.sensitive === true) {
+        return {...patch, status: "sensitive", sensitive: true, exposed: false};
+      }
+      if (patch.sensitive === false && field.status === "sensitive" && !patch.status) {
+        return {...patch, status: "active"};
+      }
+      return patch;
+    }
+
+    function fieldEditor(tableId, field) {
+      const column = field.column;
+      objectEditor({
+        title: `编辑字段 · ${field.business_name || column}`, schema: fieldSchema,
+        data: {...field, ...fieldDrafts.get(fieldKey(tableId, column))},
+        locked: field.is_core_sensitive ? ["status", "sensitive", "exposed"] : [],
+        extra: {prepend: pairs([["所属表", tableId], ["字段", column]])},
+        payload: form => ({table: tableId, column,
+          patch: normalizeFieldPatch({...fieldDrafts.get(fieldKey(tableId, column)), ...form.read(true)}, field)}),
+        impact: note => impactButton("field", fieldKey(tableId, column), note),
+        submit: payload => save("fields/update", payload, () => fieldDrafts.delete(fieldKey(tableId, column)))
+      });
+    }
+
+    function relationshipFields(entry = {}) {
+      return controls([["title", "关系标题", "required"], ["fields", "关联字段", "list"],
+        ["rule", "说明与判断规则", "long"]], entry);
+    }
+
+    function tableConflicts(tableId, sourceAliases, searchAliases, tableLabel) {
+      const candidates = new Set([tableId, tableLabel, ...sourceAliases, ...searchAliases].map(normalize).filter(Boolean));
+      const conflicts = Object.entries(snapshot.tables).filter(([id]) => id !== tableId).flatMap(([id, other]) => {
+        const overlaps = [id, other.name, ...array(other.source_aliases), ...array(other.search_aliases)]
+          .filter(name => candidates.has(normalize(name)));
+        return overlaps.length ? [`${other.name || id}（${[...new Set(overlaps)].join("、")}）`] : [];
+      });
+      const byName = new Map(Object.entries(snapshot.tables[tableId]?.fields || {})
+        .map(([column, field]) => [normalize(column), normalize(field.business_name)]));
+      const fieldConflicts = Object.entries(snapshot.tables).filter(([id]) => id !== tableId).flatMap(([id, other]) =>
+        Object.entries(other.fields || {}).filter(([column, field]) => {
+          const name = byName.get(normalize(column));
+          return name && field.business_name && name !== normalize(field.business_name);
+        }).map(([column, field]) => `${column} · ${other.name || id} 称“${field.business_name}”`));
+      if (!conflicts.length && !fieldConflicts.length) return null;
+      return el("div", {class: "notice warn metadata-conflicts"},
+        conflicts.length ? el("p", {}, `跨表名称或别名有重叠 · ${conflicts.join("；")}`) : null,
+        fieldConflicts.length ? el("details", {}, el("summary", {}, `跨表同名异称 · ${fieldConflicts.length} 处`),
+          el("ul", {class: "trace-items"}, fieldConflicts.map(text => el("li", {}, text)))) : null);
+    }
+
     function tablesView() {
       const available = tableOptions();
       if (!Object.hasOwn(available, tableName)) tableName = Object.keys(available)[0];
       const data = snapshot.tables[tableName];
       if (!data) return empty("当前范围暂无表");
-      const picker = select(available, tableName);
-      picker.addEventListener("change", () => { tableName = picker.value; render(); });
-      const base = controls(tableSchema, data, [], {default_time_field: fieldOptions(tableName)});
-      return el("div", {class: "stack"},
-        el("label", {}, "选择表", picker),
-        fold("表基础说明与别名", el("div", {class: "stack"}, base.grid,
-          el("div", {class: "actions"},
-            action("保存表信息", event => task(event.currentTarget, async () => {
-              const patch = base.read(true);
-              if (Object.keys(patch).length) await save("tables/update", {table: tableName, patch});
-              else message("表信息没有待保存的修改");
-            }), "primary"), impactButton("table", tableName)))),
+      const selected = tableName;
+      const picker = select(available, selected);
+      picker.addEventListener("change", () => { showTableEditor = false; tableName = picker.value; render(); });
+      const timeChoices = Object.fromEntries(Object.entries(fieldOptions(selected)).filter(([key]) => {
+        const field = data.fields[key];
+        return !field.sensitive && !field.is_core_sensitive && (!field.status || field.status === "active");
+      }));
+      const base = controls(tableSchema, data, [], {default_time_field: timeChoices});
+      const links = collection("字段关系", "新增字段关系", array(data.field_relationships), relationshipFields);
+      const read = key => base.items.find(item => item.key === key).read();
+      const feedback = el("div", {class: "stack"});
+      const refreshConflicts = () => {
+        const text = base.items.find(item => item.key === "name").input.value;
+        const conflict = tableConflicts(selected, read("source_aliases"), read("search_aliases"), text);
+        feedback.replaceChildren(...(conflict ? [conflict] : []));
+      };
+      base.grid.addEventListener("input", refreshConflicts);
+      refreshConflicts();
+      const editor = fold("表级元数据与字段关系", el("div", {class: "stack"}, base.grid, feedback, links.view,
+        el("div", {class: "actions"},
+          action("保存表信息", event => task(event.currentTarget, async () => {
+            const patch = base.read(true);
+            if (links.changed()) patch.field_relationships = links.read();
+            if (Object.keys(patch).length) await save("tables/update", {table: selected, patch});
+            else message("表信息没有待保存的修改");
+          }), "primary"), impactButton("table", selected))), showTableEditor);
+      editor.querySelector("summary").setAttribute("data-table-editor", "");
+      return el("div", {class: "stack"}, el("label", {}, "选择表", picker), editor,
         fieldGrid(Object.values(data.fields), false));
     }
 
@@ -616,17 +742,547 @@ window.MetadataEditor = (() => {
       return list;
     }
 
+    function collection(title, addLabel, entries, editor) {
+      const rows = el("div", {class: "governance-list"});
+      let touched = false;
+      const add = (entry, fresh = false) => {
+        const form = editor(entry);
+        const row = el("section", {class: "governance-entry stack"},
+          el("div", {class: "actions end"}, action("移除", () => { row.remove(); changed(); }, "danger")),
+          form.grid);
+        row.read = () => form.read();
+        rows.append(row);
+        if (fresh) {
+          changed();
+          row.querySelector("input, textarea, select")?.focus();
+        }
+      };
+      const changed = () => {
+        touched = true;
+        rows.dispatchEvent(new Event("collection-change", {bubbles: true}));
+      };
+      rows.addEventListener("input", changed);
+      entries.forEach(entry => add(entry));
+      const view = el("div", {class: "stack"},
+        el("div", {class: "section-head"}, el("h4", {}, title), action(addLabel, () => add(undefined, true))),
+        rows);
+      return {view, read: () => Array.from(rows.children, row => row.read()), changed: () => touched};
+    }
+
+    function collectionForm(schema, source, defaults = {}) {
+      const form = controls(schema, source || defaults);
+      return {grid: form.grid, read: () => ({...source, ...form.read(Boolean(source))})};
+    }
+
+    function saveButton(path, read, title = "校验并保存") {
+      return action(title, event => task(event.currentTarget, async () => {
+        const payload = await read();
+        if (payload) await save(path, payload);
+        else message("");
+      }), "primary");
+    }
+
+    function policyView(name, build) {
+      const outlet = el("div", {class: "stack"}, empty("正在读取目录设置…"));
+      const fallbacks = {
+        handbook: snapshot.handbook,
+        synonyms: snapshot.policies?.synonym_groups,
+        "security-rules": snapshot.policies?.guardrail_rules,
+        "intent-examples": snapshot.policies?.intent_examples,
+        "attribution-guidance": snapshot.policies?.attribution_guidance,
+        "quality-rules": snapshot.policies?.data_quality_rules,
+        "domains-and-period": snapshot.domains_and_period
+      };
+      const retrievable = () => api(`${prefix}/${name}`).catch(error => {
+        if (error.status === 404 && fallbacks[name] != null) return fallbacks[name];
+        throw error;
+      });
+      retrievable().then(data => {
+        if (outlet.isConnected) outlet.replaceChildren(build(data));
+      }).catch(error => {
+        if (outlet.isConnected) outlet.replaceChildren(el("p", {class: "notice bad"}, error.message),
+          el("div", {class: "actions"}, action("重试", () => outlet.replaceWith(policyView(name, build)))));
+      });
+      return outlet;
+    }
+
+    function handbookView() {
+      return policyView("handbook", data => {
+        const stored = data.sections ?? data;
+        const source = typeof stored === "string" ? Array.from(
+          stored.matchAll(/^#{1,6}[ \t]+\[?(DOC-[\w.]+)\]?[ \t]*([^\n]*)\n([\s\S]*?)(?=^#{1,6}[ \t]+\[?DOC-|(?![\s\S]))/gm),
+          match => ({doc_id: match[1], title: match[2].trim(), content: match[3].trim()})) : array(stored);
+        const filter = el("input", {type: "search", placeholder: "输入章节编号或标题"});
+        const sections = collection("手册章节", "新增章节", source, entry => {
+          const form = controls([["doc_id", "章节编号（DOC-x.x）", "required"], ["title", "标题", "required"],
+            ["content", "正文", "long"]], entry || {});
+          const grid = el("div", {class: "stack", "data-handbook-section": ""}, form.grid);
+          return {grid, read: () => {
+            const values = form.read();
+            const docId = values.doc_id.replace(/^\[(.*)\]$/, "$1");
+            if (!/^DOC-[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*$/.test(docId)) throw new Error(`章节编号格式有误 · ${docId}`);
+            if (!values.content) throw new Error(`请填写 [${docId}] 的正文`);
+            return {...entry, ...values, doc_id: docId};
+          }};
+        });
+        filter.addEventListener("input", () => {
+          const query = normalize(filter.value);
+          for (const node of sections.view.querySelectorAll("[data-handbook-section]")) {
+            const [id, title] = node.querySelectorAll("input");
+            node.closest(".governance-entry").hidden = !normalize(`${id.value} ${title.value}`).includes(query);
+          }
+        });
+        return el("div", {class: "stack"}, el("label", {}, "查找章节", filter), sections.view,
+          el("div", {class: "actions"}, saveButton("handbook", () => {
+            const values = sections.read();
+            if (new Set(values.map(row => row.doc_id)).size !== values.length) throw new Error("章节编号不能重复");
+            return {sections: values};
+          }, "保存手册")));
+      });
+    }
+
+    function synonymsView() {
+      return policyView("synonyms", data => {
+        const synonyms = collection("词组", "新增词组", array(data.synonym_groups ?? data), entry => {
+          const terms = control(["terms", "同一组词语（用逗号或换行分隔）", "lines"], entry?.join("、") ?? "");
+          return {grid: el("label", {}, terms.label, terms.input), read: () => splitList(terms.input.value)};
+        });
+        const alert = el("p", {class: "notice warn", hidden: true, role: "status"});
+        function overlap(groups) {
+          const counts = new Map();
+          for (const group of groups) {
+            for (const term of new Set(group.map(normalize))) counts.set(term, (counts.get(term) || 0) + 1);
+          }
+          return Array.from(counts).filter(([, count]) => count > 1).map(([term]) => term);
+        }
+        const check = () => {
+          const repeats = overlap(synonyms.read());
+          alert.hidden = !repeats.length;
+          alert.textContent = repeats.length ? `以下词语同时出现在多个词组 · ${repeats.join("、")}` : "";
+        };
+        synonyms.view.addEventListener("collection-change", check);
+        check();
+        return el("div", {class: "stack"}, alert, synonyms.view, el("div", {class: "actions"},
+          saveButton("synonyms", () => {
+            const groups = synonyms.read();
+            const keys = groups.map(group => [...new Set(group.map(normalize))].sort());
+            if (keys.some(group => group.length < 2)) throw new Error("每组至少填写两个不同的词语");
+            if (new Set(keys.map(key => JSON.stringify(key))).size !== keys.length) throw new Error("同义词组不能完全重复");
+            return {synonym_groups: groups};
+          }, "保存同义词组")));
+      });
+    }
+
+    function securityView() {
+      return policyView("security-rules", data => {
+        const guard = data.guardrail_rules ?? data;
+        const aliases = control(["sensitive_column_aliases", "敏感字段别名", "list"],
+          guard.sensitive_column_aliases ?? guard.sensitive_aliases);
+        const extra = control(["blocked_terms", "拦截扩展词", "list"], guard.blocked_terms ?? guard.extra_block_patterns);
+        const rules = array(guard.rules ?? guard.security_rules ?? (Array.isArray(guard) ? guard : []));
+        const editors = rules.map(rule => {
+          const form = controls([["answer_text", "拒答话术", "long"], ["patterns", "拦截扩展词（每行一项）", "lines"]], rule);
+          return {form, rule, view: el("section", {class: "governance-entry stack"},
+            el("div", {class: "actions"}, el("h4", {}, rule.name || rule.id),
+              rule.hard_boundary_summary ? badge("核心规则已锁定", "bad") : null),
+            rule.hard_boundary_summary ? el("p", {class: "muted"}, rule.hard_boundary_summary) : null, form.grid)};
+        });
+        const columns = data.security_baseline?.immutable_sensitive_columns ?? data.immutable_sensitive_columns ??
+          data.core_sensitive_columns ?? snapshot.core_sensitive_columns;
+        const refusal = control(["refusal_message", "默认拒答话术", "long"],
+          guard.refusal_message ?? guard.refusal_text);
+        return el("div", {class: "stack"},
+          el("div", {class: "notice blue stack"},
+            el("div", {class: "actions"}, badge("只读执行已锁定", "blue"), badge("禁止写库已锁定", "bad")),
+            el("div", {class: "actions"}, el("strong", {}, "核心敏感列"),
+              array(columns).map(column => badge(show(column), "bad")))),
+          el("div", {class: "form-grid"},
+            el("label", {}, aliases.label, aliases.input),
+            !rules.length || Object.hasOwn(guard, "blocked_terms") || Object.hasOwn(guard, "extra_block_patterns") ?
+              el("label", {}, extra.label, extra.input) : null,
+            !rules.length || Object.hasOwn(guard, "refusal_message") || Object.hasOwn(guard, "refusal_text") ?
+              el("label", {class: "wide"}, refusal.label, refusal.input) : null),
+          editors.map(entry => entry.view),
+          el("div", {class: "actions"}, saveButton("security-rules", () => {
+            const patch = {};
+            const aliasKey = Object.hasOwn(guard, "sensitive_aliases") ? "sensitive_aliases" : "sensitive_column_aliases";
+            patch[aliasKey] = aliases.read();
+            if (extra.input.isConnected) {
+              patch[Object.hasOwn(guard, "extra_block_patterns") ? "extra_block_patterns" : "blocked_terms"] = extra.read();
+            }
+            if (refusal.input.isConnected) {
+              patch[Object.hasOwn(guard, "refusal_text") ? "refusal_text" : "refusal_message"] = refusal.read();
+            }
+            patch.rules = editors.map(({form, rule}) => ({...rule, ...form.read(true)}));
+            return patch;
+          }, "保存安全策略")));
+      });
+    }
+
+    function intentsView() {
+      const names = {data_only: "数据查询", policy_only: "制度问答", hybrid_data_policy: "数据与制度",
+        attribution_analysis: "波动归因"};
+      const examples = policyView("intent-examples", data => {
+        const current = data.intent_examples ?? data;
+        const stored = current.examples ?? current;
+        const fields = controls(Object.entries(names).map(([id, label]) =>
+          [id, `${label}（每行一条例句）`, "lines"]), stored);
+        return el("section", {class: "governance-entry stack"}, el("h4", {}, "意图例句"), fields.grid,
+          el("div", {class: "actions"}, saveButton("intent-examples", () => {
+            const values = fields.read();
+            for (const [key, label] of Object.entries(names)) {
+              if (!values[key].length) throw new Error(`请填写${label}的例句`);
+            }
+            return {intent_examples: current.examples ? {...current, examples: {...stored, ...values}} : {...stored, ...values}};
+          }, "保存意图例句")));
+      });
+      const guidance = policyView("attribution-guidance", data => {
+        const stored = data.attribution_guidance ?? data.guidance ?? data;
+        const field = control(["guidance", "取数指导（每行一项）", Array.isArray(stored) ? "lines" : "long"], stored);
+        return el("section", {class: "governance-entry stack"}, el("h4", {}, "归因取数指导"),
+          el("label", {}, field.label, field.input),
+          el("div", {class: "actions"}, saveButton("attribution-guidance", () => {
+            const value = field.read();
+            if (!value.length) throw new Error("请填写归因取数指导");
+            return {attribution_guidance: value};
+          }, "保存归因取数指导")));
+      });
+      return el("div", {class: "stack"}, examples, guidance);
+    }
+
+    function qualityView() {
+      return policyView("quality-rules", data => {
+        const settings = data.data_quality_rules ?? data.quality_rules ?? data;
+        const labels = {physical_schema_drift: "物理结构一致性", primary_key_uniqueness: "主键唯一性",
+          foreign_key_integrity: "外键完整性"};
+        const systemRules = settings.system_rules || {};
+        const system = Object.entries(systemRules).map(([id, rule]) => {
+          const box = control([id, rule?.name ?? labels[id] ?? id, "boolean"], rule?.enabled ?? rule);
+          return {id, rule, box};
+        });
+        const custom = collection("自定义质量规则", "新增规则", array(settings.custom_rules), entry =>
+          collectionForm([["rule_id", "规则编号", "required"], ["name", "规则名称", "required"],
+            ["severity", "严重级别", {warn: "告警", error: "错误"}],
+            ["enabled", "启用规则", "boolean"], ["sql", "只读 SQL", "required_sql"], ["description", "规则说明", "long"]],
+          entry ? {...entry, severity: entry.severity ?? "warn"} : entry, {enabled: true, severity: "warn"}));
+        const result = el("div", {class: "stack", "aria-live": "polite"});
+        const run = action("一键运行数据健康体检", event => task(event.currentTarget, async () => {
+          result.replaceChildren(empty("正在运行已保存的质量规则…"));
+          const response = await api(`${prefix}/quality-rules/run`, {scope: scope.value});
+          const rows = array(response.results ?? response.checks ?? response);
+          result.replaceChildren(table(["规则", "体检结论", "异常行数", "说明"], rows.map(row => [
+            row.name ?? row.rule_name ?? row.rule_id,
+            row.status_label ?? ((row.passed ?? row.ok) === true ? badge("通过", "good") : (row.passed ?? row.ok) === false ?
+              badge("发现异常", "warn") : row.status),
+            row.anomaly_count ?? row.invalid_rows ?? row.row_count,
+            row.message ?? row.error ?? row.details
+          ])));
+        }, (text, tone) => {
+          if (tone === "error") result.replaceChildren(el("p", {class: "notice bad"}, text));
+        }));
+        return el("div", {class: "stack"}, el("h4", {}, "系统规则"),
+          el("div", {class: "form-grid"}, system.map(({box}) => el("label", {class: "actions"}, box.input, box.label))),
+          custom.view,
+          el("div", {class: "actions"}, saveButton("quality-rules", () => {
+            const rules = custom.read();
+            if (new Set(rules.map(rule => rule.rule_id)).size !== rules.length) throw new Error("质量规则编号不能重复");
+            return {system_rules: Object.fromEntries(system.map(({id, rule, box}) => [
+              id, typeof rule === "object" && rule !== null ? {...rule, enabled: box.read()} : box.read()
+            ])), custom_rules: rules};
+          }, "保存质量规则"), run), result);
+      });
+    }
+
+    function domainsView() {
+      return policyView("domains-and-period", data => {
+        const original = data.business_period || {};
+        const startKey = Object.hasOwn(original, "start") ? "start" : "start_date";
+        const endKey = Object.hasOwn(original, "end") ? "end" : "end_date";
+        const domainKey = Object.hasOwn(data, "business_domains") ? "business_domains" : "domains";
+        const domainList = collection("业务域", "新增业务域", array(data[domainKey]), entry => {
+          const idKey = Object.hasOwn(entry || {}, "id") && !Object.hasOwn(entry, "domain_id") ? "id" : "domain_id";
+          const form = controls([[idKey, "业务域编号", "required"], ["name", "业务域名称", "required"],
+            ["color", "标记颜色", "optional"], ["description", "说明", "long"]], entry || {});
+          return {grid: el("div", {class: "stack"}, form.grid,
+            entry ? el("div", {class: "actions"}, impactButton("domain", entry.domain_id ?? entry.id)) : null),
+            read: () => {
+              const values = {...entry, ...form.read()};
+              if (entry && Object.hasOwn(entry, "id") && Object.hasOwn(entry, "domain_id")) values.id = values.domain_id;
+              return values;
+            }};
+        });
+        const metricDomains = control(["metric_domains", "指标业务域（每行一项）", "lines"], data.metric_domains);
+        const period = controls([[startKey, "数据起始日", "date"], [endKey, "数据结束日", "date"],
+          ["default_as_of", "默认观测日", "date"]],
+        {...original, default_as_of: data.default_as_of ?? original.default_as_of});
+        return el("div", {class: "stack"}, domainList.view,
+          el("label", {}, metricDomains.label, metricDomains.input),
+          el("section", {class: "governance-entry stack"}, el("h4", {}, "数据周期与默认观测日"), period.grid),
+          el("div", {class: "actions"}, saveButton("domains-and-period", async () => {
+            const domains = domainList.read();
+            const ids = domains.map(item => item.domain_id ?? item.id);
+            if (new Set(ids).size !== ids.length) throw new Error("业务域编号不能重复");
+            const values = period.read();
+            const changed = Object.keys(period.read(true)).length > 0;
+            if (!values[startKey] || !values[endKey] || !values.default_as_of) throw new Error("请填写数据起止日及默认观测日");
+            if (values[startKey] > values[endKey]) throw new Error("数据结束日不能早于起始日");
+            if (changed && !await confirmChange("确认修改数据周期", el("p", {class: "notice warn"},
+              "修改数据周期与观测日将影响相对时间换算及评测基准结果，确认继续保存？"), "确认继续保存")) return null;
+            return {[domainKey]: domains, metric_domains: metricDomains.read(),
+              business_period: {...original, [startKey]: values[startKey], [endKey]: values[endKey]},
+              default_as_of: values.default_as_of, ...(changed ? {confirmed_period_change: true} : {})};
+          }, "保存业务域与数据周期")));
+      });
+    }
+
+    function workbookDialog() {
+      const selectedScope = scope.value;
+      const file = el("input", {type: "file",
+        accept: ".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"});
+      const download = el("a", {class: "button", download: "",
+        href: `${prefix}/export.xlsx?scope=${encodeURIComponent(selectedScope)}`}, "导出 Excel");
+      const outlet = el("div", {class: "stack", "aria-live": "polite"});
+      const labels = {add: "新增", added: "新增", insert: "新增", create: "新增",
+        update: "修改", modify: "修改", modified: "修改", skip: "跳过", skipped: "跳过", error: "校验失败"};
+      let preview;
+      let readSequence = 0;
+      const apply = action("确认原子入库", async () => {
+        if (!preview || apply.disabled) return;
+        apply.disabled = true;
+        file.disabled = true;
+        try {
+          await save("import/apply", preview.payload);
+          if (dialog.open && file.isConnected) dialog.close();
+        } catch (error) {
+          if (file.isConnected) {
+            outlet.prepend(el("p", {class: "notice bad", role: "alert"}, error.message));
+            if (error.status === 400) {
+              preview = null;
+              file.value = "";
+            } else apply.disabled = false;
+          }
+        } finally {
+          file.disabled = false;
+        }
+      }, "primary");
+      apply.disabled = true;
+
+      function previewView(data, upload) {
+        const result = data.preview ?? data;
+        const changes = array(result.diffs ?? result.changes ?? result.rows ?? result.diff);
+        const validation = result.errors ?? result.validation_errors ?? data.errors;
+        const errors = Array.isArray(validation) ? validation :
+          validation && typeof validation === "object" ? Object.values(validation).flat() : validation ? [validation] : [];
+        const totals = result.counts ?? result.summary ?? result;
+        const counts = [["新增", totals.added ?? totals.add ?? totals.inserted ?? totals.created],
+          ["修改", totals.modified ?? totals.updated ?? totals.update],
+          ["跳过", totals.skipped ?? totals.skip]];
+        const expectedRevision = result.expected_revision ?? data.expected_revision;
+        const workbookDigest = result.workbook_sha256 ?? data.workbook_sha256;
+        preview = {payload: {...upload, expected_revision: expectedRevision, workbook_sha256: workbookDigest}};
+        apply.disabled = data.ok === false || result.ok === false || result.valid === false ||
+          data.can_apply === false || result.can_apply === false || errors.length > 0 ||
+          !expectedRevision || !workbookDigest ||
+          changes.some(row => row.action === "error" || row.error) || Number(result.error_count ?? data.error_count) > 0;
+        outlet.replaceChildren(el("div", {class: "stack"},
+          el("div", {class: "metric-grid"}, counts.map(([label, count]) =>
+            el("div", {class: "metric-tile"}, el("span", {class: "muted"}, label),
+              el("strong", {}, show(count ?? changes.filter(row => (labels[row.action] ?? row.action) === label).length))))),
+          errors.length ? el("div", {class: "notice bad", role: "alert"}, el("h4", {}, "校验错误"),
+            el("ul", {class: "import-errors"}, errors.map(error => el("li", {},
+              typeof error === "string" ? error : [error.sheet, error.row != null ? `第 ${error.row} 行` : null,
+                error.message ?? error.error ?? error.reason ?? show(error)].filter(Boolean).join(" · "))))) : null,
+          apply.disabled && !errors.length && data.error ? el("p", {class: "notice bad"}, data.error) : null,
+          el("h4", {}, "逐行差异"),
+          table(["工作表", "行号", "对象", "操作", "修改前", "修改后"], changes.map(row => [
+            row.sheet, row.row, row.target, badge(labels[row.action] ?? row.action ?? "未记录",
+              row.error || row.action === "error" ? "bad" : row.action === "skip" ? "neutral" : "blue"),
+            row.before == null ? null : el("pre", {}, show(row.before)),
+            row.after == null ? null : el("pre", {}, show(row.after))
+          ]), "import-diff")));
+      }
+
+      file.addEventListener("change", async () => {
+        const request = ++readSequence;
+        preview = null;
+        apply.disabled = true;
+        const selected = file.files[0];
+        if (!selected) { outlet.replaceChildren(); return; }
+        if (!/\.xlsx$/i.test(selected.name)) {
+          outlet.replaceChildren(el("p", {class: "notice bad"}, "请选择 .xlsx 格式的文件"));
+          return;
+        }
+        outlet.replaceChildren(empty("正在读取文件并校验差异…"));
+        const current = () => request === readSequence && file.isConnected && dialog.open;
+        try {
+          const content = await new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result).split(",", 2)[1]);
+            reader.onerror = reader.onabort = () => reject(new Error("无法读取所选 Excel 文件"));
+            reader.readAsDataURL(selected);
+          });
+          if (!current()) return;
+          const upload = {filename: selected.name, content_base64: content};
+          const response = await api(`${prefix}/import/preview`, upload).catch(error => {
+            if (Array.isArray(error.payload?.errors)) return {...error.payload, ok: false};
+            throw error;
+          });
+          if (current()) previewView(response, upload);
+        } catch (error) {
+          if (current()) outlet.replaceChildren(el("p", {class: "notice bad"}, error.message));
+        }
+      });
+      const dialog = showDialog("批量导入 / 导出 Excel", el("div", {class: "stack"},
+        el("div", {class: "actions"}, download, badge(selectedScope === "all" ? "全量目录" : "阶段 1", "blue")),
+        el("label", {}, "选择要导入的 Excel 文件", file), outlet), [apply]);
+    }
+
+    function regressionDialog() {
+      const modes = {sample12: "12 题核心代表集（约 20～40 秒）", full48: "全量 48 题（1 轮）"};
+      const picker = select(modes, "sample12");
+      const status = el("p", {class: "feedback", role: "status"});
+      const results = el("div", {class: "stack"});
+      const progress = el("progress", {"aria-label": "回归进度", hidden: true});
+      let epoch = 0;
+      let timer;
+      let active = false;
+      const start = action("启动快速回归", () => mutate("start", {
+        mode: picker.value, scope: scope.value, concurrency: 4
+      }), "primary");
+      const cancel = action("取消运行", () => mutate("cancel", {}), "danger");
+      start.disabled = cancel.disabled = true;
+      const content = el("div", {class: "stack"}, el("div", {class: "toolbar"},
+        el("label", {}, "公开开发集范围", picker), start, cancel), status, progress, results);
+      const dialog = showDialog("开发集快速回归", content);
+      const open = () => dialog.open && content.isConnected;
+
+      function buttons(loading = false) {
+        start.disabled = active || loading;
+        cancel.disabled = !active || loading;
+        picker.disabled = active || loading;
+      }
+
+      function accuracy(value) {
+        return Number.isFinite(value) ?
+          (value <= 1 ? value * 100 : value).toLocaleString("zh-CN", {maximumFractionDigits: 2}) + "%" : show(value);
+      }
+
+      function renderRegression(response) {
+        const state = response.state && typeof response.state === "object" ? response.state :
+          response.job && typeof response.job === "object" ? response.job : response;
+        const phase = String(state.status ?? state.phase ?? state.state ?? "");
+        const phaseLabels = {queued: "等待运行", pending: "等待运行", starting: "正在启动", running: "正在运行",
+          cancelling: "正在取消", canceling: "正在取消", cancelled: "已取消", canceled: "已取消",
+          finished: "已完成", completed: "运行完成", complete: "运行完成", done: "运行完成", success: "运行完成",
+          failed: "运行失败", error: "运行失败", idle: "等待启动"};
+        active = state.running === true || state.active === true ||
+          /^(queued|pending|starting|running|cancelling|canceling)$/.test(phase);
+        buttons();
+        const finished = state.completed_attempts ?? state.completed_questions ?? state.completed ?? state.processed ??
+          state.progress?.completed;
+        const total = state.total_attempts ?? state.total_questions ?? state.total ?? state.progress?.total;
+        const determinate = Number.isFinite(finished) && total > 0;
+        status.className = `feedback${state.error ? " error" : ""}`;
+        status.textContent = state.error || [state.status_label ?? phaseLabels[phase] ?? state.message ?? "等待启动",
+          determinate ? `${finished} / ${total} 题` : null].filter(Boolean).join(" · ");
+        progress.hidden = !active;
+        if (determinate) { progress.max = total; progress.value = finished; }
+        else progress.removeAttribute("value");
+
+        const report = state.summary ?? state.result ?? state.report ?? response.result ?? state;
+        const current = report.current_accuracy ?? report.current_correct_rate ?? report.numeric_accuracy ??
+          report.accuracy ?? report.current?.accuracy ?? report.current?.numeric_accuracy;
+        const baseline = report.baseline_accuracy ?? report.baseline_correct_rate ??
+          report.baseline?.accuracy ?? report.baseline?.numeric_accuracy;
+        const delta = report.delta_pp;
+        if (current != null || baseline != null || delta != null || Array.isArray(report.changed_questions)) {
+          const deltaLabel = Number.isFinite(delta) ? `${delta > 0 ? "+" : ""}${delta.toLocaleString("zh-CN", {
+            maximumFractionDigits: 2})} 个百分点` : show(delta);
+          const states = {passed: "通过", pass: "通过", correct: "正确", failed: "未通过", fail: "未通过",
+            incorrect: "错误", error: "出错", skipped: "跳过", clarified: "已澄清", rejected: "已拒答"};
+          const changed = array(report.changed_questions);
+          results.replaceChildren(el("div", {class: "metric-grid"}, [
+            ["当前全题集正确率", accuracy(current)], ["当前交集正确率", accuracy(report.matched_current_accuracy)],
+            ["基线交集正确率", accuracy(baseline)], ["交集百分点变化", deltaLabel]
+          ].map(([label, value]) => el("div", {class: "metric-tile"}, el("span", {class: "muted"}, label),
+            el("strong", {}, value)))),
+          report.matched_count != null ? el("p", {class: "muted"},
+            `交集题数 ${report.matched_count} / 当前已评 ${report.total_count} 题`) : null,
+          el("h4", {}, "状态发生变化的题目"), changed.length ? table(["题号", "题目", "基线状态", "当前状态", "说明"],
+            changed.map(row => {
+              const before = row.baseline_passed ?? row.baseline_status ?? row.before_status ?? row.before;
+              const after = row.current_passed ?? row.current_status ?? row.after_status ?? row.after;
+              return [row.question_id ?? row.id, row.question ?? row.title,
+                typeof before === "boolean" ? (before ? "通过" : "未通过") : states[before] ?? before,
+                typeof after === "boolean" ? (after ? "通过" : "未通过") : states[after] ?? after,
+                row.verification_badge ?? row.message ?? row.reason ?? states[row.status] ?? row.status];
+            })) : empty("没有题目状态发生变化"));
+        }
+      }
+
+      async function poll() {
+        const request = ++epoch;
+        try {
+          const data = await api(`${prefix}/quick-regression/status`);
+          if (!open() || request !== epoch) return;
+          renderRegression(data);
+          if (active) timer = setTimeout(poll, 1000);
+        } catch (error) {
+          if (!open() || request !== epoch) return;
+          status.className = "feedback error";
+          status.textContent = error.message;
+          buttons();
+          if (active) timer = setTimeout(poll, 2000);
+        }
+      }
+
+      async function mutate(path, payload) {
+        clearTimeout(timer);
+        ++epoch;
+        const previousActive = active;
+        buttons(true);
+        status.className = "feedback";
+        status.textContent = path === "start" ? "正在启动快速回归…" : "正在请求取消…";
+        try {
+          const data = await api(`${prefix}/quick-regression/${path}`, payload);
+          if (!open()) return;
+          if (data.ok === false) throw new Error(data.error || "回归任务状态未更新");
+          if (path === "start") {
+            active = true;
+            results.replaceChildren();
+          }
+          await poll();
+        } catch (error) {
+          if (!open()) return;
+          active = previousActive;
+          status.className = "feedback error";
+          status.textContent = error.message;
+          buttons();
+          if (active) timer = setTimeout(poll, 2000);
+        }
+      }
+
+      dialog.addEventListener("close", () => { clearTimeout(timer); ++epoch; }, {once: true});
+      poll();
+    }
+
     function render() {
-      navigation.replaceChildren(...menus.map(([key, label]) => el("button", {
-        type: "button", "aria-current": key === menu ? "true" : null,
-        onclick: () => { menu = key; message(""); render(); }
-      }, label, key === "pending" && snapshot ? badge(show(snapshot.pending_review_fields.length), "warn") : null)));
+      navigation.replaceChildren(...menuGroups.map(([group, entries]) => el("section", {class: "metadata-nav-group"},
+        el("h3", {}, group), entries.map(([key, label]) => el("button", {
+          type: "button", "aria-current": key === menu ? "true" : null,
+          onclick: () => { showTableEditor = false; goTo(key); }
+        }, label, key === "pending" && snapshot ? badge(show(snapshot.pending_review_fields.length), "warn") : null)))));
       const heading = menus.find(([key]) => key === menu)[1];
       const views = {pending: () => fieldGrid(snapshot.pending_review_fields, true), tables: tablesView,
-        enums: enumsView, cleaning: cleaningView, metrics: metricsView, relations: relationsView, revisions: revisionsView};
+        enums: enumsView, cleaning: cleaningView, metrics: metricsView, relations: relationsView,
+        handbook: handbookView, synonyms: synonymsView, security: securityView, intents: intentsView,
+        quality: qualityView, domains: domainsView, revisions: revisionsView};
       pane.replaceChildren(el("h3", {}, heading), notices, snapshot ? views[menu]() : empty("正在读取元数据目录"));
     }
 
+    tools.replaceChildren(action("批量导入 / 导出 Excel", workbookDialog, "primary"),
+      action("开发集快速回归", regressionDialog),
+      action("版本历史", () => goTo("revisions")));
     scope.addEventListener("change", () => { message(""); load(); });
     return {open() { if (!snapshot) render(); load(); }};
   }

@@ -296,7 +296,11 @@ def present_result(query_state: dict, catalog: CatalogStore, *, as_of: str = DEF
     verification = dict(query_state.get("verification") or {})
     sql = query_state.get("sql")
     status = query_state.get("status", "error")
-    notices = checklist_verification_notices(checklist) if sql or status == "error" else []
+    checked_notices = verification.get("checklist_notices")
+    if sql and checked_notices is not None and (verification.get("passed") or verification.get("level") == "unverified"):
+        notices = checked_notices
+    else:
+        notices = checklist_verification_notices(checklist) if sql or status == "error" else []
     if notices and status in {"answered", "no_data"}:
         status = "unverified_fallback"
         verification.update(level="unverified", passed=False)
@@ -320,6 +324,20 @@ def present_result(query_state: dict, catalog: CatalogStore, *, as_of: str = DEF
                   for index, value in enumerate(row)] for row in rows]
     notice, empty_message = _cutoff(checklist, catalog, used_tables, as_of, execution, verification)
     answer = query_state.get("answer_text") or ""
+    attribution = query_state.get("attribution_report")
+    if attribution:
+        periods = attribution["baseline_vs_target_period"]
+        target = periods["target"]
+        findings = []
+        for item in attribution.get("key_findings") or []:
+            title = item.get("title") or "归因发现"
+            findings.append(f"**{title}**  " + " ".join(filter(None, (
+                item.get("conclusion"), item.get("contribution_summary"),
+            ))))
+        answer = "\n\n".join(filter(None, [
+            f"目标期为 {target['start']} 至 {target['end_exclusive']}（不含结束日）。{periods['baseline_notice']}",
+            attribution.get("summary"), *findings, attribution.get("limitations"), answer,
+        ]))
     if empty_message:
         explanation = query_state.get("policy_answer") or ""
         answer = "\n\n".join(part for part in (empty_message, explanation) if part)
@@ -328,7 +346,7 @@ def present_result(query_state: dict, catalog: CatalogStore, *, as_of: str = DEF
     elif not answer and sql:
         answer = "查询已完成，结果如下。"
     badge = ("答案未核实" if fallback else "安全拦截" if status == "rejected" else
-             "待确认" if status == "clarified" else "已核实" if verification.get("status") == "passed" and sql else None)
+             "待确认" if status == "clarified" else "已核实" if verification.get("status") == "passed" and (sql or attribution) else None)
     unverified_reason = query_state.get("unverified_reason")
     summary = build_query_conditions_summary(checklist, catalog) if sql and status != "rejected" else None
     notes = list(dict.fromkeys(checklist.get("chosen_caliber_notes") or ()))
@@ -352,6 +370,7 @@ def present_result(query_state: dict, catalog: CatalogStore, *, as_of: str = DEF
         documents = []
     citations = [*dict.fromkeys([*documents, *used_tables])]
     return {
+        "attribution_report": attribution,
         "status": status, "verification_badge": badge, "unverified_reason": unverified_reason,
         "answer_text": answer, "sql": sql, "columns": columns, "raw_columns": columns,
         "query_conditions_summary": summary, "chosen_caliber_notice": caliber,

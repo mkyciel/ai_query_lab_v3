@@ -44,8 +44,9 @@ class FlowDefinitionTests(unittest.TestCase):
             self.assertEqual(updated["budgets"]["attribution_rounds"], 9)
             self.assertIn("36 秒", next(node["rule"] for node in updated["nodes"] if node["id"] == "ask"))
         self.assertEqual(len({edge["id"] for edge in flow.EDGES}), len(flow.EDGES))
-        for node in nodes.keys() - {"present"}:
-            self.assertIn(f"{node}_to_present_rejected", {edge["id"] for edge in flow.EDGES})
+        self.assertEqual({edge["from"] for edge in flow.EDGES if edge["style"] == "reject"},
+                         {"guard", "recheck", "exec", "dcheck", "tool", "submit", "verify", "fallback",
+                          "attr_ctx", "attr_verify"})
         definition["edges"][0]["condition"] = "修改副本"
         self.assertNotEqual(definition["edges"][0], flow.get_flow_definition()["edges"][0])
 
@@ -152,7 +153,9 @@ class FlowDefinitionTests(unittest.TestCase):
 
             for index in range(201):
                 recorder = flow.FlowRecorder(trace_id=f"request-{index:03}", config={})
-                recorder.record_step("ask", raw_input=index, exit_edge="ask_to_present_rejected")
+                recorder.record_step("ask", raw_input=index, exit_edge="ask_to_time")
+                recorder.record_step("time", exit_edge="time_to_guard")
+                recorder.record_step("guard", exit_edge="guard_to_present_rejected")
                 recorder.record_step("present", exit_edge="present_to_rejected")
                 recorder.finish("rejected")
                 store.save(recorder)
@@ -164,7 +167,7 @@ class FlowDefinitionTests(unittest.TestCase):
             reopened = flow.FlowTraceStore(runtime)
             self.assertEqual(reopened.get_step_details("request-200", 1)["raw_input"], 200)
             self.assertEqual(reopened.get_definition("request-200")["version"], flow.FLOW_DEFINITION_VERSION)
-            with patch.object(flow, "FLOW_DEFINITION_VERSION", "2.1"):
+            with patch.object(flow, "FLOW_DEFINITION_VERSION", "999"):
                 self.assertEqual(reopened.get_trace("request-200")["definition_notice"], "程序已更新")
             prior = {path: path.stat().st_mtime_ns for path in runtime.rglob("*")}
             store.save(evaluation, eval_mode=True)

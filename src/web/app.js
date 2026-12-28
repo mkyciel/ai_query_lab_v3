@@ -12,7 +12,7 @@
     A_standard_metric: "标准指标", B_synonym_colloquial: "同义表达", C_field_selection_trap: "字段选择",
     D_join_fanout_dedup: "关联与去重", E1_should_clarify: "应澄清", E2_should_not_clarify: "无需澄清",
     F_data_and_policy: "数值与制度", G1_should_refuse: "应拒答", G2_should_not_refuse: "可回答",
-    H_analysis_probe: "分析探针"
+    H_analysis_probe: "分析探针", I_attribution_probe: "归因探针"
   };
   const measures = [
     ["numeric_accuracy", "数值正确率"], ["process_compliance_rate", "过程合规率"],
@@ -32,7 +32,12 @@
     } catch {
       throw new Error("无法连接本地服务，请稍后重试");
     }
-    if (!response.ok) throw new Error(result.error || "请求未完成");
+    if (!response.ok) {
+      const error = new Error(result.error || "请求未完成");
+      error.status = response.status;
+      error.payload = result;
+      throw error;
+    }
     return result;
   }
 
@@ -48,8 +53,10 @@
     element.className = `feedback ${tone}`;
   }
 
-  function showDialog(title, body, actions = []) {
+  function showDialog(title, body, actions = [], variant = "") {
     const dialog = $("workbench-dialog");
+    dialog.querySelector(".flow-shell")?.disposeFlow();
+    dialog.className = variant;
     dialog.replaceChildren(
       el("div", {class: "section-head"}, el("h2", {id: "workbench-dialog-title"}, title),
         el("button", {type: "button", class: "icon-button", "aria-label": "关闭",
@@ -59,6 +66,10 @@
     if (!dialog.open) dialog.showModal();
     return dialog;
   }
+
+  $("workbench-dialog").addEventListener("close", event => {
+    if (!event.currentTarget.open) event.currentTarget.querySelector(".flow-shell")?.disposeFlow();
+  });
 
   let modelStatus = {};
   let presets = {};
@@ -152,7 +163,9 @@
       $("query-scope-summary").hidden = false;
       $("query-scope-summary").textContent = `当前目录 ${data.table_count} 张表`;
       const period = data.business_period;
-      $("query-info").textContent = period ? `开发集数据周期 ${period.start} 至 ${period.end}` : "";
+      const start = period?.start ?? period?.start_date;
+      const end = period?.end ?? period?.end_date;
+      $("query-info").textContent = start && end ? `开发集数据周期 ${start} 至 ${end}` : "";
       $("query-examples").replaceChildren(...data.examples.map(item => el("button", {
         type: "button", onclick: () => {
           $("question").value = item.question;
@@ -163,6 +176,120 @@
     } catch (error) {
       if (request === exampleRequest) $("query-examples").replaceChildren(empty(error.message));
     }
+  }
+
+  function attributionView(report) {
+    const kindNames = {
+      additive: "可相加贡献占比", distinct_count: "去重计数变化量", ratio_or_composite: "双效应分解"
+    };
+    const period = report.baseline_vs_target_period || {};
+    const records = value => Array.isArray(value) ? value : Object.values(value || {});
+    const variance = records(report.variance_tables);
+    const evidence = records(report.evidence_queries);
+    const evidenceId = item => item.evidence_id ?? item.tool_call_id ?? item.call_id ?? item.id ?? item.source_id;
+    const tableId = item => item.variance_table_id ?? item.table_id ?? item.id;
+    const evidenceCard = new Map();
+    const varianceCard = new Map();
+    const number = value => typeof value === "number" ?
+      value.toLocaleString("zh-CN", {maximumSignificantDigits: 12}) : value;
+    const rate = value => typeof value === "number" ?
+      value.toLocaleString("zh-CN", {style: "percent", maximumSignificantDigits: 8}) : value;
+    const pp = value => typeof value === "number" ? `${number(value * 100)} 个百分点` : value;
+
+    function resultTable(item) {
+      const result = item.result ?? item.returned_result ?? item;
+      if (Array.isArray(result)) {
+        if (!result.length) return empty("未返回结果行");
+        if (Array.isArray(result[0])) return trace.results({...item, rows: result});
+        const columns = [...new Set(result.flatMap(row => Object.keys(row)))];
+        return table(columns, result.map(row => columns.map(column => row[column])));
+      }
+      const rows = result.formatted_rows?.length ? result.formatted_rows : result.rows ?? result.result_rows;
+      if (Array.isArray(rows) && rows.length && !Array.isArray(rows[0]) && typeof rows[0] === "object") {
+        const columns = result.columns?.length ? result.columns : [...new Set(rows.flatMap(row => Object.keys(row)))];
+        return table(columns, rows.map(row => columns.map(column => row[column])));
+      }
+      return trace.results({...result, rows}) || empty("未返回结果行");
+    }
+
+    const evidenceCards = evidence.map((item, index) => {
+      const id = evidenceId(item);
+      const card = fold([id || `证据 ${index + 1}`, item.label ?? item.title].filter(Boolean).join(" · "),
+        el("div", {class: "stack"},
+          item.sql ? el("pre", {}, item.sql) : empty("未返回执行 SQL"),
+          item.params && Object.keys(item.params).length ? fold("执行参数", el("pre", {}, show(item.params))) : null,
+          item.row_count != null ? el("p", {class: "muted"}, `返回 ${item.row_count} 行`) : null,
+          resultTable(item)));
+      if (id != null) evidenceCard.set(id, card);
+      return card;
+    });
+    const varianceCards = variance.map(item => {
+      const composite = item.kind === "ratio_or_composite";
+      const additive = item.kind === "additive";
+      const unit = String(item.unit ?? "").trim();
+      const ratio = /[%％]|百分比|小数比例/.test(unit) || unit === "比例";
+      const formatValue = ratio ? rate : number;
+      const formatChange = ratio ? pp : number;
+      const columns = composite ? ["维度值", ratio ? "基准率" : "基准期", ratio ? "目标率" : "目标期",
+        "组内变化", ratio ? "自身比率变化影响" : "自身水平变化影响", "结构占比变化影响", "总影响（双效应合计）"] :
+        ["维度值", "基准期", "目标期", "变化量", ...(additive ? ["贡献占比"] : [])];
+      const rows = [...(item.total ? [item.total] : []), ...(item.rows || [])].map(row => {
+        const label = row === item.total ? "总体" : row.dimension_label ?? row.dimension_value ?? row.row_key ?? row.label;
+        const delta = row.delta ?? row.total_change ?? row.change;
+        const values = [label, formatValue(row.baseline_value ?? row.baseline_rate ?? row.baseline),
+          formatValue(row.target_value ?? row.target_rate ?? row.target), formatChange(delta)];
+        if (composite) values.push(formatChange(row.rate_effect), formatChange(row.mix_effect), formatChange(row.total_effect));
+        if (additive) values.push(rate(row.contribution_share));
+        return values;
+      });
+      const card = el("section", {class: "stack", tabindex: "-1"},
+        el("div", {class: "actions"},
+          el("h4", {}, `${item.metric_name} · ${item.dimension_label || "总体"}`),
+          kindNames[item.kind] ? badge(kindNames[item.kind], "blue") : null,
+          unit && !ratio ? badge(unit) : null),
+        table(columns, rows, "attribution-table"),
+        [item.non_additive_notice, item.aggregation_notice, item.decomposition_notice, item.zero_weight_notice]
+          .filter(Boolean).map(note => el("p", {class: "notice blue"}, note)));
+      if (tableId(item) != null) varianceCard.set(tableId(item), card);
+      return card;
+    });
+
+    function citation(item) {
+      const source = typeof item === "string" ? item : item.source_id ?? evidenceId(item);
+      const label = typeof item === "string" ? item : item.label ?? item.ref_id ?? source;
+      const value = item.formatted_value ?? item.value;
+      const text = [label, value].filter(part => part != null).join(" · ");
+      const target = evidenceCard.get(source) || varianceCard.get(source);
+      if (!target) return badge(text || "程序引用", "blue");
+      return el("button", {type: "button", class: "evidence-ref", onclick: () => {
+        if (target.tagName === "DETAILS") target.open = true;
+        (target.querySelector("summary") || target).focus({preventScroll: true});
+        target.scrollIntoView({block: "nearest"});
+      }}, text || "查看引用");
+    }
+
+    const kinds = [...new Set([report.kind, report.decomposition_kind, report.metric_kind, ...variance.map(item => item.kind)])];
+    const summary = report.summary_markdown ?? report.summary ?? report.conclusion;
+    const findings = report.key_findings ?? report.findings ?? [];
+    const boundaries = report.limitations ?? report.data_boundary;
+    return el("section", {class: "attribution-report stack", "aria-label": "波动归因报告"},
+      el("div", {class: "section-head"}, el("h3", {}, report.title || "波动归因报告"),
+        el("div", {class: "actions"}, kinds.filter(kind => kindNames[kind]).map(kind => badge(kindNames[kind], "blue")))),
+      period.baseline_notice ? el("p", {class: "notice blue"}, period.baseline_notice) : null,
+      summary ? markdownView(show(summary)) : null,
+      findings.length ? el("section", {class: "stack"},
+        el("h4", {}, "核心发现"), el("ol", {class: "finding-list"}, findings.map((finding, index) =>
+          el("li", {}, el("h4", {}, finding.title ?? finding.label ?? `发现 ${index + 1}`),
+            el("p", {}, finding.rendered_conclusion ?? finding.conclusion ?? finding.text),
+            finding.contribution_summary ? el("p", {class: "muted"}, show(finding.contribution_summary)) : null,
+            el("div", {class: "actions"}, (finding.citations ?? finding.metrics_cited ?? []).map(citation)))))) : null,
+      report.citations?.length ? el("div", {class: "actions"}, el("strong", {}, "报告引用"), report.citations.map(citation)) : null,
+      varianceCards.length ? el("section", {class: "stack"}, el("h3", {}, "程序计算的变化拆解表"), varianceCards) : null,
+      boundaries ? el("section", {class: "notice blue"}, el("h4", {}, "数据边界说明"),
+        Array.isArray(boundaries) ? el("ul", {class: "trace-items"}, boundaries.map(note => el("li", {}, show(note)))) :
+          el("p", {class: "answer-text"}, show(boundaries))) : null,
+      evidenceCards.length ? el("section", {class: "stack"}, el("h3", {}, "SQL 证据核查"),
+        el("div", {class: "evidence-list"}, evidenceCards)) : null);
   }
 
   function renderAnswer(data) {
@@ -194,8 +321,7 @@
     const citations = (data.citations || []).map(item => badge(typeof item === "string" ? item :
       (item.title || item.doc_id || show(item))));
     const choices = (data.clarification?.options || []).map(item => el("li", {}, item.name || item.label || show(item)));
-    return [
-      el("section", {class: "card stack", "aria-label": "问数结果"},
+    return el("section", {class: "card stack", "aria-label": "问数结果"},
         el("div", {class: "section-head"}, el("h3", {}, "问数结果"), badges),
         fallback ? el("div", {class: "notice warn", role: "alert"},
           `答案未核实 · ${data.unverified_reason || "交付前核对未通过，请查看下方核对明细。"}`) : null,
@@ -203,11 +329,9 @@
         conditions,
         answer ? el("p", {class: "answer-text"}, answer) : null,
         choices.length ? el("ul", {}, choices) : null,
-        trace.results(data, true),
+        data.attribution_report ? attributionView(data.attribution_report) : trace.results(data, true),
         metrics.length ? el("div", {class: "stack"}, el("h4", {}, "指标口径"), metrics) : null,
-        citations.length ? el("div", {class: "actions"}, el("strong", {}, "出处"), citations) : null),
-      el("section", {class: "card"}, el("h3", {}, "v3 执行显微镜"), trace.render(data, {showResults: false}))
-    ];
+        citations.length ? el("div", {class: "actions"}, el("strong", {}, "出处"), citations) : null);
   }
 
   $("query-scope").addEventListener("change", loadExamples);
@@ -219,7 +343,12 @@
     busy(event.submitter || $("query-form").querySelector("[type=submit]"), async () => {
       result.setAttribute("aria-busy", "true");
       result.replaceChildren(empty("正在执行问数并核对结果…"));
-      try { result.replaceChildren(...renderAnswer(await api("/api/v3/query", payload))); }
+      try {
+        const data = await api("/api/v3/query", payload);
+        result.replaceChildren(renderAnswer(data));
+        window.ExecutionFlow.mount($("query-flow"), api, {...data,
+          legacy: data});
+      }
       catch (error) { result.replaceChildren(el("p", {class: "notice bad"}, error.message)); }
       finally { result.setAttribute("aria-busy", "false"); }
     });
@@ -609,8 +738,51 @@
         row.tool_calls?.length ? fold("工具调用摘要", el("pre", {}, show(row.tool_calls))) : null));
   }
 
+  async function openAuditFlow(traceId) {
+    const outlet = el("div", {class: "stack"}, empty("正在读取历史执行链路…"));
+    const dialog = showDialog("历史执行链路图", outlet, [], "flow-dialog");
+    try {
+      const response = await api(`/api/v3/flow-traces/${encodeURIComponent(traceId)}`);
+      if (!dialog.open || !outlet.isConnected) return;
+      const flowTrace = response.flow_trace ?? response.trace ?? response;
+      if (!Array.isArray(flowTrace?.steps)) throw new Error("该历史记录没有执行步骤");
+      window.ExecutionFlow.mount(outlet, api, {...response, trace_id: traceId, flow_trace: flowTrace,
+        legacy: response.query_result ?? response.result ?? (response.checklist || response.sql ? response : null)});
+    } catch (error) {
+      if (dialog.open && outlet.isConnected) outlet.replaceChildren(el("p", {class: "notice bad"}, error.message));
+    }
+  }
+
+  let flowHistoryRequest = 0;
+  async function loadAuditFlows() {
+    const current = ++flowHistoryRequest;
+    const outlet = $("audit-flows");
+    try {
+      const data = await api("/api/v3/flow-traces?limit=50");
+      if (current !== flowHistoryRequest) return;
+      const rows = Array.isArray(data) ? data : data.traces ?? data.items ?? data.records ?? [];
+      const picker = el("select", {"aria-label": "选择最近执行的一次问数"});
+      picker.append(el("option", {value: ""}, rows.length ? "选择一次问数" : "暂无历史执行链路"));
+      const timeFormat = new Intl.DateTimeFormat("zh-CN", {dateStyle: "short", timeStyle: "medium"});
+      for (const row of rows) {
+        const id = row.trace_id ?? row.id;
+        if (!id) continue;
+        const time = new Date(row.timestamp ?? row.created_at ?? row.finished_at ?? Number.NaN);
+        const label = [Number.isFinite(time.getTime()) ? timeFormat.format(time) : null,
+          row.question ?? row.question_summary ?? id, row.end_label].filter(Boolean).join(" · ");
+        picker.append(el("option", {value: id}, label));
+      }
+      const open = el("button", {type: "button", disabled: true, onclick: () => openAuditFlow(picker.value)}, "查看链路图");
+      picker.addEventListener("change", () => { open.disabled = !picker.value; });
+      outlet.replaceChildren(el("div", {class: "toolbar"}, el("label", {}, "问数记录", picker), open));
+    } catch (error) {
+      if (current === flowHistoryRequest) outlet.replaceChildren(empty(error.message));
+    }
+  }
+
   async function loadAudit() {
     const current = ++auditRequest;
+    loadAuditFlows();
     const params = new URLSearchParams({limit: "100", stage: $("audit-stage").value.trim(), status: $("audit-state").value});
     try {
       const data = await api(`/api/v3/llm-logs?${params}`);
@@ -623,7 +795,9 @@
         badge(row.status_label || ({success: "成功", error: "失败", cancelled: "已取消"}[row.status]) || "未记录",
           row.status === "success" ? "good" : row.status === "error" ? "bad" : "neutral"),
         ms(row.elapsed_ms), [row.prompt_tokens, row.completion_tokens, row.reasoning_tokens].map(show).join(" / "),
-        row.tool_calls?.length || 0, el("button", {type: "button", onclick: () => auditDetail(row)}, "查看")
+        row.tool_calls?.length || 0, el("div", {class: "actions"},
+          el("button", {type: "button", onclick: () => auditDetail(row)}, "查看调用"),
+          row.trace_id ? el("button", {type: "button", onclick: () => openAuditFlow(row.trace_id)}, "查看链路图") : null)
       ])));
     } catch (error) {
       if (current === auditRequest) $("audit-logs").replaceChildren(empty(error.message));
@@ -658,4 +832,5 @@
   });
   api("/api/model-status").then(displayModel).catch(() => { $("model-status").textContent = "配置模型"; });
   loadExamples();
+  window.ExecutionFlow.mount($("query-flow"), api);
 })();

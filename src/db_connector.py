@@ -204,19 +204,35 @@ class SQLiteConnector(DatabaseConnector):
 
     def get_foreign_keys(self):
         with self._schema_connection() as db:
-            tables = db.execute(_SCHEMA_TABLES_SQL).fetchall()
-            return [
-                {
-                    "from_table": table["name"],
-                    "from_column": row["from"],
-                    "to_table": row["table"],
-                    "to_column": row["to"],
-                    "id": row["id"],
-                    "seq": row["seq"],
-                }
+            tables = db.execute(f"SELECT name, lower(name) AS lookup_name FROM ({_SCHEMA_TABLES_SQL})").fetchall()
+            primary_keys = {
+                table["lookup_name"]: [
+                    row["name"] for row in db.execute(
+                        "SELECT name FROM pragma_table_xinfo(?) WHERE pk > 0 ORDER BY pk", (table["name"],),
+                    )
+                ]
                 for table in tables
-                for row in db.execute("SELECT * FROM pragma_foreign_key_list(?)", (table["name"],))
-            ]
+            }
+            keys = []
+            for table in tables:
+                rows = db.execute(
+                    'SELECT *, lower("table") AS lookup_table FROM pragma_foreign_key_list(?)', (table["name"],),
+                )
+                for row in rows:
+                    target_column = row["to"]
+                    if not target_column:
+                        columns = primary_keys.get(row["lookup_table"], ())
+                        if row["seq"] < len(columns):
+                            target_column = columns[row["seq"]]
+                    keys.append({
+                        "from_table": table["name"],
+                        "from_column": row["from"],
+                        "to_table": row["table"],
+                        "to_column": target_column,
+                        "id": row["id"],
+                        "seq": row["seq"],
+                    })
+            return keys
 
     def get_table_max_dates(
         self, time_columns_by_table: dict[str, str], as_of: str = DEFAULT_AS_OF,
