@@ -97,7 +97,7 @@ class Batch2ReviewFixTests(unittest.TestCase):
         sql = (f"SELECT COUNT(*) FROM dim_loan_pricing_tier WHERE effective_from <= '{DEFAULT_AS_OF}' "
                f"AND (effective_to IS NULL OR effective_to > '{DEFAULT_AS_OF}')")
         self.verify(routed, question, sql, 24)
-        self.verify(routed, question, sql.replace("effective_to >", "effective_to >="), 24)
+        self.assert_rule(routed, question, sql.replace("effective_to >", "effective_to >="), "V3")
         self.assert_rule(routed, question, sql.replace("effective_to >", "approval_date >"), "V3")
         self.assert_rule(routed, question, sql.replace(
             f"effective_to > '{DEFAULT_AS_OF}'", "effective_to > '2026-01-01'"), "V3")

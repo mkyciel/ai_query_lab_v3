@@ -508,6 +508,19 @@
           "description": "配置入仓时间",
           "unit_or_enum": "时间戳"
         }
+      },
+      "validity_interval": {
+        "valid_from": "effective_from",
+        "valid_to": "effective_to",
+        "from_inclusive": true,
+        "to_inclusive": false,
+        "open_end_null": true,
+        "active_terms": [
+          "有效",
+          "生效中",
+          "现行",
+          "在用"
+        ]
       }
     },
     "dim_loan_product": {
@@ -999,6 +1012,19 @@
           "description": "服务费中先行从放款扣除的比例",
           "unit_or_enum": "小数比例"
         }
+      },
+      "validity_interval": {
+        "valid_from": "effective_from",
+        "valid_to": "effective_to",
+        "from_inclusive": true,
+        "to_inclusive": false,
+        "open_end_null": false,
+        "active_terms": [
+          "有效",
+          "生效中",
+          "现行",
+          "在用"
+        ]
       }
     },
     "dim_mkt_campaign": {
@@ -7645,6 +7671,19 @@
           "description": "城市版本入仓时间",
           "unit_or_enum": "时间戳"
         }
+      },
+      "validity_interval": {
+        "valid_from": "valid_from",
+        "valid_to": "valid_to",
+        "from_inclusive": true,
+        "to_inclusive": false,
+        "open_end_null": false,
+        "active_terms": [
+          "有效",
+          "生效中",
+          "现行",
+          "在用"
+        ]
       }
     },
     "dwd_user_info": {
@@ -8703,6 +8742,19 @@
           "description": "风险版本入仓时间",
           "unit_or_enum": "时间戳"
         }
+      },
+      "validity_interval": {
+        "valid_from": "valid_from",
+        "valid_to": "valid_to",
+        "from_inclusive": true,
+        "to_inclusive": false,
+        "open_end_null": false,
+        "active_terms": [
+          "有效",
+          "生效中",
+          "现行",
+          "在用"
+        ]
       }
     },
     "dwd_user_tag": {

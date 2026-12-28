@@ -418,6 +418,9 @@ class UnifiedToolbox:
                                      "primary_key", "source_aliases", "usage_scope"))
         if table_info.get("default_time_field") not in allowed:
             table_info["default_time_field"] = None
+        interval = table.get("validity_interval") or {}
+        if interval and {interval["valid_from"], interval["valid_to"]} <= set(allowed):
+            table_info["validity_interval"] = interval
         if "primary_key" in table_info:
             table_info["primary_key"] = [column for column in table_info["primary_key"] if column in allowed]
         dates = {}

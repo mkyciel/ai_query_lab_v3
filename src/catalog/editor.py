@@ -54,7 +54,7 @@ _FIELD_EDITABLE = {
     "description", "unit_or_enum", *_REFERENCE_KEYS,
 }
 _TABLE_EDITABLE = {"name", "description", "default_time_field", "source_aliases", "search_aliases",
-                   "usage_scope", "domain_id", "notes", "field_relationships"}
+                   "usage_scope", "domain_id", "notes", "field_relationships", "validity_interval"}
 _INTENT_KEYS = {"data_only", "policy_only", "hybrid_data_policy", "attribution_analysis"}
 _QUALITY_SYSTEM = ("physical_schema_drift", "primary_key_uniqueness", "foreign_key_integrity")
 _LOCKED_RULES = {"sensitive_column", "write_operation"}
@@ -1296,6 +1296,11 @@ class CatalogEditor:
                     if (table, column) in targets:
                         result.append({"table": table, "reference": f"{table}.{column}", "attribute": key,
                                        "reason": "表默认时间字段" if key == "default_time_field" else "表主键"})
+            interval = entry.get("validity_interval") or {}
+            for key in ("valid_from", "valid_to"):
+                if (table, interval.get(key)) in targets:
+                    result.append({"table": table, "reference": f"{table}.{interval[key]}",
+                                   "attribute": "validity_interval", "reason": "表有效期边界"})
             for relationship in entry.get("field_relationships") or []:
                 for column in relationship.get("fields") or []:
                     if (table, column) in targets:

@@ -202,6 +202,19 @@ class SQLiteConnector(DatabaseConnector):
                 for table in tables
             }
 
+    def get_unique_keys(self):
+        """返回各表唯一约束所含的列，用于判断关联后是否会重复计数。"""
+        with self._schema_connection() as db:
+            rows = db.execute(f"""
+                SELECT lower(t.name) AS table_name, i.name AS index_name, lower(c.name) AS column_name
+                FROM ({_SCHEMA_TABLES_SQL}) t JOIN pragma_index_list(t.name) i ON i.origin IN ('u', 'pk')
+                JOIN pragma_index_info(i.name) c ON c.name IS NOT NULL
+            """).fetchall()
+        keys = {}
+        for row in rows:
+            keys.setdefault(row["table_name"], {}).setdefault(row["index_name"], set()).add(row["column_name"])
+        return {table: [frozenset(columns) for columns in indexes.values()] for table, indexes in keys.items()}
+
     def get_foreign_keys(self):
         with self._schema_connection() as db:
             tables = db.execute(f"SELECT name, lower(name) AS lookup_name FROM ({_SCHEMA_TABLES_SQL})").fetchall()

@@ -175,6 +175,9 @@ def _build_tables(obda, ontology, schema, previous):
             source_aliases=extra.get("source_aliases", []), search_aliases=extra.get("search_aliases", []),
             usage_scope=extra.get("usage_scope"), field_relationships=relations, fields=fields,
         )
+        # 有效期只在新目录中登记，重建时沿用已有内容。
+        if interval := previous.get(table, {}).get("validity_interval"):
+            tables[table]["validity_interval"] = interval
     return tables
 
 

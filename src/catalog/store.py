@@ -207,6 +207,26 @@ def _catalog_search_rows(data):
     return dict(rows)
 
 
+def _validate_validity_interval(interval, table, fields):
+    """核对表级有效期登记。有效期列、两端是否含当天和空值含义都由目录说明。"""
+    if interval is None:
+        return
+    location = f"表 {table} 的有效期"
+    flags = ("from_inclusive", "to_inclusive", "open_end_null")
+    if not isinstance(interval, dict) or not {"valid_from", "valid_to", *flags} <= interval.keys() <= {
+        "valid_from", "valid_to", *flags, "active_terms",
+    }:
+        raise ValueError(f"{location}须登记生效列、失效列、两端是否含当天、失效列为空的含义，可另填有效状态的说法")
+    start, end = interval["valid_from"], interval["valid_to"]
+    if start == end or any(not isinstance(column, str) or column not in fields for column in (start, end)):
+        raise ValueError(f"{location}的生效列和失效列须为本表两个不同的字段")
+    if any(type(interval[key]) is not bool for key in flags):
+        raise ValueError(f"{location}的边界和空值标记须为布尔值")
+    terms = interval.get("active_terms", [])
+    if not isinstance(terms, list) or any(not isinstance(term, str) or not term.strip() for term in terms):
+        raise ValueError(f"{location}的有效状态说法须为文本列表")
+
+
 def _validate_catalog(data, physical):
     entities = data["entities"]
     tables = entities["tables"]
@@ -236,6 +256,7 @@ def _validate_catalog(data, physical):
             for key in ("replaced_by", "rollup_parent"):
                 if field.get(key):
                     check_field(table, field[key], "entities.json")
+        _validate_validity_interval(entry.get("validity_interval"), table, fields)
     if physical is not None and physical.keys() != tables.keys():
         raise ValueError("entities.json 的表清单与物理库不一致")
     for item in data["relations"]["relations"]:
@@ -387,6 +408,7 @@ class CatalogStore:
         self._lock = RLock()
         self._signature = None
         self._dates = {}
+        self._unique_keys = None
         self.reload_if_changed()
         self.get_scope_tables()
 
@@ -534,10 +556,19 @@ class CatalogStore:
         if result.get("default_time_field") in hidden:
             result["default_time_field"] = None
         result["primary_key"] = [key for key in result["primary_key"] if key not in hidden]
+        interval = result.get("validity_interval") or {}
+        if hidden.intersection((interval.get("valid_from"), interval.get("valid_to"))):
+            result["validity_interval"] = None
         if "field_relationships" in result:
             result["field_relationships"] = [rule for rule in result["field_relationships"]
                                              if not hidden.intersection(rule.get("fields", []))]
         return result
+
+    def get_unique_keys(self, table_name):
+        if self._unique_keys is None:
+            reader = getattr(self.db_connector, "get_unique_keys", dict)
+            self._unique_keys = reader()
+        return self._unique_keys.get(table_name, [])
 
     def get_scope_tables(self, scope=None):
         self.reload_if_changed()

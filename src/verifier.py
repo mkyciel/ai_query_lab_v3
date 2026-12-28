@@ -377,6 +377,7 @@ class _SQLAnalysis:
 _OPERATORS = {
     exp.EQ: "=", exp.NEQ: "!=", exp.GT: ">", exp.GTE: ">=", exp.LT: "<", exp.LTE: "<=",
 }
+_COMPARISONS = {">": operator.gt, ">=": operator.ge, "<": operator.lt, "<=": operator.le}
 _REVERSE = {">": "<", ">=": "<=", "<": ">", "<=": ">=", "=": "=", "!=": "!="}
 
 
@@ -996,27 +997,13 @@ def _date_signatures(analysis):
             for term, _ in _time_filter_nodes(analysis, scope, root)}
 
 
-def _validity_fields(table):
-    fields = {name: field for name, field in table.get("fields", {}).items()
-              if field.get("status") not in {"deprecated", "hidden"} and field.get("exposed", True)}
-
-    def boundary(role, label):
-        return [name for name, field in fields.items() if field.get("time_role") == role] or [
-            name for name, field in fields.items()
-            if (field.get("time_grain") or field.get("semantic_role") == "time")
-            and any(label in (text or "") for text in (field.get("business_name"), field.get("description"),
-                                                       *field.get("time_aliases", ()), *field.get("short_aliases", ())))
-        ]
-
-    starts, ends = boundary("effective", "生效日"), boundary("expiry", "失效日")
-    if len(starts) == len(ends) == 1:
-        return {(starts[0], ends[0])}
-    return {(name, end) for name in fields
-            if re.fullmatch(r"(?:effective|valid)_from", name)
-            and (end := name.removesuffix("from") + "to") in fields}
+def _validity_interval(analysis, table):
+    """读取目录登记的有效期。没有登记的表不按列名推断。"""
+    return (analysis.catalog.get_table(table) or {}).get("validity_interval")
 
 
-def _validity_snapshot_terms(checklist, analysis, as_of):
+def _validity_snapshot_terms(checklist, analysis, as_of, result=None):
+    """返回符合登记边界的有效期条件。列用对而比较符不符时，在 result 中写明应有写法。"""
     allowed = set()
     for item in checklist.get("time_conditions") or ():
         if item.get("time_mode") != "as_of_snapshot" or not (observed := _day(item.get("as_of") or as_of)):
@@ -1042,18 +1029,36 @@ def _validity_snapshot_terms(checklist, analysis, as_of):
                     continue
                 operand, op, values = predicate
                 ref = _interval_operand(analysis, scope, operand)
-                if (not ref or ref[0][0] not in mains or op not in {"<=", ">=", ">"}
+                if (not ref or ref[0][0] not in mains or op not in {"<", "<=", ">=", ">"}
                         or len(values) != 1 or _midnight_boundary(values[0]) != observed):
                     continue
-                if null_check is not None and (op == "<=" or _interval_operand(analysis, scope, null_check.this) != ref):
+                if null_check is not None and _interval_operand(analysis, scope, null_check.this) != ref:
                     continue
                 (table, column), binding = ref
-                by_binding.setdefault((table, binding), {}).setdefault((column, op == "<="), []).append(term)
+                by_binding.setdefault((table, binding), {}).setdefault(column, []).append((term, op, null_check))
             for (table, _), terms in by_binding.items():
-                for start, end in _validity_fields(analysis.catalog.get_table(table) or {}):
-                    lower, upper = terms.get((start, True)), terms.get((end, False))
-                    if lower and upper:
-                        allowed.update((scope, id(term)) for term in (*lower, *upper))
+                interval = _validity_interval(analysis, table)
+                if not interval or terms.keys().isdisjoint((interval["valid_from"], interval["valid_to"])):
+                    continue
+                misused = []
+                for key, expected in (("valid_from", "<=" if interval["from_inclusive"] else "<"),
+                                      ("valid_to", ">=" if interval["to_inclusive"] else ">")):
+                    column = interval[key]
+                    nullable = (analysis.catalog.get_field(table, column) or {}).get("nullable")
+                    # 空值写法只对允许为空的列有影响，须与目录登记的长期有效表示一致。
+                    open_end = key == "valid_to" and interval["open_end_null"]
+                    if column not in terms or any(op != expected or nullable and (null_check is not None) != open_end
+                                                  for _, op, null_check in terms[column]):
+                        misused.append(f"{column} {expected} 观测日"
+                                       + ("（或为空）" if nullable and open_end else ""))
+                if misused and result is None:
+                    continue
+                if misused:
+                    result.add("V3", f"「{(analysis.catalog.get_table(table) or {}).get('name') or table}」的有效期条件"
+                               f"与目录登记不符，应写成 {'、'.join(misused)}，请修正后重试。")
+                # 写错的边界已单独说明，不再要求移除，以免与上面的提示相反。
+                allowed.update((scope, id(term)) for key in ("valid_from", "valid_to")
+                               for term, _, _ in terms.get(interval[key], ()))
     return allowed
 
 
@@ -1295,7 +1300,7 @@ def _check_times(checklist, analysis, result, as_of):
             for scope, _ in extra:
                 joined_children.setdefault(scope, set()).add(target)
     allowed = _snapshot_requirements(checklist, analysis, result, as_of)
-    snapshot_terms = _validity_snapshot_terms(checklist, analysis, as_of)
+    snapshot_terms = _validity_snapshot_terms(checklist, analysis, as_of, result)
     component_periods = {}
     for metric in checklist.get("metrics") or ():
         periods = [period for period in checklist.get("time_conditions") or ()
@@ -2513,6 +2518,10 @@ def _nullable_boundary(term):
 def _contains_interval(analysis, conditions, event, history, interval, history_bindings=(), event_bindings=()):
     start = (history, interval["valid_from"])
     end = (history, interval["valid_to"])
+    # 两端是否含当天以历史表登记的有效期为准，关联关系只说明用哪个事件时间去匹配。
+    definition = _validity_interval(analysis, history) or {}
+    if (definition.get("valid_from"), definition.get("valid_to")) == (start[1], end[1]):
+        interval = definition
     checks = {
         start: (">=" if interval.get("from_inclusive", True) else ">"),
         end: ("<=" if interval.get("to_inclusive", False) else "<"),
@@ -2836,6 +2845,33 @@ def _source_unique(analysis, source, columns):
     return {_local_key_sql(analysis, source, expression) for expression in group} <= {
         _local_key_sql(analysis, source, key) for key in keys
     }
+
+
+def _single_matching_row(analysis, scope, alias, columns):
+    """唯一约束中除关联列外的其余列都限定为单个值时，每个关联键至多命中一行。"""
+    source = analysis.sources[scope][alias]
+    fixed = {(scope, source): {column.name.casefold() for column in columns if isinstance(column, exp.Column)}}
+    if isinstance(source, Scope):
+        inner = list(analysis.sources[source].values())
+        if (not isinstance(source.expression, exp.Select) or len(inner) != 1 or not isinstance(inner[0], exp.Table)
+                or source.expression.args.get("joins")):
+            return False
+        projected = [analysis._projected(source, name) for name in fixed.pop((scope, source))]
+        fixed[source, inner[0]] = {item[0][1].name.casefold() for item in projected
+                                   if len(item) == 1 and isinstance(item[0][1], exp.Column)}
+    (owner, table), names = next(iter(fixed.items()))
+    where = owner.expression.args.get("where")
+    roots = [where.this] if where is not None else []
+    # 外连接上的限定只作用于被关联的一侧，不能当作主表已经过滤。
+    roots.extend(join.args["on"] for join in owner.expression.args.get("joins", ()) if join.args.get("on") is not None and (
+        not join.side or join.side == "LEFT" and analysis.sources[owner].get(join.alias_or_name.casefold()) is table))
+    for root in roots:
+        for term in _conjuncts(root):
+            predicate = _predicate(term)
+            if (predicate and predicate[1] == "=" and isinstance(predicate[0], exp.Column)
+                    and any(item is table for item in analysis._sources_for(owner, predicate[0], outer=False))):
+                names.add(predicate[0].name.casefold())
+    return any(key <= names for key in analysis.catalog.get_unique_keys(table.name.casefold()))
 
 
 def _grouped_join_keys(analysis, source, operands, seen=frozenset()):
@@ -3268,8 +3304,12 @@ def _check_join_pair(analysis, result, scope, left_alias, right_alias, operands,
             return
     for (left, right), pairs in table_pairs.items():
         left_refs, right_refs = {pair[0] for pair in pairs}, {pair[1] for pair in pairs}
-        left_unique = _source_unique(analysis, left_source, [pair[2] for pair in pairs])
-        right_unique = anti or _source_unique(analysis, right_source, [pair[3] for pair in pairs])
+        left_unique, right_unique = (
+            _source_unique(analysis, source, columns) or _single_matching_row(analysis, scope, alias, columns)
+            for source, alias, columns in ((left_source, left_alias, [pair[2] for pair in pairs]),
+                                           (right_source, right_alias, [pair[3] for pair in pairs]))
+        )
+        right_unique = right_unique or anti
         if (left == right and grouped_left and grouped_right and (unique_left or unique_right)
                 and analysis.source_tables(left_source) == analysis.source_tables(right_source) == {left}):
             continue
@@ -4102,10 +4142,17 @@ def _fixed_signature(analysis, scope, term, as_of):
             return (field.get("type") or "").upper() == "DATE" or field.get("time_grain") in {"day", "date"}
         return False
 
+    def whole_number(node):
+        if isinstance(node, (exp.Min, exp.Max)):
+            return whole_number(node.this)
+        return isinstance(node, exp.Column) and (
+            (analysis.catalog.get_field(node.table, node.name) or {}).get("type") or "").upper() == "INTEGER"
+
     def key(node):
         def sql(expression):
             return expression.sql(dialect="sqlite", normalize=True)
 
+        node = _without_default(_negated(node.this) if isinstance(node, exp.Not) else node)
         if isinstance(node, (exp.And, exp.Or)):
             if isinstance(node, exp.Or):
                 options = [_predicate(item) for item in node.flatten()]
@@ -4124,15 +4171,59 @@ def _fixed_signature(analysis, scope, term, as_of):
             boundary = _midnight_boundary(_literal_value(right))
             if boundary and day_operand(left) and op in {">", "<="} and boundary < date.max:
                 return (">=" if op == ">" else "<"), sql(left), (boundary + timedelta(days=1)).isoformat()
+            threshold = _literal_value(right)
+            if whole_number(left) and isinstance(threshold, (int, float)) and threshold == int(threshold):
+                # 整数字段上「大于等于八」与「大于七」相同，统一后再比较阈值。
+                threshold = int(threshold) - (op == ">=") + (op == "<=")
+                return {">=": ">", "<=": "<"}.get(op, op), sql(left), str(threshold)
             return op, sql(left), boundary.isoformat() if boundary else sql(right)
         return sql(node)
 
     return key(resolve(_sqlite_time_literals(analysis, scope, term), scope))
 
 
+_COMPLEMENTS = {exp.EQ: exp.NEQ, exp.NEQ: exp.EQ, exp.GT: exp.LTE, exp.LTE: exp.GT, exp.LT: exp.GTE, exp.GTE: exp.LT}
+
+
+def _negated(node):
+    node = _unwrap(node)
+    if isinstance(node, exp.Not):
+        return _unwrap(node.this)
+    if isinstance(node, (exp.And, exp.Or)):
+        kind = exp.Or if isinstance(node, exp.And) else exp.And
+        return kind(this=_negated(node.left).copy(), expression=_negated(node.right).copy())
+    if opposite := _COMPLEMENTS.get(type(node)):
+        return opposite(this=node.left.copy(), expression=node.right.copy())
+    return exp.Not(this=node.copy())
+
+
+def _without_default(node):
+    """空值兜底值本身不满足比较条件时，兜底不影响命中的行。"""
+    if not (predicate := _predicate(node)) or not isinstance(predicate[0], exp.Coalesce):
+        return node
+    operand, op, values = predicate
+    default = _literal_value(operand.expressions[0]) if len(operand.expressions) == 1 else None
+    if default is None or not values or type(default) is str and any(type(value) is not str for value in values):
+        return node
+    try:
+        satisfied = default in values if op in {"=", "in"} else default not in values if op in {"!=", "not_in"} else (
+            _COMPARISONS[op](default, values[0]))
+    except (TypeError, KeyError):
+        return node
+    if satisfied:
+        return node
+    result = node.copy()
+    for coalesce in list(result.find_all(exp.Coalesce)):
+        if coalesce == operand:
+            coalesce.replace(coalesce.this.copy())
+    return result
+
+
 def _fixed_terms(node):
     for term in _conjuncts(node):
-        if isinstance(term, exp.Between):
+        if isinstance(term, exp.Not) and isinstance(_unwrap(term.this), (exp.And, exp.Or, *_COMPLEMENTS)):
+            yield from _fixed_terms(_negated(term.this))
+        elif isinstance(term, exp.Between):
             operand, lower_bound, upper_bound, *_ = term.iter_expressions()
             yield exp.GTE(this=operand.copy(), expression=lower_bound.copy())
             yield exp.LTE(this=operand.copy(), expression=upper_bound.copy())
@@ -4174,42 +4265,70 @@ def _fixed_exists_terms(analysis, scope, terms):
                     yield current, predicate
 
 
+def _gated_terms(analysis, scope, node):
+    """拆出零一标记或按条件取值中的条件，并说明条件不成立时取零还是取空。不能确定时返回空。"""
+    scope, node = analysis.origin(scope, node)
+    while isinstance(node, exp.Cast):
+        scope, node = analysis.origin(scope, node.this)
+    if isinstance(node, (exp.Predicate, exp.And, exp.Or, exp.Not)):
+        return [(scope, term) for term in _fixed_terms(node)], "zero"
+    if isinstance(node, exp.Coalesce) and [_literal_value(item) for item in node.expressions] == [0]:
+        gated = _gated_terms(analysis, scope, node.this)
+        return gated and (gated[0], "zero")
+    if isinstance(node, exp.Nullif) and _literal_value(node.expression) == 0:
+        gated = _gated_terms(analysis, scope, node.this)
+        return gated and (gated[0], "null")
+    if isinstance(node, exp.Filter) and isinstance(node.this, exp.AggFunc):
+        inner = _gated_terms(analysis, scope, node.this)
+        return [(scope, term) for term in _fixed_terms(node.expression.this)] + (inner[0] if inner else []), "zero"
+    if isinstance(node, (exp.Sum, exp.Max, exp.Count)) and node.this is not None:
+        operand = node.this
+        if isinstance(operand, exp.Distinct) and len(operand.expressions) == 1:
+            operand = operand.expressions[0]
+        gated = _gated_terms(analysis, scope, operand)
+        # 零值也会被计数，只有不满足时取空的计数才受条件限制。
+        return gated and (gated[0], "zero") if not isinstance(node, exp.Count) or gated and gated[1] == "null" else None
+    if isinstance(node, exp.Mul):
+        gates = [gate for factor in (node.left, node.right) if (gate := _gated_terms(analysis, scope, factor))]
+        return ([term for terms, _ in gates for term in terms],
+                "null" if any(kind == "null" for _, kind in gates) else "zero") if gates else None
+    if not isinstance(node, (exp.Case, exp.If)):
+        return None
+    if isinstance(node, exp.If):
+        branches, default = [(node.this, node.args["true"])], node.args.get("false")
+    else:
+        branches, default = [(exp.EQ(this=node.this.copy(), expression=branch.this.copy()) if node.this else branch.this,
+                              branch.args["true"]) for branch in node.args["ifs"]], node.args.get("default")
+    results = [*(value for _, value in branches), default]
+    kinds = ["null" if (value := _unwrap(item)) is None or isinstance(value, exp.Null)
+             else "zero" if _literal_value(value) == 0 else "value" for item in results]
+    if kinds.count("value") != 1:
+        return None
+    active = kinds.index("value")
+    # 排在前面的分支没有命中，才会走到取值分支。
+    terms = [(scope, term) for condition, _ in branches[:active] for term in _fixed_terms(_negated(condition))]
+    if active < len(branches):
+        terms.extend((scope, term) for term in _fixed_terms(branches[active][0]))
+    if inner := _gated_terms(analysis, scope, results[active]):
+        terms.extend(inner[0])
+    return terms, "zero" if "zero" in kinds else "null"
+
+
 def _fixed_aggregate_terms(analysis, scope, aggregate):
-    conditions = []
+    """返回分子分母共用的条件，以及均值写法中只作用于分子的条件。"""
+    shared = []
     if isinstance(aggregate.parent, exp.Filter):
-        conditions.extend(_fixed_terms(aggregate.parent.expression.this))
+        shared.extend(_fixed_exists_terms(analysis, scope, _fixed_terms(aggregate.parent.expression.this)))
     operand = aggregate.this
     if isinstance(operand, exp.Distinct) and len(operand.expressions) == 1:
         operand = operand.expressions[0]
-    shared = list(_fixed_exists_terms(analysis, scope, conditions))
-    if operand is None:
+    gated = _gated_terms(analysis, scope, operand) if operand is not None else None
+    if not gated or isinstance(aggregate, exp.Count) and gated[1] != "null":
         return shared, []
-    operand = _unwrap(operand)
-    while isinstance(operand, exp.Cast):
-        operand = _unwrap(operand.this)
-    origin, operand = analysis.origin(scope, operand)
-    branch_terms = []
-    if isinstance(operand, exp.Case) and operand.this is None and len(operand.args.get("ifs", ())) == 1:
-        branch = operand.args["ifs"][0]
-        fallback, included = _unwrap(operand.args.get("default")), _unwrap(branch.args["true"])
-        if not isinstance(included, exp.Null):
-            if fallback is None or isinstance(fallback, exp.Null) or (
-                isinstance(aggregate, exp.Sum) and _literal_value(fallback) == 0
-            ):
-                branch_terms.extend(_fixed_terms(branch.this))
-            elif isinstance(aggregate, exp.Avg) and _literal_value(fallback) == 0 and _literal_value(included) == 1:
-                return shared, list(_fixed_exists_terms(analysis, origin, _fixed_terms(branch.this)))
-    if isinstance(aggregate, (exp.Avg, exp.Sum)):
-        boolean = operand
-        if isinstance(operand, exp.Mul):
-            if _literal_value(operand.left) == 1:
-                boolean = _unwrap(operand.right)
-            elif _literal_value(operand.right) == 1:
-                boolean = _unwrap(operand.left)
-        if isinstance(boolean, (exp.Predicate, exp.And, exp.Or, exp.Not, exp.Exists)):
-            boolean_terms = list(_fixed_exists_terms(analysis, origin, _fixed_terms(boolean)))
-            return (shared, boolean_terms) if isinstance(aggregate, exp.Avg) else (shared + boolean_terms, [])
-    return shared + list(_fixed_exists_terms(analysis, origin, branch_terms)), []
+    terms = [item for origin, term in gated[0] for item in _fixed_exists_terms(analysis, origin, (term,))]
+    if isinstance(aggregate, exp.Avg) and gated[1] == "zero":
+        return shared, terms
+    return shared + terms, []
 
 
 def _fixed_measure_lanes(analysis):
@@ -4307,6 +4426,10 @@ def _fixed_metric_requirements(catalog, card, as_of, role="overall", seen=frozen
             statements.append("SELECT 1 FROM " + from_sql + " WHERE " + " AND ".join(f"({term})" for term in terms))
     if card.get("custom_sql") and not snapshot:
         statements.append(card["custom_sql"])
+    if snapshot and not historical:
+        statements.append(f'SELECT {snapshot["measure_expr"]} FROM {snapshot["from_sql"]}')
+    elif not snapshot and not card.get("custom_sql") and source and card.get("measure_expr"):
+        statements.append(f'SELECT {card["aggregation"].split("_")[0]}({card["measure_expr"]}) FROM {sql_identifier(source)}')
     for sql in statements:
         template = _SQLAnalysis(sqlglot.parse_one(sql, read="sqlite"), catalog)
         component_scopes = {}
@@ -4327,7 +4450,16 @@ def _fixed_metric_requirements(catalog, card, as_of, role="overall", seen=frozen
                 if tables:
                     lane_role = conditional_roles.get(scope, component_scopes.get(scope, role)) if role == "overall" else role
                     yield (_fixed_signature(template, scope, term, as_of), lane_role, outer, tables,
-                           term.sql(dialect="sqlite"), card["name"])
+                           term.sql(dialect="sqlite"), card["name"], False)
+        # 写在聚合里的阈值和取值限定同样属于固定口径。复杂日期推算没有单一阈值，仍由历史快照核对负责。
+        for scope, _, lane_role, filters in _fixed_measure_lanes(template):
+            for origin, term in filters:
+                predicate = _predicate(term)
+                tables = {table for table, _ in template.refs(origin, term)}
+                if (predicate and predicate[2] and tables and origin not in conditional_roles
+                        and isinstance(template.origin(origin, predicate[0])[1], (exp.Column, exp.Max, exp.Min))):
+                    yield (_fixed_signature(template, origin, term, as_of), lane_role if role == "overall" else role, False,
+                           tables, term.sql(dialect="sqlite"), card["name"], True)
     # 自定义 SQL 已明确给出实际取数口径，其 lineage 组件可能只是概念说明。
     if card.get("custom_sql") or snapshot:
         return
@@ -4362,6 +4494,15 @@ def _fixed_condition_covered(conditions, signature, outer, requested_dates):
                 and (actual_day > boundary or actual_day == boundary and (operator == ">=" or actual_op == ">"))):
             return True
     return False
+
+
+def _threshold_key(signature):
+    """按实体取最大值再比较下限，与逐行比较后取最大标记的命中范围一致。"""
+    if isinstance(signature, tuple) and len(signature) == 3 and (
+        extreme := re.fullmatch(r"(MAX|MIN)\((\w+\.\w+)\)", signature[1])
+    ) and signature[0] == {"MAX": ">", "MIN": "<"}[extreme[1]]:
+        return signature[0], extreme[2], signature[2]
+    return signature
 
 
 def _check_fixed_metric_conditions(checklist, analysis, result, as_of):
@@ -4425,17 +4566,33 @@ def _check_fixed_metric_conditions(checklist, analysis, result, as_of):
             source_positions = {position for position, _, _, tables in lanes if source in tables}
             position = next(iter(source_positions)) if len(source_positions) == 1 else positions[index]
             metric_lanes = [lane for lane in lanes if lane[0] == position]
-        for signature, role, outer, tables, label, origin in requirements:
-            relevant = [(conditions, sources) for _, lane_role, conditions, sources in metric_lanes
+        for signature, role, outer, tables, label, origin, in_aggregate in dict.fromkeys(
+            (*requirement[:3], frozenset(requirement[3]), *requirement[4:]) for requirement in requirements
+        ):
+            relevant = [(position, conditions, sources) for position, lane_role, conditions, sources in metric_lanes
                         if role in {"overall", lane_role}]
-            matching_source = [(conditions, sources) for conditions, sources in relevant if tables <= sources]
-            candidates = matching_source or relevant
-            if candidates and all(_fixed_condition_covered(conditions, signature, outer, requested_dates)
-                                  for conditions, _ in candidates):
-                continue
+            candidates = [lane for lane in relevant if tables <= lane[2]] or relevant
             component = f"（来自「{origin}」）" if origin != card["name"] else ""
-            result.add("V4", f"SQL 缺少标准指标「{card['name']}」的固定口径条件「{label}」{component}，"
-                       "请在对应取数范围补充该条件后重试。")
+            if not in_aggregate:
+                if candidates and all(_fixed_condition_covered(conditions, signature, outer, requested_dates)
+                                      for _, conditions, _ in candidates):
+                    continue
+                result.add("V4", f"SQL 缺少标准指标「{card['name']}」的固定口径条件「{label}」{component}，"
+                           "请在对应取数范围补充该条件后重试。")
+                continue
+            # 同时返回总量等其他列时，只要求其中一列按目录口径计算。同一列的各个分支都须满足。
+            by_position = {}
+            for position, conditions, _ in candidates:
+                by_position.setdefault(position, []).append({_threshold_key(key) for key, nullable in conditions.items()
+                                                             if not nullable})
+            expected = _threshold_key(signature)
+            if any(all(expected in keys for keys in branches) for branches in by_position.values()):
+                continue
+            written = sorted({f"{key[0]} {key[2]}" for branches in by_position.values() for keys in branches for key in keys
+                              if isinstance(key, tuple) and len(key) == 3 and key[1] == expected[1]
+                              and isinstance(key[2], str)}) if len(expected) == 3 else []
+            result.add("V4", f"SQL 没有按标准指标「{card['name']}」的固定口径条件「{label}」{component}计算"
+                       + (f"，当前写成「{'、'.join(written)}」" if written else "") + "，请在对应的分子、分母或聚合中改回该条件。")
 
 
 def _measure_refs(analysis, scope, expression, seen=frozenset()):
@@ -4558,10 +4715,8 @@ def _incomplete_terms(checklist, analysis, question, as_of):
         normalized = _text(term)
         if not normalized or _unfiltered_scope(term, catalog) or _is_query_framing(term, question):
             continue
-        if normalized == "有效" and any(
-            item.get("time_mode") == "as_of_snapshot" and (raw := _text(item.get("raw_text") or ""))
-            and raw + normalized in wording for item in checklist.get("time_conditions") or ()
-        ) and _validity_snapshot_terms(checklist, analysis, as_of):
+        if any(normalized in map(_text, (_validity_interval(analysis, table) or {}).get("active_terms") or ())
+               for table in sources) and _validity_snapshot_terms(checklist, analysis, as_of):
             continue
         pattern = re.escape(normalized)
         roles = []

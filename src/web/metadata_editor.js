@@ -36,6 +36,11 @@ window.MetadataEditor = (() => {
     ["source_aliases", "数据源别名", "list"], ["search_aliases", "检索别名", "list"],
     ["notes", "备注", "long"]
   ];
+  const validitySchema = [
+    ["valid_from", "生效字段", "nullable"], ["valid_to", "失效字段", "nullable"],
+    ["from_inclusive", "生效日当天计入", "boolean"], ["to_inclusive", "失效日当天计入", "boolean"],
+    ["open_end_null", "失效字段为空表示长期有效", "boolean"], ["active_terms", "表示有效状态的说法", "list"]
+  ];
   const cleaningSchema = [
     ["rule_id", "规则编号", "required"], ["table", "目标表", "required"], ["field", "目标字段", "required"],
     ["mode", "清洗类型", {expression: "SQL 表达式", enum_case_map: "标准码映射",
@@ -467,6 +472,8 @@ window.MetadataEditor = (() => {
       }));
       const base = controls(tableSchema, data, [], {default_time_field: timeChoices});
       const links = collection("字段关系", "新增字段关系", array(data.field_relationships), relationshipFields);
+      const periodFields = {valid_from: fieldOptions(selected), valid_to: fieldOptions(selected)};
+      const period = controls(validitySchema, data.validity_interval || {from_inclusive: true}, [], periodFields);
       const read = key => base.items.find(item => item.key === key).read();
       const feedback = el("div", {class: "stack"});
       const refreshConflicts = () => {
@@ -477,10 +484,17 @@ window.MetadataEditor = (() => {
       base.grid.addEventListener("input", refreshConflicts);
       refreshConflicts();
       const editor = fold("表级元数据与字段关系", el("div", {class: "stack"}, base.grid, feedback, links.view,
+        el("h4", {}, "记录有效期"),
+        el("p", {class: "muted"}, "适用于按版本或期间生效的表。核对“当前有效”类查询时按这里登记的边界判断。没有有效期的表留空。"),
+        period.grid,
         el("div", {class: "actions"},
           action("保存表信息", event => task(event.currentTarget, async () => {
             const patch = base.read(true);
             if (links.changed()) patch.field_relationships = links.read();
+            if (Object.keys(period.read(true)).length) {
+              const interval = period.read();
+              patch.validity_interval = interval.valid_from || interval.valid_to ? interval : null;
+            }
             if (Object.keys(patch).length) await save("tables/update", {table: selected, patch});
             else message("表信息没有待保存的修改");
           }), "primary"), impactButton("table", selected))), showTableEditor);
