@@ -333,6 +333,11 @@ def _literal_metrics(raw, metrics, catalog):
     return matches
 
 
+def _asks_quantity_not_rate(raw, question):
+    """比率指标的简称常与业务对象同名。原文要数量或金额、又没有比率字样时，不能用比率作答。"""
+    return bool(measure_kind(raw, question)) and not re.search(r"率|占比|比例|比重|比值", raw or "")
+
+
 def _metric_match(raw, question, hinted, matches, catalog):
     selected = hinted or (matches[0] if len(matches) == 1 else None)
     if selected is None:
@@ -342,7 +347,7 @@ def _metric_match(raw, question, hinted, matches, catalog):
         if not _term(raw, question) and len(_CLAUSE_BREAK.split(question.rstrip("。？！?!"))) == 1:
             clause = question
         remainder = _mask_spans(clause, _metric_name_spans(clause, [selected]))
-        if re.search(r"(?:多少|几)\s*[个笔人户条张件次期]", remainder):
+        if re.search(r"(?:多少|几)\s*[个笔人户条张件次期]", remainder) or _asks_quantity_not_rate(raw, question):
             return None, "unmapped"
     status = _canonical_match(selected, raw)
     if status == "inferred" and any(_meaning(raw) in group and any(
@@ -362,6 +367,8 @@ def _selection_conflict(raw, question, hinted, literal, metric_by_id, catalog, *
     located = bool(raw) and raw in question
     asked = measure_kind(raw, question)
     if measure_conflict(asked, unit_kind(hinted.get("unit"))) and _match_strength(hinted, raw) < 3:
+        return "measure", None
+    if hinted.get("answer_type") == "scalar_rate" and _asks_quantity_not_rate(raw, question):
         return "measure", None
     texts = (raw, question) if alone or not located else (raw,)
     if (hinted in literal or any(_match_strength(hinted, text) or _synonym_strength(hinted, text, catalog)

@@ -250,6 +250,20 @@ class Batch2ReviewFixTests(unittest.TestCase):
                 kept = self.route(f"2026年{raw}是多少？", metrics=[_metric(raw, key=key)])
                 self.assertEqual(kept["checklist"]["metrics"][0]["metric_id"], key if accepted else None)
 
+    def test_rate_metric_does_not_answer_amount_or_count(self):
+        for raw, expression in (("PTP 的承诺金额合计", "SUM(dwd_coll_ptp.promised_amount)"),
+                                ("PTP 答应还多少钱", "SUM(dwd_coll_ptp.promised_amount)")):
+            for key in (None, "coll_ptp_kept_rate"):
+                with self.subTest(原文=raw, 指标=key):
+                    routed = _route(f"2026 年 5 月{raw}？", self.catalog, metrics=[_metric(raw, key=key, expression=expression)])
+                    self.assertNotEqual(routed["route"], "direct_metric", routed)
+                    self.assertIsNone(routed["checklist"]["metrics"][0]["metric_id"])
+        for raw, key in (("PTP 履约率", "coll_ptp_kept_rate"), ("按金额算的 M1+ 逾期率", "risk_m1_amt_rate"),
+                         ("催回率（金额）", "coll_recovery_amt_rate")):
+            with self.subTest(原文=raw):
+                routed = self.route(f"2026 年上半年{raw}是多少？", metrics=[_metric(raw)])
+                self.assertEqual(routed["checklist"]["metrics"][0]["metric_id"], key)
+
     def test_literal_rival_metric_is_confirmed_by_the_user(self):
         question = "2026年放款本金是多少？"
         routed = _route(question, self.catalog, metrics=[_metric("放款本金", key="loan_net_arrival_amt")])
