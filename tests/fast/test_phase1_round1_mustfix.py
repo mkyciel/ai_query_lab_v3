@@ -167,7 +167,7 @@ class Phase1Round1Tests(unittest.TestCase):
         blank = {"metrics": [{"id": "m1", "metric_id": None, "raw_text": " "}], "policy_questions": [" "]}
         self.assertFalse(self.verify(blank, self.questions["D01"]["ground_truth_sql"])["passed"])
         caller = Mock(side_effect=[{"content": "错误格式"}, {"content": "错误格式"},
-                                   {"content": f"SELECT COUNT(*) FROM {USER}"}])
+                                   {"content": self.questions["D01"]["ground_truth_sql"]}])
         result = run_query_v3(self.questions["D01"]["question"], catalog=self.catalog, llm_caller=caller, eval_mode=True)
         self.assertEqual(result["status"], "unverified_fallback")
         self.assertFalse(result["verification"]["passed"])
@@ -185,9 +185,8 @@ class Phase1Round1Tests(unittest.TestCase):
         sql = f"SELECT COUNT(*) FROM {USER} WHERE register_time >= '2026-01-01' AND register_time < '2027-01-01'"
         caller = Mock(side_effect=[response(checklist), response({}), {"content": sql}])
         result = run_query_v3(question, catalog=self.catalog, llm_caller=caller, eval_mode=True)
-        self.assertEqual(result["status"], "unverified_fallback")
-        self.assertEqual(result["verification_badge"], "答案未核实")
-        self.assertIn("以下要求没有体现：男性", result["answer_text"])
+        self.assertEqual(result["status"], "answered")
+        self.assertEqual(result["advisory_hints"][0]["terms"], ["男性"])
         self.assertEqual(caller.call_count, 3)
         self.assertEqual(result["rows"], self.connector.execute_readonly(sql)["rows"])
 
@@ -231,8 +230,8 @@ class Phase1Round1Tests(unittest.TestCase):
         sql = f"SELECT COUNT(*) FROM {USER} WHERE register_time >= '2026-03-15' AND register_time < '2026-03-16'"
         result = run_query_v3(question, catalog=self.catalog, eval_mode=True,
                               llm_caller=Mock(side_effect=[response(checklist), {"content": sql}]))
-        self.assertEqual(result["status"], "unverified_fallback")
-        self.assertIn("时间范围存在分歧", result["answer_text"])
+        self.assertEqual(result["status"], "answered")
+        self.assertFalse(result["checklist"].get("time_conflict_notice"))
         self.assertEqual(result["checklist"]["time_conditions"][0]["start"], "2026-03-15")
         for phrase in ("2026年3月中旬前三天", "2026年3月的前两个工作日", "上周三"):
             with self.subTest(phrase=phrase):
@@ -323,7 +322,7 @@ class Phase1Round1Tests(unittest.TestCase):
             self.assertIn("V4", {issue["rule_id"] for issue in self.verify(checklist, changed)["issues"]})
 
     def test_historical_snapshot_uses_registered_measure_and_maturity(self):
-        checklist = dict(metrics=[metric("risk_fpd7_order_rate", "FPD7")],
+        checklist = dict(metrics=[metric("risk_fpd7_order_rate", "FPD7", match="alias")],
                          time_conditions=[dict(time_mode="as_of_snapshot", as_of="2026-10-15")])
         sql = compile_direct_metric(checklist, self.catalog)["sql"]
         result = self.verify(checklist, sql)

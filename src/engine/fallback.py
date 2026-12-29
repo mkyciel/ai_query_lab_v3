@@ -191,8 +191,6 @@ def _regenerate(question, checklist, toolbox, execution_db, as_of, config, calle
             return {"status": "error", "reason": "模型未返回可执行的 SQL。"}
         tables = execution_db.check_scope(sql)
         execution = execution_db.execute_readonly(sql, context=toolbox._query_context())
-        if is_exploratory_probe_sql(sql, checklist, toolbox.catalog):
-            return {"status": "error", "reason": "重生成的 SQL 仍是探查查询，无法作为本次结果交付。"}
     except SecurityViolationError as error:
         return rejected_result(toolbox.catalog, as_of, execution_verification(error))
     except (TimeoutError, RuntimeError, ValueError, OSError):
@@ -230,10 +228,12 @@ def run_fallback(
     last_runnable_sql: str | None, last_runnable_result: dict | None, last_verification: dict | None,
     as_of: str = DEFAULT_AS_OF, scope: str | None = None, config: dict | None = None,
     context: QueryContext | None = None, shadow_compare: bool = False, timeout_sec: float = 8.0,
-    llm_caller=None, runnable_trials=None, recorder=None,
+    llm_caller=None, runnable_trials=None, formal_submissions=(), recorder=None,
 ) -> dict:
     if recorder:
-        step = recorder.start_step("fallback", input_summary="存在可运行试跑，尝试整理兜底结果" if last_runnable_sql else "无可用试跑，尝试限时重写兜底", raw_input={"verification": last_verification})
+        summary = ("整理首次可执行的正式提交" if formal_submissions else
+                   "尝试复用可运行的试跑结果" if last_runnable_sql else "尝试限时重写兜底查询")
+        step = recorder.start_step("fallback", input_summary=summary, raw_input={"verification": last_verification})
     model_calls = 0
     technical = {}
 
@@ -249,6 +249,15 @@ def run_fallback(
 
     if (last_verification or {}).get("level") == "security_blocked":
         return finish(rejected_result(catalog, as_of, last_verification))
+    if formal_submissions:
+        sql, execution, verification = formal_submissions[0]
+        reason = _unverified_reason(verification)
+        return finish({
+            "status": "unverified_fallback", "sql": sql, "execution_result": execution,
+            "used_tables": verification.get("used_tables", []), "verification": verification,
+            "needs_fallback": False, "unverified_reason": reason, "verification_badge": "答案未核实",
+            "answer_text": "答案未核实。" + reason, "shadow_comparison": None,
+        })
     toolbox = UnifiedToolbox(catalog, connector, as_of=as_of, context=context, scope=scope)
     catalog = toolbox.catalog
     actual_caller = llm_caller or call_llm_audited

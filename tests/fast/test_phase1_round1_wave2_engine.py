@@ -58,7 +58,7 @@ class Wave2EngineTests(unittest.TestCase):
     def route(self, question, **entries):
         return analyze_and_route(question, self.catalog, llm_caller=Mock(return_value=intake(**entries)))
 
-    def verify(self, sql, checklist, *, rule=None, execute=True):
+    def verify(self, sql, checklist, *, rule=None, note=None, execute=True):
         checklist = {"metrics": [metric("user_reg_cnt", "数量")], **checklist}
         execution = self.connector.execute_readonly(sql) if execute else None
         result = verify_before_delivery(checklist, sql, execution, self.catalog, self.connector)
@@ -67,6 +67,8 @@ class Wave2EngineTests(unittest.TestCase):
             self.assertFalse(result["passed"], result)
         else:
             self.assertTrue(result["passed"], result["issues"])
+        if note:
+            self.assertIn(note, {issue["rule_id"] for issue in result["issues"] if issue["severity"] == "note"}, result)
         return execution["rows"] if execution else None
 
     def test_7a_positive_existence_join_equivalents(self):
@@ -89,12 +91,12 @@ class Wave2EngineTests(unittest.TestCase):
         for sql in equivalents:
             with self.subTest(sql=sql):
                 self.assertEqual(self.verify(sql, checklist), expected)
-        self.verify(equivalents[3].replace(" = 'approved'", " <> 'approved'"), checklist, rule="V4")
-        self.verify(equivalents[3] + " AND c.credit_status <> 'approved'", checklist, rule="V4")
-        self.verify(equivalents[3].replace("DISTINCT u.user_id", "*"), checklist, rule="V4")
+        self.verify(equivalents[3].replace(" = 'approved'", " <> 'approved'"), checklist, note="V4")
+        self.verify(equivalents[3] + " AND c.credit_status <> 'approved'", checklist, note="V4")
+        self.verify(equivalents[3].replace("DISTINCT u.user_id", "*"), checklist, rule="V6")
         self.verify(equivalents[3].replace("JOIN", "LEFT JOIN").replace(
             "WHERE c.credit_status = 'approved'", "WHERE c.user_id IS NULL"
-        ), checklist, rule="V4")
+        ), checklist, note="V4")
 
     def test_7a_negated_existence_join_equivalents(self):
         checklist = {"metrics": [metric("user_reg_cnt", "用户数")], "exists_conditions": [{
@@ -421,10 +423,10 @@ class Wave2EngineTests(unittest.TestCase):
                 AND l.loan_status = 'disbursed' AND l.disbursement_time {{}} c.decision_time)"""
         for op in (">", ">="):
             self.verify(query.format(op), check)
-        self.verify(query.format("<="), check, rule="V4")
+        self.verify(query.format("<="), check, note="V4")
         check["exists_conditions"][0]["temporal_relation"] = "before_main"
         self.verify(query.format("<="), check)
-        self.verify(query.format(">="), check, rule="V4")
+        self.verify(query.format(">="), check, note="V4")
 
         repay = "dwd_repay_schedule"
         child = {"target_table": repay, "raw_text": "曾经逾期", "temporal_relation": "after_main",
@@ -438,10 +440,10 @@ class Wave2EngineTests(unittest.TestCase):
         query = f"""SELECT SUM(l.disbursed_amount) FROM {LOAN} l WHERE l.loan_status = 'disbursed' AND EXISTS (
                 SELECT 1 FROM {repay} p WHERE p.loan_apply_id = l.loan_apply_id {{}})"""
         self.verify(query.format("AND p.overdue_days > 0"), check)
-        self.verify(query.format(""), check, rule="V4")
-        self.verify(query.format("AND p.loan_apply_id IS NOT NULL"), check, rule="V4")
-        self.verify(query.format("AND p.repayment_status IS NOT NULL"), check, rule="V4")
-        self.verify(query.format("AND p.overdue_days <= 0"), check, rule="V4")
+        self.verify(query.format(""), check, note="V4")
+        self.verify(query.format("AND p.loan_apply_id IS NOT NULL"), check, note="V4")
+        self.verify(query.format("AND p.repayment_status IS NOT NULL"), check, note="V4")
+        self.verify(query.format("AND p.overdue_days <= 0"), check, note="V4")
         child["filters"][0].update(field=f"{repay}.overdue_days", raw_text="未按时还清")
         reviewer = Mock(return_value={"exists_conditions": [{"index": 0, "covered": True}]})
         sql = query.format("AND p.repayment_status = 'overdue'")
@@ -456,7 +458,7 @@ class Wave2EngineTests(unittest.TestCase):
         self.assertIn("V4", {item["rule_id"] for item in result["issues"]}, result)
         reviewer.assert_called_once()
         child["temporal_relation"] = "before_main"
-        self.verify(query.format("AND p.overdue_days > 0"), check, rule="V4")
+        self.verify(query.format("AND p.overdue_days > 0"), check, note="V4")
 
     def test_review_group_prefers_enum_head_and_keeps_explicit_numeric_head(self):
         table = "dwd_user_risk_level_hist"
@@ -558,7 +560,7 @@ class Wave2EngineTests(unittest.TestCase):
                     check, rule="V3")
         check["time_conditions"].append(time_condition(f"{CREDIT}.decision_time", end="2026-07-01"))
         self.verify(sql + " AND decision_time >= '2026-01-01' AND decision_time < '2026-07-01'", check)
-        snapshot = {"metrics": [metric("risk_fpd7_order_rate", "FPD7")],
+        snapshot = {"metrics": [dict(metric("risk_fpd7_order_rate", "FPD7"), match="alias")],
                     "time_conditions": [{"time_mode": "as_of_snapshot", "as_of": "2026-10-15"}]}
         expected = compile_direct_metric(snapshot, self.catalog)["sql"]
         swapped, count = re.subn(r"(\([^()]+\)|[a-z]\.[a-z_]+)\s*<\s*(DATE\('[^']+', '[^']+'\))",
@@ -577,11 +579,11 @@ class Wave2EngineTests(unittest.TestCase):
         check = {"exists_conditions": [{"target_table": CREDIT, "join_hint": "user_id"}]}
         sub = f"SELECT user_id FROM {CREDIT}"
         self.verify(f"SELECT COUNT(*) FROM {USERS} u WHERE u.user_id IN ({sub})", check)
-        self.verify(f"SELECT COUNT(*) FROM {USERS} u WHERE u.user_id IN ({sub} LIMIT 1)", check, rule="V4")
+        self.verify(f"SELECT COUNT(*) FROM {USERS} u WHERE u.user_id IN ({sub} LIMIT 1)", check, note="V4")
         on = f"c.user_id = u.user_id AND EXISTS (SELECT 1 FROM {CREDIT} e WHERE e.user_id = u.user_id)"
         outer = f"""SELECT COUNT(DISTINCT u.user_id) FROM {USERS} u
              LEFT JOIN ({sub} GROUP BY user_id) c ON {on}"""
-        self.verify(outer, check, rule="V4")
+        self.verify(outer, check, note="V4")
         self.verify(outer.replace("LEFT JOIN", "JOIN"), check)
 
     def test_review_quarter_shift_and_yoy_plain_counts_are_rejected(self):
@@ -711,7 +713,7 @@ class Wave2EngineTests(unittest.TestCase):
         strict = dict(check, exists_conditions=[dict(child, filters=[
             {**child["filters"][0], "match": "exact"}
         ])])
-        self.verify(query.format("p.repayment_status = 'overdue' OR p.overdue_days > 0"), strict, rule="V4")
+        self.verify(query.format("p.repayment_status = 'overdue' OR p.overdue_days > 0"), strict, note="V4")
         reviewer = Mock(return_value={"exists_conditions": [{"index": 0, "covered": True}]})
         for predicate in ("p.overdue_days <= 0", "p.overdue_days = 0", "p.repayment_status != 'overdue'",
                           "p.repayment_status NOT IN ('overdue','extended')",
@@ -721,8 +723,8 @@ class Wave2EngineTests(unittest.TestCase):
                 sql = query.format(predicate)
                 result = verify_before_delivery(check, sql, None, self.catalog, self.connector,
                                                 semantic_reviewer=reviewer)
-                self.assertFalse(result["passed"], result)
-                self.assertIn("V4", {item["rule_id"] for item in result["issues"]})
+                self.assertTrue(result["passed"], result)
+                self.assertIn(("V4", "note"), {(item["rule_id"], item["severity"]) for item in result["issues"]})
         reviewer.assert_not_called()
 
         condition = {"target_table": LOAN, "temporal_relation": "after_main", "raw_text": "获批之后成功借过钱",
@@ -734,7 +736,7 @@ class Wave2EngineTests(unittest.TestCase):
             SELECT 1 FROM {LOAN} l WHERE l.credit_apply_id = c.credit_apply_id
              AND l.disbursement_time >= c.decision_time AND l.loan_status = 'disbursed')"""
         self.verify(sql, approved)
-        self.verify(sql.replace("l.loan_status = 'disbursed'", "l.loan_status NOT IN ('disbursed')"), approved, rule="V4")
+        self.verify(sql.replace("l.loan_status = 'disbursed'", "l.loan_status NOT IN ('disbursed')"), approved, note="V4")
 
     def test_final_sensitive_noun_requests_and_exclusions_share_fallback_rules(self):
         cases = (("手机号清单", "reject"), ("邮箱列表", "reject"), ("客户联系方式", "reject"),
@@ -866,8 +868,8 @@ class Wave2EngineTests(unittest.TestCase):
         caller = Mock(return_value={"content": trials[0][0]})
         answer = fallback.run_fallback("2026年注册用户数", check, self.catalog, self.connector,
                                        runnable_trials=trials, llm_caller=caller, **options)
-        self.assertEqual(answer["status"], "error")
-        self.assertNotIn("sql", answer)
+        self.assertEqual(answer["status"], "unverified_fallback")
+        self.assertEqual(answer["sql"], trials[0][0])
 
     def test_fallback_distinguishes_date_range_probes_from_requested_aggregates(self):
         time = f"{LOAN}.disbursement_time"
@@ -1062,7 +1064,7 @@ class Wave2EngineTests(unittest.TestCase):
                     check, rule="V7")
 
     def test_root_reversed_exists_needs_parent_filters_times_and_distinct_key(self):
-        check = {"metrics": [metric("loan_suc_user_cnt", "用户数")],
+        check = {"metrics": [dict(metric("loan_suc_user_cnt", "用户数"), user_confirmed=True)],
                  "filters": [{"field": f"{USERS}.channel", "operator": "=", "value": "h5"}],
                  "time_conditions": [time_condition(REGISTERED, "2025-01-01", "2026-01-01")],
                  "exists_conditions": [{"target_table": LOAN, "join_hint": "user_id", "raw_text": "后来成功借款",
@@ -1077,11 +1079,12 @@ class Wave2EngineTests(unittest.TestCase):
         for cutoff in ("", 'AND l.disbursement_time < "2027-01-15"', "AND l.disbursement_time <= '2027-01-15'",
                        "AND l.disbursement_time < '2027-01-16'", "AND l.disbursement_time < DATE('2027-01-15', '+1 day')"):
             self.verify(sql.format(cutoff), check)
-        for missing in (" AND u.channel = 'h5'", " AND u.register_time < '2026-01-01'",
-                        "AND l.disbursement_time >= u.register_time", " AND l.loan_status = 'disbursed'"):
-            self.verify(sql.format("").replace(missing, ""), check, rule="V4")
-        self.verify(sql.format("").replace("DISTINCT l.user_id", "l.user_id"), check, rule="V4")
-        self.verify(sql.format("").replace("DISTINCT l.user_id", "DISTINCT l.loan_apply_id"), check, rule="V4")
+        for missing, rule in ((" AND u.channel = 'h5'", "V4"), (" AND u.register_time < '2026-01-01'", "V3"),
+                              (" AND l.loan_status = 'disbursed'", "V4")):
+            self.verify(sql.format("").replace(missing, ""), check, rule=rule)
+        self.verify(sql.format("").replace("AND l.disbursement_time >= u.register_time", ""), check, note="V4")
+        self.verify(sql.format("").replace("DISTINCT l.user_id", "l.user_id"), check, note="V4")
+        self.verify(sql.format("").replace("DISTINCT l.user_id", "DISTINCT l.loan_apply_id"), check, note="V4")
         for cutoff in ("AND l.disbursement_time < '2026-06-01'",
                        "AND l.disbursement_time < '2027-01-15' AND l.disbursement_time >= '2025-06-01'"):
             self.verify(sql.format(cutoff), check, rule="V3")

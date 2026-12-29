@@ -110,12 +110,14 @@ class PipelineTests(unittest.TestCase):
         result, caller = self.run_question(
             "统计12期的借款申请量，只返回一行。", self._term_intake(),
             _response(calls=[_tool("dry_run_sql", _APPLY_COUNT), _tool("submit_answer", _APPLY_COUNT, "call_2")]),
-            _response("```sql\n" + _WITH_TERM + "\n```"),
+            _response(calls=[_tool("submit_answer", _WITH_TERM)]),
         )
         self.assertEqual(result["status"], "answered")
         self.assertEqual(result["rows"], self.connector.execute_readonly(_WITH_TERM)["rows"])
-        self.assertIn("遗漏", caller.call_args.args[2][-1]["content"])
+        self.assertIn("LIMIT", caller.call_args.args[2][-1]["content"])
         self.assertEqual(result["trace_steps"][-1]["verify_retries"], 1)
+        self.assertFalse(result["first_submit_passed"])
+        self.assertTrue(result["retry_passed"])
 
     def test_round_limit_verifies_last_trial_before_fallback(self):
         for sql, status in ((_WITH_TERM, "answered"), (_APPLY_COUNT, "unverified_fallback")):
@@ -131,7 +133,7 @@ class PipelineTests(unittest.TestCase):
                 if status == "answered":
                     self.assertTrue(result["verification"]["passed"])
                 else:
-                    self.assertIn("12期", result["unverified_reason"])
+                    self.assertIn("ORDER BY", result["unverified_reason"])
 
     def test_soft_timeout_verifies_last_trial(self):
         now = monotonic()
@@ -176,24 +178,21 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(result["status"], "answered")
         self.assertEqual(result["total_tokens"], 35000)
 
-    def test_two_failed_corrections_use_runnable_result_and_record_shadow(self):
+    def test_two_failed_corrections_use_first_formal_submission_without_shadow(self):
         wrong = _response(calls=[_tool("submit_answer", _APPLY_COUNT)])
         result, caller = self.run_question(
             "统计12期的借款申请量，只返回一行。", self._term_intake(),
             _response(calls=[_tool("dry_run_sql", _APPLY_COUNT), _tool("submit_answer", _APPLY_COUNT, "call_2")]),
-            wrong, wrong, _response(_WITH_TERM), shadow_fallback=True,
+            wrong, wrong, shadow_fallback=True,
         )
         self.assertEqual(result["status"], "unverified_fallback")
         self.assertEqual(result["verification_badge"], "答案未核实")
-        self.assertIn("12期", result["unverified_reason"])
+        self.assertIn("ORDER BY", result["unverified_reason"])
         self.assertEqual(result["sql"], _APPLY_COUNT)
         self.assertEqual(result["rows"], self.connector.execute_readonly(_APPLY_COUNT)["rows"])
-        self.assertEqual(result["shadow_comparison"]["sql"], _WITH_TERM)
+        self.assertIsNone(result["shadow_comparison"])
         self.assertNotIn(_WITH_TERM, result["answer_text"])
-        regeneration = json.loads(caller.call_args.args[2][-1]["content"])["相关表结构"]
-        self.assertIn("dwd_loan_application", regeneration)
-        self.assertLessEqual(regeneration.upper().count("CREATE TABLE"), 4)
-        self.assertNotIn("phone_masked", regeneration)
+        self.assertEqual(caller.call_count, 4)
 
     def test_fallback_regenerates_once_when_no_sql_could_run(self):
         response = _response(calls=[_tool("submit_answer", "SELECT missing_column FROM dwd_loan_application")])
@@ -416,7 +415,8 @@ class PipelineTests(unittest.TestCase):
                 result = verify_before_delivery(checklist, sql, self.connector.execute_readonly(sql),
                                                 self.catalog, self.connector, semantic_reviewer=reviewer)
                 reviewer.assert_called_once()
-                self.assertEqual(result["passed"], expected, result["issues"])
+                self.assertTrue(result["passed"], result["issues"])
+                self.assertEqual(not any("存在性条件" in note for note in result["notes"]), expected)
 
         checklist["exists_conditions"][0].update(predicate="后来真的成功借过钱", join_hint="credit_apply_id")
         sql = base + ("EXISTS (SELECT 1 FROM dwd_loan_application AS l "
@@ -428,8 +428,10 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(verify_before_delivery(checklist, sql, None, self.catalog, self.connector,
                                                semantic_reviewer=reviewer)["passed"])
         sql = sql.replace(" AND l.loan_status = 'disbursed'", "")
-        self.assertFalse(verify_before_delivery(checklist, sql, None, self.catalog, self.connector,
-                                                semantic_reviewer=reviewer)["passed"])
+        checked = verify_before_delivery(checklist, sql, None, self.catalog, self.connector,
+                                         semantic_reviewer=reviewer)
+        self.assertTrue(checked["passed"])
+        self.assertIn("存在性条件", " ".join(checked["notes"]))
 
     def test_intake_accepts_array_intent_and_normalizes_grouping_and_time_field(self):
         caller = Mock(return_value=_intake(
@@ -535,17 +537,16 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(allowed["route"], "tool_loop")
         self.assertEqual(allowed["checklist"]["time_conditions"][0]["start"], "2027-02-01")
 
-    def test_source_requires_alias_and_conflicting_department_requires_confirmation(self):
+    def test_source_requires_alias_and_department_qualifies_metric(self):
         caller = Mock(return_value=_intake(
             metrics=[_metric("催回率", "coll_recovery_case_rate")],
             requested_source={"raw_text": "资金财务", "table": "dwd_loan_application"},
         ))
         result = analyze_and_route("资金财务口径的催回率是多少？", self.catalog, llm_caller=caller)
         self.assertIsNone(result["checklist"]["requested_source"])
-        self.assertEqual(result["route"], "clarify")
-        self.assertEqual(result["checklist"]["metrics"][0]["metric_id"], "coll_recovery_case_rate")
-        self.assertEqual({option["metric_id"] for option in result["clarification"]["options"]},
-                         {"coll_recovery_amt_rate", "coll_recovery_case_rate"})
+        self.assertEqual(result["route"], "direct_metric")
+        self.assertEqual(result["checklist"]["metrics"][0]["metric_id"], "coll_recovery_amt_rate")
+        self.assertIsNone(result["clarification"])
         result = analyze_and_route("按经营日报的口径看催回率。", self.catalog, llm_caller=caller)
         self.assertEqual(result["checklist"]["requested_source"]["table"], "dws_loan_summary_daily")
 

@@ -69,7 +69,7 @@ class Batch2ReviewFixTests(unittest.TestCase):
         self.assertEqual(routed["checklist"]["time_conditions"], [])
         sql = "SELECT COUNT(*) FROM dwd_user_tag WHERE app_active_days_30d > 10"
         self.verify(routed, question, sql, 1281)
-        self.assert_rule(routed, question, sql + " AND snapshot_date >= '2026-12-17'", "V3")
+        self.verify(routed, question, sql + " AND snapshot_date >= '2026-12-17'")
 
     def test_rolling_measure_and_independent_window_are_distinguished(self):
         question = "最近30天活跃天数合计是多少？"

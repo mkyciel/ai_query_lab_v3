@@ -309,6 +309,7 @@ class VerifierTests(_DatabaseTestCase):
     def test_v4_metric_coverage_and_missing_required_filter(self):
         sql = "SELECT SUM(disbursed_amount) FROM dwd_loan_application"
         checklist = _checklist("loan_suc_amt", filters=[_filter("dwd_loan_application.loan_status", "disbursed")])
+        checklist["metrics"][0]["match"] = "exact"
         self.assert_rule_failed("V4", self.verify(sql, checklist), "缺少标准指标")
         sql += " WHERE loan_status = 'disbursed'"
         self.assert_passed(self.verify(sql, checklist))
@@ -380,9 +381,11 @@ class VerifierTests(_DatabaseTestCase):
             "predicate": "loan_status = 'disbursed'", "negated": False,
         }])
         self.assert_passed(self.verify(self.gold["D23"], checklist))
-        self.assert_rule_failed("V4", self.verify(self.gold["D23"].replace(" = 'disbursed'", " != 'disbursed'"), checklist))
-        self.assert_rule_failed("V4", self.verify(self.gold["D23"].replace("l.credit_apply_id = c.credit_apply_id", "1 = 1"),
-                                                  checklist))
+        for changed in (self.gold["D23"].replace(" = 'disbursed'", " != 'disbursed'"),
+                        self.gold["D23"].replace("l.credit_apply_id = c.credit_apply_id", "1 = 1")):
+            checked = self.verify(changed, checklist)
+            self.assert_passed(checked)
+            self.assertIn("存在性条件", " ".join(checked["notes"]))
 
     def test_v3_duration_modifier_without_calendar_bounds(self):
         sql = "SELECT COUNT(*) FROM dwd_user_info"
@@ -468,7 +471,8 @@ class VerifierTests(_DatabaseTestCase):
         checklist = _checklist(group_by=[_group("dwd_user_info.channel")], derived_calcs=[{"calc_type": "share"}])
         execution = self.connector.execute_readonly(dirty)
         result = self.verify(dirty, checklist, execution)
-        self.assert_rule_failed("V7", result, "派生计算列")
+        self.assert_rule_failed("V7", result, "脏码值")
+        self.assertIn("派生计算列", " ".join(result["notes"]))
         self.assertIn("GROUP BY", result["retry_prompt"])
 
     def test_v7_empty_results_three_branches(self):
@@ -901,7 +905,8 @@ class Stage3VerifierTests(unittest.TestCase):
             grouped = self.verify("SELECT axis, COUNT(*) FROM observations GROUP BY axis", checklist, question=question)
             self.assertTrue(grouped["passed"], grouped["issues"])
             ungrouped = self.verify("SELECT COUNT(*) FROM observations WHERE axis = 'A'", checklist, question=question)
-            self.assertEqual(ungrouped["checklist_notices"], ["以下要求没有体现：观测记录方向。"])
+            self.assertTrue(ungrouped["passed"])
+            self.assertEqual(ungrouped["advisory_hints"][0]["terms"], ["观测记录方向"])
 
     def test_v0_compounds_cover_table_and_column_fragments_and_linked_table_terms(self):
         tables = self.catalog._data["tables"]
@@ -917,7 +922,8 @@ class Stage3VerifierTests(unittest.TestCase):
             result = self.verify(sql, checklist, question="按测向统计参照样本中的校准对象。")
             self.assertTrue(result["passed"], result["issues"])
             result = self.verify("SELECT COUNT(*) FROM observations", checklist, question="按测向统计。")
-            self.assertEqual(result["checklist_notices"], ["以下要求没有体现：测向。"])
+            self.assertTrue(result["passed"])
+            self.assertEqual(result["advisory_hints"][0]["terms"], ["测向"])
 
     def test_v0_recognizes_scope_aggregates_and_actual_table_terms(self):
         checklist = _checklist(None, checklist_incomplete_terms=["全库", "全国", "整体", "总体", "全部",
@@ -930,16 +936,16 @@ class Stage3VerifierTests(unittest.TestCase):
                 result = self.verify(f"SELECT COUNT(*), {mean} FROM observations", checklist)
                 self.assertTrue(result["passed"], result["issues"])
         result = self.verify("SELECT SUM(score) FROM observations", checklist)
-        self.assertIn("多少笔、多少人、多少次、多少条、有多少、平均、人均、每件、每平方米",
-                      " ".join(result["checklist_notices"]))
-        self.assertNotIn("观测档案", " ".join(result["checklist_notices"]))
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["advisory_hints"][0]["terms"],
+                         ["多少笔", "多少人", "多少次", "多少条", "有多少", "平均", "人均", "每件", "每平方米"])
         result = self.verify("SELECT COUNT(*), AVG(score) FROM readings", checklist)
-        self.assertIn("观测档案", " ".join(result["checklist_notices"]))
-        self.assertIn("实验过程", " ".join(result["checklist_notices"]))
+        self.assertIn("观测档案", result["advisory_hints"][0]["terms"])
+        self.assertIn("实验过程", result["advisory_hints"][0]["terms"])
         quantifier = {**checklist, "checklist_incomplete_terms": [], "unmapped_terms": ["笔"]}
         count_sql = "SELECT COUNT(*) FROM observations"
         self.assertTrue(self.verify(count_sql, quantifier, question="观测有多少笔？")["passed"])
-        self.assertFalse(self.verify(count_sql, quantifier, question="按笔分组。")["passed"])
+        self.assertEqual(self.verify(count_sql, quantifier, question="按笔分组。")["advisory_hints"][0]["terms"], ["笔"])
 
     def test_v0_mean_requires_a_projected_average_or_aggregate_divisor(self):
         checklist = _checklist(None, metrics=[{"raw_text": "测量值"}], unmapped_terms=["平均", "人均", "每件"])

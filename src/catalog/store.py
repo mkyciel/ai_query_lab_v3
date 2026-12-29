@@ -574,10 +574,18 @@ class CatalogStore:
         return result
 
     def get_unique_keys(self, table_name):
-        if self._unique_keys is None:
-            reader = getattr(self.db_connector, "get_unique_keys", dict)
-            self._unique_keys = reader()
-        return self._unique_keys.get(table_name, [])
+        self.reload_if_changed()
+        with self._lock:
+            if self._unique_keys is None:
+                reader = getattr(self.db_connector, "get_unique_keys", dict)
+                self._unique_keys = reader()
+            name = table_name.casefold()
+            keys = list(self._unique_keys.get(name, ()))
+            table = self._data["entities"]["tables"].get(name, {})
+            primary = frozenset(column.casefold() for column in table.get("primary_key") or ())
+            if primary and not table.get("validity_interval") and primary not in keys:
+                keys.append(primary)
+            return keys
 
     def get_scope_tables(self, scope=None):
         self.reload_if_changed()
@@ -697,7 +705,8 @@ class CatalogStore:
         return {name for name, aliases in self._data["explicit_sources"].items()
                 if not any(_has_term(alias, normalized) for alias in aliases)}
 
-    def search(self, query, types=("table", "field", "metric", "enum"), top_k=8, scope=None):
+    def search(self, query, types=("table", "field", "metric", "enum"), top_k=8, scope=None, *,
+               prefer_metric_tables=False):
         """融合名称、别名、同义词与中文二元组、三元组检索目录。"""
         with self._lock:
             allowed = set(self.get_scope_tables(scope))
@@ -713,6 +722,7 @@ class CatalogStore:
             table for _, _, _, tables in data["search_rows"].get("metric", ()) if tables <= allowed for table in tables
         }
         features = _index_features(*query[:2])
+        metric_tables = set()
         if len(query[0]) == 1:
             features.add(query[0])
         for term in terms:
@@ -731,13 +741,18 @@ class CatalogStore:
                     continue
                 score = scoring.score(names, body)
                 if score > 0:
-                    preferred = kind in {"table", "field"} and entry["table"] in governed
-                    yield tables.isdisjoint(penalized), round(score, 4), preferred, -index, entry
+                    table = entry.get("table") if kind in {"table", "field"} else None
+                    yield tables.isdisjoint(penalized), round(score, 4), table in metric_tables, table in governed, -index, entry
 
+        if prefer_metric_tables and "metric" in types:
+            types = ("metric", *(kind for kind in types if kind != "metric"))
         for kind in types:
             if kind + "s" in results:
-                ranked = nlargest(max(0, top_k), rankable(kind), key=lambda item: item[:4])
-                results[kind + "s"] = [dict(deepcopy(entry), score=score) for _, score, _, _, entry in ranked]
+                ranked = nlargest(max(0, top_k), rankable(kind), key=lambda item: item[:-1])
+                results[kind + "s"] = [dict(deepcopy(entry), score=score) for _, score, _, _, _, entry in ranked]
+                if prefer_metric_tables and kind == "metric":
+                    metric_tables.update(table for metric in results["metrics"][:3]
+                                         for table in _metric_tables(metric, include_source=True))
         return results
 
     def find_join_paths(self, tables, max_hops=3, scope=None, *, safe_only=False):

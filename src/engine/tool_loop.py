@@ -255,13 +255,14 @@ def _initial_messages(question, checklist, as_of, catalog=None, *, verified_qa_r
         {"role": "system", "content": (
             "你负责按查询清单完成取数。先查目录，再根据范围内的真实表和字段生成 SQLite SQL。"
             + SQL_GUIDANCE
-            + "当查询清单已给出明确的 metric_id 且未指定其他数据来源时，优先调用 get_metric_detail 并基于该指标已登记的主表与关联表取数，"
+            + "查询清单中标为 inferred、unmapped 的推测项及未映射词只作入口参考。查表后以原问句和真实表结构为准，自主编写准确的 SQL。"
+            "当查询清单已明确匹配标准指标且未指定其他数据来源时，优先调用 get_metric_detail 并基于该指标已登记的主表与关联表取数，"
             "不要绕开标准指标主表改查未登记的汇总表或日报表。"
             "相互独立的工具调用可在同一轮并行发起，例如同时为两张表分别调用 get_table_detail，并调用 find_join_paths。"
             "快照条件（截至观测日/现在）表示取观测日当前全量存量状态，不需要对业务日期列加日期范围过滤。"
             "历史快照必须遵循指标卡配置，仍需保留清单中另行提出的日期区间。"
             "SQL 直接使用目录中查到的真实枚举码值，禁止猜测英文状态码。"
-            "对于跨表存在性条件中标注 needs_schema_verification 或仅给业务原文的筛选，请务必先查看目标表全部字段的完整业务说明"
+            "对于跨表存在性条件中标注 needs_schema_verification 或仅给业务原文的筛选，请先查目标表中与原文相关的字段及业务说明"
             "（特别是快照状态字段与历史累计/天数字段的区别），按业务原意自主选择最准确的字段与条件。"
             "表详情没有给出所需枚举取值时，先调用 lookup_field_values 核实。"
             "拿齐表结构、关联与枚举后，直接编写满足查询要求的完整 SQL，"
@@ -305,8 +306,10 @@ def run_tool_loop(
     ])
     parameter_schemas = {tool["function"]["name"]: tool["function"]["parameters"] for tool in schemas}
     last_verification = None
-    verified_trial = None
     runnable_trials = []
+    formal_submissions = []
+    formal_attempts = 0
+    first_submit_passed = retry_passed = False
     main_steps = retries = 0
     tool_calls_total = tool_calls_valid = 0
     reviewing = semantic_review_used = submitted = reminded = False
@@ -356,13 +359,6 @@ def run_tool_loop(
                                           used_fields=verification.get("used_fields", []))
             required.add("V2", f"SQL 未使用指定的数据来源「{source}」，请按该来源重写查询。")
             verification = required.finish()
-        if (verification["passed"] or verification["level"] == "unverified") and is_exploratory_probe_sql(
-            sql, verify_checklist, catalog,
-        ):
-            probe = VerificationResult(used_tables=verification.get("used_tables", []),
-                                       used_fields=verification.get("used_fields", []))
-            probe.add("V7", "当前 SQL 是探查查询，请提交符合查询清单的完整业务 SQL。")
-            verification = probe.finish()
         return verification
 
     def finish_submission(sql, execution, verification, explanation="", policy_citations=()):
@@ -377,14 +373,17 @@ def run_tool_loop(
                                      "no_data" if verification.get("is_empty_no_data") else "answered"),
                           "sql": sql, "execution_result": execution, "verification": verification,
                           "answer_text": explanation if not unverified else "",
-                          "unverified_reason": (" ".join(verification.get("checklist_notices") or ()) or None)
+                          "unverified_reason": (" ".join(issue["message_for_user"] for issue in verification["issues"]
+                                                         if issue["severity"] == "unverified") or None)
                           if unverified else None,
                           "policy_citations": [item for item in policy_citations if item in doc_ids],
                           "needs_fallback": False}
 
-    def submit(*, sql, explanation="", policy_citations=()):
-        nonlocal verified_trial, submitted, verify_step
+    def submit(*, sql, explanation="", policy_citations=(), formal=True):
+        nonlocal submitted, verify_step, formal_attempts, first_submit_passed, retry_passed
         submitted = True
+        if formal:
+            formal_attempts += 1
         execution = None
         if recorder:
             recorder.link(recorder.last_seq(), "submit")
@@ -409,9 +408,12 @@ def run_tool_loop(
                                      checks=flow_verification_checks(verification), raw_output=verification)
                 if verification["level"] == "security_blocked":
                     recorder.link(verify_step, "present", rejected=True)
-            if verification["level"] != "security_blocked":
-                runnable_trials.append((sql, execution))
-                verified_trial = (sql, execution, verification)
+            if formal and execution.get("ok") and verification["level"] != "security_blocked":
+                formal_submissions.append((sql, execution, verification))
+                if formal_attempts == 1:
+                    first_submit_passed = verification["passed"]
+            if formal_attempts and verification["passed"] and not first_submit_passed:
+                retry_passed = True
         finish_submission(sql, execution, verification, explanation, policy_citations)
         return {"ok": submission is not None and submission["status"] != "rejected",
                 "level": verification["level"], "retry_prompt": verification["retry_prompt"]}
@@ -481,25 +483,21 @@ def run_tool_loop(
             assistant["reasoning_content"] = reasoning
         messages.append(assistant)
         submitted_this_turn = False
-        final_call = next((call for call in calls if call["function"]["name"] == "submit_answer" and
-                           _unexecuted_call_is_valid(call["function"], parameter_schemas)), None)
-        probes = [call for call in calls if call is not final_call]
-        ordered = [*probes, *([final_call] if final_call else [])]
+        probes = [call for call in calls if call["function"]["name"] != "submit_answer"]
+        ordered = [*probes, *(call for call in calls if call["function"]["name"] == "submit_answer")]
         tool_step, offset = None, len(toolbox.tool_trace)
         if probes and recorder:
             probe_names = "、".join(dict.fromkeys(call["function"]["name"] for call in probes))
             recorder.finish_step(decision_step, exit_edge="decide_to_tool", output_summary=f"决定调用工具：{probe_names}")
             tool_step = recorder.start_step("tool", input_summary=f"执行 {len(probes)} 个工具：{probe_names}")
         for index, call in enumerate(ordered, 1):
-            if call is final_call and tool_step is not None:
-                recorder.finish_step(tool_step, output_summary="本轮工具执行完毕", raw_output=toolbox.tool_trace[offset:])
-                tool_step = None
             function = call["function"]
             name = function["name"]
+            if name == "submit_answer" and tool_step is not None:
+                recorder.finish_step(tool_step, output_summary="本轮工具执行完毕", raw_output=toolbox.tool_trace[offset:])
+                tool_step = None
             previous_verification = last_verification
-            toolbox.verifier_callback = submit if call is final_call else None
             tool_result, valid = toolbox.execute_tool_call(name, function["arguments"])
-            toolbox.verifier_callback = submit
             tool_calls_valid += int(valid)
             if (name == "submit_answer" and submission is not None and last_verification is not previous_verification
                     and tool_result.get("table_choice_reason")):
@@ -515,15 +513,13 @@ def run_tool_loop(
                 break
             if name == "submit_answer" and valid and last_verification is not previous_verification:
                 submitted_this_turn = True
-            if name in {"dry_run_sql", "submit_answer"} and tool_result["ok"] and (
-                name == "dry_run_sql" or last_verification is previous_verification
-            ):
+            if name == "dry_run_sql" and tool_result["ok"]:
                 sql = toolbox.tool_trace[-1]["arguments"]["sql"]
                 execution = execution_db.last_execution
                 if execution:
                     sampled = {**execution, "_trial_sample": True} if execution.get("truncated") else execution
                     runnable_trials.append((sql, sampled))
-            if monotonic() >= budget.deadline:
+            if submission is not None or monotonic() >= budget.deadline:
                 break
         else:
             index = len(ordered)
@@ -532,7 +528,7 @@ def run_tool_loop(
         tool_calls_valid += sum(_unexecuted_call_is_valid(call["function"], parameter_schemas)
                                 for call in ordered[index:])
         if not calls and (sql := extract_sql(content)):
-            submit(sql=sql)
+            submit(sql=sql, formal=False)
             submitted_this_turn = True
         if submission is not None:
             break
@@ -545,11 +541,10 @@ def run_tool_loop(
             messages.append({"role": "user", "content": "请使用目录工具并提交一条试跑成功的只读 SQL。"})
 
     runnable_sql, runnable_result = runnable_trials[-1] if runnable_trials else (None, None)
-    if submission is None and runnable_sql and not is_exploratory_probe_sql(runnable_sql, verify_checklist, catalog):
+    if (submission is None and not formal_submissions and runnable_sql
+            and not is_exploratory_probe_sql(runnable_sql, verify_checklist, catalog)):
         verification = None
-        if verified_trial and verified_trial[0] == runnable_sql:
-            _, runnable_result, verification = verified_trial
-        if verification is None and runnable_result.get("_trial_sample"):
+        if runnable_result.get("_trial_sample"):
             # 收口查询仍受数据库行数、超时和访问范围限制。
             final_db = ReadonlyExecution(connector, catalog)
             try:
@@ -577,6 +572,7 @@ def run_tool_loop(
         "last_runnable_sql": runnable_sql,
         "last_runnable_result": runnable_result,
         "runnable_trials": runnable_trials,
+        "formal_submissions": formal_submissions, "first_submit_passed": first_submit_passed, "retry_passed": retry_passed,
         "last_verification": last_verification, "tool_trace": toolbox.tool_trace,
         "llm_calls": budget.call_count, "total_tokens": budget.tokens, "verify_retries": retries,
         "tool_calls_total": tool_calls_total, "tool_calls_valid": tool_calls_valid,

@@ -818,7 +818,8 @@ class AttributionAndDeliveryRegressionTests(unittest.TestCase):
                   "AND disbursement_time < '2027-01-01'")
         sql = f"SELECT COUNT(channel) {source}"
         result = self.verify(sql, checklist)
-        self.assertIn(("V0", "unverified"), {(item["rule_id"], item["severity"]) for item in result["issues"]})
+        self.assertIn(("V0", "note"), {(item["rule_id"], item["severity"]) for item in result["issues"]})
+        self.assertEqual(result["advisory_hints"][0]["terms"], ["渠道"])
         verified = self.verify(f"SELECT channel, COUNT(*) {source} GROUP BY channel", checklist)
         self.assertNotIn("V0", {item["rule_id"] for item in verified["issues"]})
 

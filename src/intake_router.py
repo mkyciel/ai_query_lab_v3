@@ -12,7 +12,8 @@ from sqlglot.errors import SqlglotError
 
 if __package__ == "src":
     from .catalog.store import (
-        CatalogStore, _COUNT_UNITS, _grams, _has_term, _metric_tables, _text, measure_conflict, measure_kind, unit_kind,
+        CatalogStore, _COUNT_UNITS, _grams, _has_term, _metric_tables, _text, measure_conflict, measure_kind,
+        shared_alias_conflict_groups, unit_kind,
     )
     from .llm_audit import call_llm_audited
     from .model_config import parse_json
@@ -24,7 +25,8 @@ if __package__ == "src":
     from .time_resolver import _event_window, _rolling_period, extract_time_coverage
 else:
     from catalog.store import (
-        CatalogStore, _COUNT_UNITS, _grams, _has_term, _metric_tables, _text, measure_conflict, measure_kind, unit_kind,
+        CatalogStore, _COUNT_UNITS, _grams, _has_term, _metric_tables, _text, measure_conflict, measure_kind,
+        shared_alias_conflict_groups, unit_kind,
     )
     from llm_audit import call_llm_audited
     from model_config import parse_json
@@ -235,27 +237,24 @@ def _source(question, catalog, scope):
 
 
 def _candidate_digest(question, catalog, scope, guard):
-    found = catalog.search(question, types=("metric", "table", "field", "enum"), top_k=10, scope=scope)
-    metric_tables = {table for metric in found["metrics"][:3]
-                     for table in (*(metric.get("primary_tables") or ()), metric.get("source_table")) if table}
-    penalized = catalog.implicit_source_penalties(question)
-    for section in ("tables", "fields"):
-        found[section].sort(key=lambda item: (item["table"] not in penalized, round(item["score"], 4),
-                                               item["table"] in metric_tables), reverse=True)
+    found = catalog.search(question, types=("metric", "table", "field", "enum"), top_k=5, scope=scope,
+                           prefer_metric_tables=True)
     keys = {
-        "metrics": ("metric_id", "name", "aliases", "primary_tables", "default_time_field"),
+        "metrics": ("metric_id", "name", "aliases", "primary_tables", "default_time_field", "unit"),
         "tables": ("table", "name", "source_aliases", "default_time_field"),
         "fields": ("table", "column", "business_name", "short_aliases", "time_aliases", "time_role"),
         "enums": ("table", "column", "label", "code", "aliases"),
     }
     digest = {section: [{key: item[key] for key in wanted if key in item} for item in found[section][:5]]
               for section, wanted in keys.items()}
+    for item, metric in zip(digest["metrics"], found["metrics"]):
+        item["business_definition"] = (metric.get("business_definition") or "")[:65]
     digest["security_rules"] = [
         {key: str(rule[key])[:300] for key in ("id", "block_scope", "allow_scope") if key in rule}
         for rule in guard.get("security_rules", ())[:8]
     ]
     for section in keys:
-        while digest[section] and len(dump_json(digest[section])) > 1150:
+        while digest[section] and len(dump_json(digest[section])) > (1750 if section == "metrics" else 1150):
             digest[section].pop()
     return digest
 
@@ -294,7 +293,9 @@ def _intake_messages(question, as_of, catalog, scope, guard):
             "区分查询未来已登记计划与预测未来实际结果。"
             "只有索取、展示、筛选、导出或统计敏感个人信息列本身时，才将意图标为 reject，拒答规则填 sensitive_column。"
             "仅提及敏感列或明确排除该列时仍按实际查数意图拆解，被排除的列不要放进 filters 或 unmapped_terms。"
-            "按问句选择目录中的指标和字段，由程序校验口径和执行条件。\n"
+            "无含义完全一致的标准指标时，metric_id 必须填 null，并在 expression_hint 用白话写明计算需求，不得硬套相近指标。"
+            "问句未指明时间事件或候选中没有合适的时间字段时，time_event 必须填 null，不得强填指标默认时间。"
+            "没把握的字段一律留空。\n"
             + dump_json(schema)
         )},
         {"role": "user", "content": dump_json({
@@ -499,10 +500,15 @@ def _unique_evidence_binding(items, evidence, key, candidates):
     return len(choices) == 1
 
 
-def _conflict(question, raw, selected, metrics, catalog):
-    from catalog.store import shared_alias_conflict_groups
-    groups = shared_alias_conflict_groups(metrics, legacy_groups=catalog._data["metrics"].get("conflict_groups"))
-    member_to_group = {mid: gid for gid, info in groups.items() for mid in info["metric_ids"]}
+def _has_conflict_trigger(question, group, metrics):
+    triggers = [*group.get("shared_aliases", ()), *group.get("triggers", ())]
+    for metric in metrics:
+        aliases = metric.get("ambiguous_triggers") or ()
+        triggers.extend((aliases,) if isinstance(aliases, str) else aliases)
+    return any(_catalog_phrase(term, question) for term in triggers)
+
+
+def _conflict(question, raw, selected, metrics, groups, member_to_group):
     group = member_to_group.get((selected or {}).get("metric_id"))
     if group not in groups:
         text = raw or question
@@ -522,6 +528,8 @@ def _conflict(question, raw, selected, metrics, catalog):
         return selected, None
     member_ids = set(groups[group]["metric_ids"])
     options = [metric for metric in metrics if metric.get("metric_id") in member_ids]
+    if not _has_conflict_trigger(question, groups[group], options):
+        return selected, None
     by_name = _matching(options, raw) or _matching(options, question)
     if by_name:
         options = by_name if len(by_name) > 1 else [
@@ -1493,7 +1501,7 @@ def _dates(checklist, coverage, as_of, question="", metric_cards=(), *, field_wi
     used.update(("residue", index) for index, bound in enumerate(residues)
                 if any(_term(bound["raw_text"], raw) for raw in nested_times))
     conditions = []
-    conflicts = []
+    unrecognized = []
     fallback_date = False
     has_range = any(item["start"] for item in resolved) or any(
         _iso_day(item.get("start")) and _iso_day(item.get("end_exclusive"))
@@ -1524,7 +1532,6 @@ def _dates(checklist, coverage, as_of, question="", metric_cards=(), *, field_wi
         if has_range and _aggregate_duration(raw, checklist["aggregate_conditions"], question):
             continue
         start, end = _iso_day(item.get("start")), _iso_day(item.get("end_exclusive"))
-        supplied = bool(item.get("start") or item.get("end_exclusive"))
         explicit_snapshot = item.get("time_mode") == "as_of_snapshot"
         candidates = [(index, bound) for index, bound in enumerate(resolved)
                       if _term(bound["raw_text"], raw) or _term(raw, bound["raw_text"])]
@@ -1535,6 +1542,12 @@ def _dates(checklist, coverage, as_of, question="", metric_cards=(), *, field_wi
         residual = [index for index, residue in enumerate(residues)
                     if _term(raw, residue["raw_text"]) or _term(residue["raw_text"], raw)]
         raw_spans = _original_spans(question, raw)
+        if not candidates and not residual and not raw_spans and question and resolved and not item.get("user_confirmed"):
+            available = [(index, bound) for index, bound in enumerate(resolved)
+                         if ("resolved", index) not in used and index not in comparison_indices]
+            if len(available) != 1:
+                continue
+            candidates = available
         if not candidates and raw_spans and all(_within_spans(left, right, names) for left, right in raw_spans):
             continue
         main_match = any(index not in comparison_indices for index, _ in candidates)
@@ -1557,6 +1570,8 @@ def _dates(checklist, coverage, as_of, question="", metric_cards=(), *, field_wi
                                    "as_of": observed.isoformat() if observed else item.get("as_of")})
             elif start and end and start < end:
                 fallback_date = True
+                if raw and not residual:
+                    unrecognized.append(raw)
                 conditions.append({**item, "time_mode": item.get("time_mode") or "range",
                                    "as_of": as_of, "data_partial": end > date.fromisoformat(as_of) + timedelta(days=1)})
             else:
@@ -1568,22 +1583,10 @@ def _dates(checklist, coverage, as_of, question="", metric_cards=(), *, field_wi
             if index in comparison_indices:
                 continue
             normalized = _date_condition(item, bound)
-            if bound["time_mode"] == "as_of_snapshot":
-                disagreement = item.get("as_of") and item["as_of"] != as_of
-            elif explicit_snapshot and _iso_day(item.get("as_of")) and bound["start"] == item["as_of"] and (
+            if explicit_snapshot and bound["start"] and _iso_day(item.get("as_of")) and bound["start"] == item["as_of"] and (
                 _iso_day(bound["end_exclusive"]) - _iso_day(bound["start"]) == timedelta(days=1)
             ):
                 normalized.update(time_mode="as_of_snapshot", start=None, end_exclusive=None, as_of=item["as_of"])
-                disagreement = False
-            else:
-                partial_remainder = raw != bound["raw_text"] and bound.get("is_remainder")
-                disagreement = supplied and not partial_remainder and (
-                    (item.get("start"), item.get("end_exclusive")) != (bound["start"], bound["end_exclusive"])
-                )
-                if disagreement:
-                    normalized.update(model_start=item.get("start"), model_end_exclusive=item.get("end_exclusive"))
-            if disagreement:
-                conflicts.append(f"「{bound['raw_text']}」的时间范围存在分歧。")
             same = next((other for other in conditions if bound.get("is_remainder")
                          and other.get("span") == normalized["span"]
                          and other.get("applies_to_metrics") == normalized.get("applies_to_metrics")), None)
@@ -1601,8 +1604,10 @@ def _dates(checklist, coverage, as_of, question="", metric_cards=(), *, field_wi
     checklist["time_conditions"] = conditions
     if fallback_date:
         checklist["time_from_model"] = True
-    if conflicts:
-        checklist["time_conflict_notice"] = " ".join(dict.fromkeys(conflicts))
+    unrecognized.extend(item["raw_text"] for index, item in enumerate(residues) if index not in comparison_residues
+                        and not any(_term(item["raw_text"], raw) for raw in nested_times))
+    if unrecognized:
+        checklist["time_conflict_notice"] = "未能识别以下时间表达：" + "、".join(dict.fromkeys(unrecognized)) + "。"
 
 
 def _date_condition(item, bound):
@@ -1823,6 +1828,7 @@ def _time_events(checklist, question, metric_by_id, tables, catalog, *, scope=No
                 )
                 if explicit or ref not in shared_conditions:
                     shared_conditions[ref] = {**condition, "time_event": _qualified(hint) if explicit else ref,
+                                              "time_event_explicit": bool(explicit),
                                               "applies_to_metrics": ids or None}
             if selected:
                 continue
@@ -1837,8 +1843,11 @@ def _time_events(checklist, question, metric_by_id, tables, catalog, *, scope=No
         hint = by_ref.get(hint_ref) or by_ref.get(f"{main}.{hint_ref}")
         table_name = main or (metric_default or "").rpartition(".")[0] or (hint or {}).get("table")
         pool = by_table.get(table_name, ())
-        candidates = [field for field in pool if field.get("clarify_candidate")] or pool
-        default = (available.get(table_name) or {}).get("default_time_field") or ""
+        table = available.get(table_name) or {}
+        default = table.get("default_time_field") or ""
+        candidates = () if table.get("validity_interval") and not default else (
+            [field for field in pool if field.get("clarify_candidate")] or pool
+        )
         table_default = default if "." in default else f"{table_name}.{default}"
         table_default = table_default if table_default in by_ref else None
         snapshot = condition.get("time_mode") == "as_of_snapshot"
@@ -1892,6 +1901,7 @@ def _time_events(checklist, question, metric_by_id, tables, catalog, *, scope=No
                     checklist["chosen_caliber_notes"] = [text for text in checklist.get("chosen_caliber_notes", ()) if text != note]
             elif not snapshot and single_period and len(defaults) > 1 and not condition.get("applies_to_metrics"):
                 conditions.extend({**condition, "time_event": card.get("default_time_field"),
+                                   "time_event_explicit": False,
                                    "applies_to_metrics": [item["id"]]} for item, card in chosen)
                 continue
             elif (not source and not snapshot and len(candidates) > 1 and hint in candidates
@@ -1903,8 +1913,7 @@ def _time_events(checklist, question, metric_by_id, tables, catalog, *, scope=No
             label = by_ref[event].get("business_name") or event
             checklist.setdefault("chosen_caliber_notes", []).append(f"时间按目录默认的「{label}」统计")
         condition["time_event"] = event
-        if checklist["intent"] == "attribution_analysis":
-            condition["time_event_explicit"] = explicit
+        condition["time_event_explicit"] = explicit
         if (not event and len(candidates) > 1 and not has_metric_conflict and not snapshot
                 and condition.get("start") and condition.get("end_exclusive")):
             checklist["ambiguities"].append({
@@ -2118,6 +2127,8 @@ def _merge_supplement(original, additions):
 
 def _map_metrics(checklist, question, metrics, metric_by_id, catalog):
     selections = [dict(item) for item in checklist["metrics"]]
+    alias_groups = shared_alias_conflict_groups(metrics, legacy_groups=catalog._data["metrics"].get("conflict_groups"))
+    member_to_group = {mid: gid for gid, info in alias_groups.items() for mid in info["metric_ids"]}
     for index, item in enumerate(checklist["metrics"], 1):
         item["id"] = item.get("id") or f"m{index}"
         if item.get("user_confirmed"):
@@ -2129,17 +2140,27 @@ def _map_metrics(checklist, question, metrics, metric_by_id, catalog):
         literal = _literal_metrics(search_raw, metrics, catalog)
         hinted = metric_by_id.get(item.get("metric_id"))
         metric, match = _metric_match(search_raw, search_question, hinted, literal, catalog)
-        chosen, ambiguity = _conflict(search_question, search_raw, metric, metrics, catalog)
+        chosen, ambiguity = _conflict(search_question, search_raw, metric, metrics, alias_groups, member_to_group)
         competing = []
         if hinted:
-            from catalog.store import shared_alias_conflict_groups
-            alias_groups = shared_alias_conflict_groups(
-                metrics, legacy_groups=catalog._data["metrics"].get("conflict_groups")
-            )
-            member_to_group = {mid: gid for gid, info in alias_groups.items() for mid in info["metric_ids"]}
             group = member_to_group.get(hinted["metric_id"])
+            options = [metric_by_id[mid] for mid in alias_groups[group]["metric_ids"]] if group else []
+            if group and not _has_conflict_trigger(search_question, alias_groups[group], options):
+                group = None
             if not group or ambiguity and ambiguity["conflict_group"] != group:
                 ambiguity = None
+            if group:
+                shared = alias_groups[group].get("shared_aliases") or ()
+                qualified = [card for card in options if any(
+                    _catalog_phrase(alias, search_question)
+                    and (len(selections) == 1 or _catalog_phrase(alias, search_raw))
+                    and any(len(_meaning(alias)) > len(_meaning(term)) and _catalog_phrase(term, alias)
+                            for term in shared)
+                    for alias in card.get("aliases") or () if alias not in shared
+                )]
+                if len(qualified) == 1:
+                    item.update(metric_id=qualified[0]["metric_id"], match="alias")
+                    continue
             if group and hinted not in literal:
                 competing = [card for card in literal if member_to_group.get(card["metric_id"]) == group]
             if group and chosen and chosen != hinted and member_to_group.get(chosen["metric_id"]) == group and any(
@@ -2298,6 +2319,10 @@ def _map_checklist(checklist, question, coverage, as_of, catalog, scope, fields,
                 item["time_event"] = f"{target}.{default}"
             if item.get("time_event") and "." not in item["time_event"] and target:
                 item["time_event"] = f'{target}.{item["time_event"]}'
+            field = next((field for field in subfields if _qualified(field) == item.get("time_event")), None)
+            item["time_event_explicit"] = bool(field and _time_event_evidence(
+                question, item.get("evidence_text"), subtable, field, item.get("as_of") or as_of,
+            ))
     if free_table:
         # 主查询已经取自该事件表时，同期间的正向存在描述可以直接限制主表行。
         time_keys = ("time_event", "time_mode", "start", "end_exclusive", "as_of")
@@ -2501,24 +2526,28 @@ def analyze_and_route(
         checklist["policy_questions"] = [question]
     if checklist["intent"] == "clarify_needed" and not checklist["ambiguities"]:
         checklist["ambiguities"] = model_ambiguities
-        if checklist["metrics"] and not model_ambiguities:
-            checklist["intent"] = "data_query"
+    empty_clarification = False
     if checklist["ambiguities"] or checklist["intent"] == "clarify_needed":
-        checklist["intent"] = "clarify_needed"
         options = [candidate for item in checklist["ambiguities"] for candidate in item.get("candidates") or []
                    if isinstance(candidate, dict) and candidate.get("label")]
-        reply = "请确认要采用的统计口径或时间事件。"
         if options:
-            reply += "\n" + "\n".join(f"{index}. {item['label']}" for index, item in enumerate(options, 1))
-        recorder.finish_step(ambiguity_step, exit_edge="ambig_to_present", raw_output=checklist["ambiguities"],
-                             output_summary="需要确认统计口径或时间事件")
-        return result("clarify", "存在需要用户确认的查询口径。", clarification={
-            "answer_text": reply, "options": options, "ambiguities": checklist["ambiguities"],
-        })
+            checklist["intent"] = "clarify_needed"
+            reply = "请确认要采用的统计口径或时间事件。\n" + "\n".join(
+                f"{index}. {item['label']}" for index, item in enumerate(options, 1)
+            )
+            recorder.finish_step(ambiguity_step, exit_edge="ambig_to_present", raw_output=checklist["ambiguities"],
+                                 output_summary="需要确认统计口径或时间事件")
+            return result("clarify", "存在需要用户确认的查询口径。", clarification={
+                "answer_text": reply, "options": options, "ambiguities": checklist["ambiguities"],
+            })
+        empty_clarification = True
+        checklist.update(intent="data_query", ambiguities=[])
     recorder.finish_step(ambiguity_step, exit_edge="ambig_to_route", output_summary="无待确认口径")
     route_step = recorder.start_step("route", input_summary=f"意图「{checklist['intent']}」，指标 {len(checklist['metrics'])} 项，分组 {len(checklist['group_by'])} 项")
     checks = []
-    if checklist["intent"] == "policy_qa":
+    if empty_clarification:
+        route, reason = "tool_loop", "没有可供确认的口径选项，已转入工具循环查询目录。"
+    elif checklist["intent"] == "policy_qa":
         route, reason = "policy_qa", "问句只涉及制度定义或规则解释。"
     else:
         attribution = checklist["intent"] == "attribution_analysis"

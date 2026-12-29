@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import operator
 import re
+import sqlite3
+from contextlib import closing
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -52,6 +54,9 @@ else:
     from time_resolver import _event_window, _shift_month, extract_time_coverage
 
 
+DOWNGRADE_ADVISORY_HINTS_TO_UNVERIFIED = False
+
+
 @dataclass
 class VerificationResult:
     level: str = "passed"
@@ -67,6 +72,7 @@ class VerificationResult:
     semantic_review_triggered: bool = False
     ast_untraced_columns: list[str] = field(default_factory=list)
     checklist_notices: list[str] | None = None
+    advisory_hints: list[dict] = field(default_factory=list)
 
     def add(self, rule, message, severity="failed", user_message=None):
         issue = {
@@ -745,6 +751,24 @@ def _snapshot_time_condition(checklist, catalog, condition, as_of):
     )
 
 
+def _strict_metric(item, checklist):
+    return item.get("user_confirmed") is True or item.get("match") in {"exact", "alias"} and not any(
+        entry.get("ambiguity_type") == "metric_conflict"
+        and any(candidate.get("metric_id") == item.get("metric_id") for candidate in entry.get("candidates") or ())
+        for entry in checklist.get("ambiguities") or ()
+    )
+
+
+def _strict_time(checklist, condition):
+    return (condition.get("user_confirmed") is True
+            or condition.get("time_event_explicit", bool(condition.get("time_event")))
+            or any(_strict_metric(item, checklist) for item in _checklist_metrics(checklist, condition)))
+
+
+def _soft_binding(item):
+    return isinstance(item, dict) and item.get("match") in {"alias", "inferred"}
+
+
 def _check_time_ranges(checklist, analysis, result, as_of, *, scopes=None, aggregate_filters=True, extra=()):
     if scopes is None:
         scopes = analysis.outer_time_scopes()
@@ -762,28 +786,31 @@ def _check_time_ranges(checklist, analysis, result, as_of, *, scopes=None, aggre
             local.append(list(_conjuncts(root)))
     covered = set()
     for condition in checklist.get("time_conditions") or []:
-        event = condition.get("time_event")
+        strict = _strict_time(checklist, condition)
+        event = condition.get("time_event") if strict else None
+        metric_items = _checklist_metrics(checklist, condition)
+        if strict and not event:
+            defaults = {(analysis.catalog.get_metric(item.get("metric_id")) or {}).get("default_time_field")
+                        for item in metric_items if _strict_metric(item, checklist)} - {None}
+            if len(defaults) == 1:
+                event = next(iter(defaults))
         ref = _field_ref(analysis, event)
         start, end = condition.get("start"), condition.get("end_exclusive")
         mode = condition.get("time_mode") or "range"
         if _snapshot_time_condition(checklist, analysis.catalog, condition, as_of):
             continue
-        if not (start or end):
+        if not (start or end or mode == "up_to_as_of" and condition.get("as_of")):
             result.add("V3", f"时间条件「{condition.get('raw_text') or '未命名'}」缺少可核实的起止日期。")
             continue
         start_day, end_day = _day(start), _day(end)
         if mode == "up_to_as_of" and end is None:
             reference = _day(condition.get("as_of") or as_of)
             end_day = reference + timedelta(days=1) if reference else None
-        find_time_column = not event and start_day is not None and end_day is not None
-        if not event and not find_time_column:
-            fields = {(analysis.catalog.get_metric(item.get("metric_id")) or {}).get("default_time_field")
-                      for item in _checklist_metrics(checklist, condition)}
-            if len(fields) == 1:
-                event = next(iter(fields))
-                ref = _field_ref(analysis, event)
+        find_time_column = not event and (start_day is not None or end_day is not None)
+        source = (checklist.get("requested_source") or {}).get("table")
+        hinted_ref = _field_ref(analysis, condition.get("time_event"))
+        date_table = source if find_time_column and hinted_ref and hinted_ref[0] == source else None
         windows = {"prev_1_month": -1, "prev_1_quarter": -3, "prev_1_year": -12}
-        metric_items = _checklist_metrics(checklist, condition)
         metrics = {item.get(key) for item in metric_items for key in ("id", "metric_id")} - {None}
         starts = {start_day}
         calculations = [item for item in checklist.get("derived_calcs") or ()
@@ -801,21 +828,23 @@ def _check_time_ranges(checklist, analysis, result, as_of, *, scopes=None, aggre
             for terms in (base, *([*base, *branch] for branch in conditional)):
                 accepted_here, wrong_end_here = _ranges_in_terms(
                     analysis, scope, terms, ref, find_time_column, mode, start_day, end_day,
-                    {prior[0]} if prior else starts,
+                    {prior[0]} if prior else starts, date_table=date_table,
                 )
                 if prior:
                     combined_window |= accepted_here
                     current |= _ranges_in_terms(
                         analysis, scope, terms, ref, find_time_column, mode, start_day, end_day, {start_day},
+                        date_table=date_table,
                     )[0]
                     previous |= _ranges_in_terms(
                         analysis, scope, terms, ref, find_time_column, mode, prior[0], prior[1], {prior[0]},
+                        date_table=date_table,
                     )[0]
                 else:
                     current |= accepted_here
                 wrong_end |= wrong_end_here
         accepted = (combined_window or (current & previous)) if prior else current
-        if not accepted or wrong_end:
+        if not accepted or wrong_end and not find_time_column:
             label = event or ("目录中的时间字段" if find_time_column else "未映射时间字段")
             result.add("V3", f"SQL 中的时间条件与查询清单不一致：清单要求「{label}」范围为 "
                        f"[{start or '不限'}, {end or (end_day.isoformat() if end_day else '待确认')})，"
@@ -824,7 +853,7 @@ def _check_time_ranges(checklist, analysis, result, as_of, *, scopes=None, aggre
     return covered
 
 
-def _ranges_in_terms(analysis, scope, terms, ref, find_time_column, mode, start_day, end_day, starts):
+def _ranges_in_terms(analysis, scope, terms, ref, find_time_column, mode, start_day, end_day, starts, *, date_table=None):
     bounds_by_column = {}
     accepted, wrong_end = set(), False
     predicates = []
@@ -848,6 +877,8 @@ def _ranges_in_terms(analysis, scope, terms, ref, find_time_column, mode, start_
             if len(refs) != 1:
                 continue
             column = next(iter(refs))
+            if date_table and column[0] != date_table:
+                continue
         if column is None or not _time_operand(analysis, scope, operand, column):
             continue
         metadata = analysis.catalog.get_field(*column) or {}
@@ -1280,11 +1311,16 @@ def _check_times(checklist, analysis, result, as_of):
     matched_events = _check_time_ranges(checklist, analysis, result, as_of)
     requested_fields = set(matched_events)
     requested_fields.update(ref for item in checklist.get("time_conditions") or ()
-                            if not _snapshot_time_condition(checklist, analysis.catalog, item, as_of)
+                            if _strict_time(checklist, item)
+                            and not _snapshot_time_condition(checklist, analysis.catalog, item, as_of)
                             and (ref := _field_ref(analysis, item.get("time_event"))))
     child_scopes, joined_children, relative_terms = set(), {}, set()
     for condition in checklist.get("exists_conditions") or ():
         target = (condition.get("target_table") or "").casefold()
+        parsed_periods = [item for item in condition.get("time_conditions") or () if item.get("span")]
+        if parsed_periods:
+            _check_time_ranges({"time_conditions": parsed_periods}, analysis, result, as_of,
+                               scopes=analysis.active_scopes)
         for local, extra, _, _ in (*_subquery_existence_paths(analysis, condition, target),
                                    *_joined_existence_paths(analysis, condition, target)):
             child_scopes.update(local)
@@ -1295,8 +1331,26 @@ def _check_times(checklist, analysis, result, as_of):
                 ))
             for scope, _ in extra:
                 joined_children.setdefault(scope, set()).add(target)
-    allowed = _snapshot_requirements(checklist, analysis, result, as_of)
+    strict_metrics = [item for item in checklist.get("metrics") or () if _strict_metric(item, checklist)]
+    allowed = _snapshot_requirements({**checklist, "metrics": strict_metrics}, analysis, result, as_of)
     snapshot_terms = _validity_snapshot_terms(checklist, analysis, as_of, result)
+    for item in checklist.get("time_conditions") or ():
+        observed = _day(item.get("as_of") or as_of)
+        if (item.get("time_mode") != "as_of_snapshot" or not observed
+                or any(metric in strict_metrics for metric in _checklist_metrics(checklist, item))
+                or observed.isoformat() == _current_as_of(analysis.catalog)):
+            continue
+        if observed.isoformat() > _current_as_of(analysis.catalog):
+            result.add("V3", "快照观测日晚于当前观测日。")
+            continue
+        snapshot = {**checklist, "metrics": strict_metrics, "time_conditions": [
+            item if _strict_time(checklist, item) else {**item, "time_event": None},
+        ]}
+        if not _validity_snapshot_terms(snapshot, analysis, as_of, result):
+            period = {**item, "time_mode": "up_to_as_of", "start": None, "end_exclusive": None, "as_of": observed.isoformat()}
+            _check_time_ranges({**checklist, "time_conditions": [period]}, analysis, result, as_of)
+    if not strict_metrics and not any(_strict_time(checklist, item) for item in checklist.get("time_conditions") or ()):
+        return
     component_periods = {}
     for metric in checklist.get("metrics") or ():
         periods = [period for period in checklist.get("time_conditions") or ()
@@ -2381,7 +2435,8 @@ def _check_filters(checklist, sql, analysis, result, semantic_reviewer, unresolv
         if matches:
             continue
         metrics = _checklist_metrics(checklist, condition)
-        notes = [_covered_filter(analysis.catalog, metric.get("metric_id"), condition) for metric in metrics]
+        notes = [None if metric.get("match") == "inferred" and not _strict_metric(metric, checklist)
+                 else _covered_filter(analysis.catalog, metric.get("metric_id"), condition) for metric in metrics]
         if notes and all(notes):
             for note in notes:
                 result.add("V4", note, "note")
@@ -2467,7 +2522,7 @@ def _check_filters(checklist, sql, analysis, result, semantic_reviewer, unresolv
                 _missing_group(analysis, result, condition, None)
         elif index not in reviewable_exists or candidate.get("covered") is not True:
             result.add("V4", f"SQL 遗漏了查询清单中的存在性条件「{raw}」，"
-                       "请按目录关联键补充存在或不存在的判断及子表筛选条件后重试。")
+                       "请核对是否需要按目录关联键补充存在性判断及子表筛选。", "note")
 
 
 def _relation(analysis, left, right):
@@ -2748,6 +2803,10 @@ def _check_groups(checklist, analysis, result, execution_result=None):
     for dimension in checklist.get("group_by") or []:
         field_name = dimension.get("field")
         ref = _field_ref(analysis, field_name)
+        if _soft_binding(dimension):
+            if ref in group_sources and _field_ref(analysis, dimension.get("point_in_time")):
+                _check_group_interval(analysis, result, dimension, ref, group_sources[ref])
+            continue
         grain = dimension.get("grain") or "raw"
         candidates = sorted(field for field in output_refs & grouped.keys()
                             if (not field_name and not dimension.get("grain")) or grain in grouped[field])
@@ -3134,8 +3193,9 @@ def _scalar_aggregate_cte(source):
 
 
 def _check_joins(checklist, analysis, result):
-    metrics = [analysis.catalog.get_metric(item.get("metric_id")) or {} for item in checklist.get("metrics") or []]
-    metric_tables = {item["source_table"] for item in metrics if item.get("source_table")}
+    metrics = [analysis.catalog.get_metric(item.get("metric_id")) or {} for item in checklist.get("metrics") or []
+               if item.get("match") != "inferred" or _strict_metric(item, checklist)]
+    metric_tables = {item["source_table"] for item in metrics if item.get("source_table")} & analysis.active_tables
     bound_groups = {(_field_ref(analysis, item.get("field")), item.get("grain"))
                     for item in checklist.get("group_by") or [] if item.get("applies_to_metrics")
                     and item.get("grain") in {"month", "quarter", "year"}}
@@ -3169,6 +3229,30 @@ def _check_joins(checklist, analysis, result):
                     analysis, scope, target, [right for _, right in operands if isinstance(right, exp.Column)],
                 )
                 _check_join_pair(analysis, result, scope, alias, target, operands, count_tables, bound_groups, anti)
+
+
+def _check_semijoin_keys(analysis, result):
+    for outer, root in analysis.conditions(filters=True):
+        for term in walk_in_scope(root):
+            if isinstance(term, exp.Exists):
+                query = _unwrap(term.this)
+            elif isinstance(term, exp.In) and isinstance(term.args.get("query"), exp.Subquery):
+                query = term.args["query"].this
+            else:
+                continue
+            inner = analysis.scopes_by_expression.get(id(query))
+            if inner is None:
+                continue
+            local = _source_scopes(analysis, inner)
+            boundary, _ = _semijoin_links(analysis, outer, inner, term, local)
+            verified, _ = _semijoin_links(analysis, outer, inner, term, local, check_interval=True)
+            for left, right in boundary:
+                if left == right:
+                    continue
+                relation = _relation(analysis, left, right) or {}
+                required = {(pair["from_column"], pair["to_column"]) for pair in relation.get("join_columns", ())}
+                if not required or not required <= verified.get((left, right), set()):
+                    result.add("V6", f"子查询「{left}」与「{right}」未使用完整的目录关联键或有效区间。")
 
 
 def _ranked_primary_key_join(analysis, scope, alias, on, operands):
@@ -3409,6 +3493,64 @@ def _case_covers(node, info, variants):
     )
 
 
+_CLEANING_FUNCTIONS = frozenset({
+    "abs", "coalesce", "glob", "ifnull", "iif", "instr", "length", "like", "lower", "ltrim", "nullif",
+    "replace", "round", "rtrim", "substr", "substring", "trim", "upper",
+})
+
+
+def _equivalent_cleaning(origin, info, rule, values, operator):
+    """只在隔离的内存连接中，对同一规范码的目录写法求值。"""
+    if not info["enums"]:
+        return False
+    nodes = list(origin.walk())
+    columns = {node.name.casefold() for node in nodes if isinstance(node, exp.Column)}
+    if len(nodes) > 150 or len(columns) != 1 or any(
+        isinstance(node, (exp.Query, exp.Table, exp.AggFunc, exp.Window, exp.Placeholder, exp.Parameter))
+        for node in nodes
+    ):
+        return False
+    scalar = origin.transform(lambda node: exp.Placeholder(this="sample") if isinstance(node, exp.Column) else node)
+    if operator in _REVERSE:
+        comparison = next(cls for cls, symbol in _OPERATORS.items() if symbol == operator)
+        scalar = comparison(this=scalar, expression=exp.convert(values[0]))
+    elif operator in {"in", "not_in"}:
+        scalar = exp.In(this=scalar, expressions=[exp.convert(value) for value in values])
+        if operator == "not_in":
+            scalar = exp.Not(this=scalar)
+    elif operator == "between":
+        scalar = exp.and_(exp.GTE(this=scalar, expression=exp.convert(values[0])),
+                          exp.LTE(this=scalar.copy(), expression=exp.convert(values[1])))
+    elif operator:
+        return False
+    statement = "SELECT " + scalar.sql(dialect="sqlite")
+    if len(statement) > 4096:
+        return False
+    selected = {_enum_code(value, info) for value in values} & info["enums"].keys()
+    evaluated = set()
+    try:
+        with closing(sqlite3.connect(":memory:")) as db:
+            if hasattr(db, "setlimit"):
+                db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 65536)
+            db.set_authorizer(lambda action, _argument, name, *_context: sqlite3.SQLITE_OK if (
+                action == sqlite3.SQLITE_SELECT or action == sqlite3.SQLITE_FUNCTION and name in _CLEANING_FUNCTIONS
+            ) else sqlite3.SQLITE_DENY)
+            for code, entry in info["enums"].items():
+                variants = _enum_variants(info, code, rule) | set(_raw_enum_aliases(entry, rule))
+                canonical = db.execute(statement, {"sample": code}).fetchone()[0]
+                if canonical is None or any(db.execute(statement, {"sample": value}).fetchone()[0] != canonical
+                                               for value in variants - {code}):
+                    return False
+                if operator in {"=", "in", "!=", "not_in"} and selected:
+                    expected = (code in selected) != (operator in {"!=", "not_in"})
+                    if bool(canonical) != expected:
+                        return False
+                evaluated.add(canonical)
+    except (sqlite3.Error, SqlglotError, ValueError, OverflowError):
+        return False
+    return bool(operator) or len(evaluated) == len(info["enums"])
+
+
 def _cleaned(analysis, scope, expression, info, rule, values, operator=None):
     _, origin = analysis.origin(scope, expression)
     mode = rule.get("mode")
@@ -3424,13 +3566,18 @@ def _cleaned(analysis, scope, expression, info, rule, values, operator=None):
                 "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz",
             )) if isinstance(value, str) else value for value in variants}
             if operator in {"=", "in"}:
-                return normalized == set(values)
-            return all(_enum_code(value, info) == value for value in normalized)
-        return isinstance(origin, exp.Column) and operator in {"=", "in"} and variants == set(values)
+                if normalized == set(values):
+                    return True
+            elif all(_enum_code(value, info) == value for value in normalized):
+                return True
+        if isinstance(origin, exp.Column) and operator in {"=", "in"} and variants == set(values):
+            return True
+        return _equivalent_cleaning(origin, info, rule, values, operator)
     raw_variants = (isinstance(origin, exp.Column) and bool(values) and bool(info["enums"])
                     and all(_enum_variants(info, value, rule) <= set(values) for value in values))
     if mode == "lower_trim":
-        return _normalizer(origin) or raw_variants
+        return (_normalizer(origin) or raw_variants or bool(rule.get("dirty_examples"))
+                and _equivalent_cleaning(origin, info, rule, values, operator))
     if mode == "expression":
         try:
             template = sqlglot.parse_one(rule["rule"], read="sqlite")
@@ -3438,7 +3585,8 @@ def _cleaned(analysis, scope, expression, info, rule, values, operator=None):
             return False
         normalize = lambda tree: tree.transform(lambda node: exp.column(node.name.casefold())
                                                  if isinstance(node, exp.Column) else node)
-        return normalize(origin) == normalize(template) or raw_variants
+        return (normalize(origin) == normalize(template) or raw_variants or bool(rule.get("dirty_examples"))
+                and _equivalent_cleaning(origin, info, rule, values, operator))
     return False
 
 
@@ -3492,7 +3640,7 @@ def _latest_outside(checklist, analysis, as_of):
         if (start_date := _day(start)) is None:
             return None
         starts.append(start_date)
-        ref = _field_ref(analysis, condition.get("time_event"))
+        ref = _field_ref(analysis, condition.get("time_event")) if _strict_time(checklist, condition) else None
         if ref:
             time_tables.add(ref[0])
     if not starts:
@@ -3599,7 +3747,7 @@ def _conditional_years(analysis, scope, expression):
     return years
 
 
-def _comparison_measures(analysis, scope, expression, grain, bindings=(), seen=frozenset()):
+def _comparison_measures(analysis, scope, expression, grain, bindings=(), seen=frozenset(), *, month_over_month=False):
     expression = _unwrap(expression)
     if projection := analysis._scalar_projection(expression):
         scope, expression = projection
@@ -3615,17 +3763,17 @@ def _comparison_measures(analysis, scope, expression, grain, bindings=(), seen=f
                 side = _join_side(analysis, scope, expression, "")
                 local = (*bindings, (scope, side[0])) if side else bindings
                 origin_scope, origin = projections[0]
-                yield from _comparison_measures(analysis, origin_scope, origin, grain, local, seen)
+                yield from _comparison_measures(analysis, origin_scope, origin, grain, local, seen,
+                                                month_over_month=month_over_month)
         return
     if isinstance(expression, exp.Window) and isinstance(expression.this, (exp.Lag, exp.Lead)):
         shift = expression.this.args.get("offset")
         offset = _literal_value(shift) if shift is not None else 1
-        expected = {"month": 12, "quarter": 4, "year": 1}.get(grain)
-        if expression.args.get("order") is not None and (
-            offset == expected or offset == 1 and expression.args.get("partition_by")
-        ):
+        expected = 1 if month_over_month else {"month": 12, "quarter": 4, "year": 1}.get(grain)
+        valid_offset = offset == expected or not month_over_month and offset == 1 and expression.args.get("partition_by")
+        if expression.args.get("order") is not None and valid_offset:
             for origin, bound, periods, _, years in _comparison_measures(
-                analysis, scope, expression.this.this, grain, bindings, seen,
+                analysis, scope, expression.this.this, grain, bindings, seen, month_over_month=month_over_month,
             ):
                 yield origin, bound, periods, True, years
         return
@@ -3639,7 +3787,7 @@ def _comparison_measures(analysis, scope, expression, grain, bindings=(), seen=f
         yield scope, bindings, periods, False, _conditional_years(analysis, scope, expression)
         return
     for child in expression.iter_expressions():
-        yield from _comparison_measures(analysis, scope, child, grain, bindings, seen)
+        yield from _comparison_measures(analysis, scope, child, grain, bindings, seen, month_over_month=month_over_month)
 
 
 def _previous_year_month_text(analysis, scope, expression):
@@ -3725,7 +3873,7 @@ def _output_expressions(analysis, scope):
             yield item.unalias()
 
 
-def _has_yoy_comparison(checklist, analysis):
+def _has_period_comparison(checklist, analysis, *, month_over_month=False):
     if not any(item.get("start") and item.get("end_exclusive") for item in checklist.get("time_conditions") or ()):
         return False
     if not analysis.scopes:
@@ -3742,9 +3890,12 @@ def _has_yoy_comparison(checklist, analysis):
         for node in walk_in_scope(expression):
             if not isinstance(node, (exp.Sub, exp.Div)):
                 continue
-            left = list(_comparison_measures(analysis, origin_scope, node.left, grain))
-            right = list(_comparison_measures(analysis, origin_scope, node.right, grain))
-            if any(_different_period_measures(analysis, lhs, rhs, year_windows) for lhs in left for rhs in right):
+            left = list(_comparison_measures(analysis, origin_scope, node.left, grain,
+                                             month_over_month=month_over_month))
+            right = list(_comparison_measures(analysis, origin_scope, node.right, grain,
+                                              month_over_month=month_over_month))
+            if any(_different_period_measures(analysis, lhs, rhs, [] if month_over_month else year_windows)
+                   for lhs in left for rhs in right):
                 return True
     return False
 
@@ -3976,6 +4127,8 @@ def _check_aggregate_conditions(checklist, analysis, result):
 
 
 def _check_shape(checklist, analysis, execution, result):
+    if execution and execution.get("ok") is False:
+        result.add("V7", "SQL 执行未成功，请根据执行错误修正查询。")
     _check_aggregate_conditions(checklist, analysis, result)
     sort = checklist.get("sort_limit")
     if sort:
@@ -3993,23 +4146,31 @@ def _check_shape(checklist, analysis, execution, result):
             if not isinstance(actual, exp.Literal) or not actual.is_int or str(actual.this) != str(expected):
                 result.add("V7", f"查询清单要求限制返回 {expected} 行，请在交付查询中添加匹配的 LIMIT。")
     derived = checklist.get("derived_calcs") or []
-    if any(item.get("calc_type") == "yoy" for item in derived) and not _has_yoy_comparison(checklist, analysis):
+    if any(item.get("calc_type") == "yoy" for item in derived) and not _has_period_comparison(checklist, analysis):
         result.add("V7", "同比查询须覆盖本期与上年同期，并在结果中返回两期的差值、比值或变化率。")
+    if any(item.get("calc_type") == "mom" for item in derived) and not _has_period_comparison(
+        checklist, analysis, month_over_month=True,
+    ):
+        result.add("V7", "环比查询须覆盖本期与上期，并在结果中返回两期的差值、比值或变化率。")
     if not execution or execution.get("ok") is False:
         return
     if _lag_loses_baseline(checklist, analysis, execution, derived):
         result.add("V7", "同一层 WHERE 过滤掉了 LAG() 的基期，导致首期对比值为空。"
                    "请先在 CTE 或子查询中计算窗口值，再把展示周期的 WHERE 移到外层。")
-    if checklist.get("group_by") and not any(analysis.group_expressions(scope) for scope in analysis.active_scopes):
+    if any(not _soft_binding(item) for item in checklist.get("group_by") or ()) and not any(
+        analysis.group_expressions(scope) for scope in analysis.active_scopes
+    ):
         result.add("V7", "查询清单要求分组结果，请添加 GROUP BY 并按维度逐行返回。")
     columns = execution.get("columns") or []
-    if any(item.get("calc_type") in {"mom", "yoy", "share"} for item in derived) and len(columns) < 2:
-        result.add("V7", "查询清单要求环比、同比或占比，请在结果中同时返回基础值和派生计算列。")
     metrics = checklist.get("metrics") or []
-    if len(metrics) > 1 and (not derived or any(item.get("expand_components") is True for item in metrics)):
-        # 每个指标需要独立结果列。共同展示的分组键至少占一列。
-        if len(columns) < len(metrics) + bool(checklist.get("group_by")):
-            result.add("V7", "结果列不足，请分别返回清单中的各个指标。")
+    if len(columns) < 2 and (
+        any(item.get("calc_type") in {"mom", "yoy", "share", "ratio"} for item in derived)
+        or any((analysis.catalog.get_metric(item.get("metric_id")) or {}).get("answer_type") == "scalar_rate"
+               for item in metrics)
+    ):
+        result.add("V7", "可同时返回基础值和派生计算列，便于核对环比、同比或比率。", "note")
+    if len(columns) < len(metrics):
+        result.add("V7", "结果列少于清单中的指标数，请核对是否需要分别展示各个指标。", "note")
 
 
 def _check_direct(checklist, analysis, catalog, result, as_of):
@@ -4037,7 +4198,7 @@ def _check_metric_tables(checklist, analysis, result):
     if checklist.get("requested_source"):
         return
     metric_ids = list(dict.fromkeys(item["metric_id"] for item in checklist.get("metrics") or ()
-                                    if item.get("metric_id") and item.get("match") in {"exact", "alias"}))
+                                    if item.get("metric_id") and _strict_metric(item, checklist)))
     if not metric_ids:
         return
     visible_tables = set(analysis.catalog.get_scope_tables())
@@ -4498,7 +4659,7 @@ def _threshold_key(signature):
 def _check_fixed_metric_conditions(checklist, analysis, result, as_of):
     items = [item for item in checklist.get("metrics") or () if isinstance(item, dict)]
     cards = [(position, card) for position, item in enumerate(items)
-             if isinstance(item.get("metric_id"), str) and (card := analysis.catalog.get_metric(item["metric_id"]))]
+             if _strict_metric(item, checklist) and (card := analysis.catalog.get_metric(item.get("metric_id")))]
     if not cards:
         return
     requested = checklist.get("requested_source") or {}
@@ -4548,41 +4709,46 @@ def _check_fixed_metric_conditions(checklist, analysis, result, as_of):
                 conditional = {_fixed_signature(analysis, origin, term, as_of): False for origin, term in filters}
                 lanes.extend((position, role, {**conditions, **conditional}, tables)
                              for conditions, tables in row_paths[scope])
-        # 多个标准指标可能读取同一张表。输出与指标逐项对应时，各自核对其取数路径。
-        positions = sorted({position for position, _, _, _ in lanes})
-        metric_lanes = lanes
-        if len(items) > 1 and len(positions) == len(items):
-            source = card.get("source_table") or (card.get("default_time_field") or "").rpartition(".")[0]
-            source_positions = {position for position, _, _, tables in lanes if source in tables}
-            position = next(iter(source_positions)) if len(source_positions) == 1 else positions[index]
-            metric_lanes = [lane for lane in lanes if lane[0] == position]
+        positions = {position for position, _, _, _ in lanes}
+        matched_positions = positions
+        missing = False
         for signature, role, outer, tables, label, origin, in_aggregate in dict.fromkeys(
             (*requirement[:3], frozenset(requirement[3]), *requirement[4:]) for requirement in requirements
         ):
-            relevant = [(position, conditions, sources) for position, lane_role, conditions, sources in metric_lanes
+            relevant = [(position, conditions, sources) for position, lane_role, conditions, sources in lanes
                         if role in {"overall", lane_role}]
             candidates = [lane for lane in relevant if tables <= lane[2]] or relevant
             component = f"（来自「{origin}」）" if origin != card["name"] else ""
+            by_position = {}
+            for position, conditions, _ in candidates:
+                by_position.setdefault(position, []).append(conditions)
             if not in_aggregate:
-                if candidates and all(_fixed_condition_covered(conditions, signature, outer, requested_dates)
-                                      for _, conditions, _ in candidates):
+                valid = {position for position, branches in by_position.items() if all(
+                    _fixed_condition_covered(conditions, signature, outer, requested_dates) for conditions in branches
+                )}
+                if valid:
+                    matched_positions = matched_positions & valid
                     continue
+                missing = True
                 result.add("V4", f"SQL 缺少标准指标「{card['name']}」的固定口径条件「{label}」{component}，"
                            "请在对应取数范围补充该条件后重试。")
                 continue
-            # 同时返回总量等其他列时，只要求其中一列按目录口径计算。同一列的各个分支都须满足。
-            by_position = {}
-            for position, conditions, _ in candidates:
-                by_position.setdefault(position, []).append({_threshold_key(key) for key, nullable in conditions.items()
-                                                             if not nullable})
+            keys_by_position = {position: [{_threshold_key(key) for key, nullable in conditions.items() if not nullable}
+                                          for conditions in branches] for position, branches in by_position.items()}
             expected = _threshold_key(signature)
-            if any(all(expected in keys for keys in branches) for branches in by_position.values()):
+            valid = {position for position, branches in keys_by_position.items()
+                     if all(expected in keys for keys in branches)}
+            if valid:
+                matched_positions = matched_positions & valid
                 continue
-            written = sorted({f"{key[0]} {key[2]}" for branches in by_position.values() for keys in branches for key in keys
+            missing = True
+            written = sorted({f"{key[0]} {key[2]}" for branches in keys_by_position.values() for keys in branches for key in keys
                               if isinstance(key, tuple) and len(key) == 3 and key[1] == expected[1]
                               and isinstance(key[2], str)}) if len(expected) == 3 else []
             result.add("V4", f"SQL 没有按标准指标「{card['name']}」的固定口径条件「{label}」{component}计算"
                        + (f"，当前写成「{'、'.join(written)}」" if written else "") + "，请在对应的分子、分母或聚合中改回该条件。")
+        if not missing and not matched_positions:
+            result.add("V4", f"标准指标「{card['name']}」的固定口径条件分散在不同结果列，请在同一指标列中完整应用。")
 
 
 def _measure_refs(analysis, scope, expression, seen=frozenset()):
@@ -4690,8 +4856,9 @@ def _incomplete_terms(checklist, analysis, question, as_of):
 
     catalog = analysis.catalog
     selections = checklist.get("metrics") or ()
-    cards = [card for item in selections if (card := catalog.get_metric(item.get("metric_id")))]
     sources = {name: table for name in analysis.active_tables if (table := catalog.get_table(name))}
+    cards = [card for item in selections if (card := catalog.get_metric(item.get("metric_id")))
+             and (item.get("match") != "inferred" or _main_table(card) in sources)]
     foreign_keys = [(field, target) for field, target in _foreign_key_fields(catalog, sources)
                     if field.get("status") == "active" and field.get("exposed", True) and not field.get("sensitive")]
     linked_sources = {target: table for _, target in foreign_keys if (table := catalog.get_table(target))}
@@ -4751,6 +4918,29 @@ def _incomplete_terms(checklist, analysis, question, as_of):
             yield term
 
 
+def _add_advisories(checklist, analysis, result):
+    table_names = [(analysis.catalog.get_table(table) or {}).get("name") or "" for table in analysis.active_tables]
+    sql_terms = [_text(analysis.tree.sql(dialect="sqlite")), *map(_text, table_names)]
+    terms = [term for term in checklist.get("checklist_incomplete_terms") or ()
+             if not any(_has_term(_text(term), text) for text in sql_terms)]
+    if terms:
+        message = "提示：以下说法未在目录中精确对上，请核对结果是否符合预期：" + "、".join(terms) + "。"
+        result.advisory_hints.append({"type": "unmapped_terms", "terms": terms, "message": message})
+        result.add("V0", message, "note")
+    inferred = {item.get("metric_id") for item in checklist.get("metrics") or ()
+                if item.get("match") == "inferred" and not _strict_metric(item, checklist)}
+    for identifier in sorted(inferred - {None}):
+        card = analysis.catalog.get_metric(identifier) or {}
+        if (main := _main_table(card)) and main.casefold() not in analysis.active_tables:
+            name = card["name"]
+            message = f"提示：本次未采用入口推测的标准指标「{name}」，已按查表结果直接计算。"
+            result.advisory_hints.append({"type": "inferred_metric_not_used", "metric_id": identifier,
+                                          "metric_name": name, "message": message})
+            result.add("V4", message, "note")
+    if result.advisory_hints and DOWNGRADE_ADVISORY_HINTS_TO_UNVERIFIED:
+        result.add("V0", "查询结果需要人工核对入口提示。", "unverified")
+
+
 def verify_before_delivery(
     checklist: dict, sql: str, execution_result: dict | None, catalog: CatalogStore, connector: SQLiteConnector,
     *, path_type: str = "tool_loop", as_of: str = DEFAULT_AS_OF, semantic_reviewer=None, question: str = "",
@@ -4795,8 +4985,11 @@ def verify_before_delivery(
             result.add("V1", "查询试图读取受限列，请显式选择可访问的列", "security_blocked")
             return result.finish()
     for table in result.used_tables:
-        if catalog.get_table(table) is None:
+        metadata = catalog.get_table(table)
+        if metadata is None:
             result.add("V2", f"SQL 使用了目录中未登记或当前范围内不可用的表「{table}」，请按目录选择数据来源。")
+        elif metadata.get("status") == "deprecated":
+            result.add("V2", f"SQL 使用了已废弃表「{table}」，请查阅目录选择现行数据来源。")
     for table, column in sorted(analysis.fields):
         metadata = catalog.get_field(table, column) or {}
         if metadata.get("status") == "deprecated":
@@ -4804,33 +4997,42 @@ def verify_before_delivery(
             action = f"请改用现行替代字段「{replacement}」后重试。" if replacement else "请查阅目录选择现行字段后重试。"
             result.add("V2", f"SQL 使用了已废弃字段「{table}.{column}」，{action}")
     if violations and not result.issues:
-        result.add("V1", "SQL 未通过只读预编译，请检查表、字段和查询语法后重试。")
+        if analysis.untraced:
+            result.add("V2", f"SQL 使用了无法找到的字段「{'、'.join(sorted(analysis.untraced))}」，请查阅目录。")
+        else:
+            result.add("V1", "SQL 未通过只读预编译，请检查表、字段和查询语法后重试。")
     if result.issues:
         return result.finish()
     if checklist.get("checklist_incomplete_terms") or checklist.get("unmapped_terms"):
         checklist = {**checklist, "checklist_incomplete_terms": list(
             _incomplete_terms(checklist, analysis, question or checklist.get("question") or "", as_of)
         )}
-    result.checklist_notices = checklist_verification_notices(checklist)
+    direct = path_type == "direct_metric"
+    result.checklist_notices = checklist_verification_notices(
+        checklist if direct else {**checklist, "checklist_incomplete_terms": []}
+    )
     for notice in result.checklist_notices:
         result.add("V0", notice, "unverified")
-    if not has_checklist_requirements(checklist):
-        return result.finish()
-    if path_type == "direct_metric":
+    if direct:
+        if not has_checklist_requirements(checklist):
+            return result.finish()
         if any(not _snapshot_time_condition(checklist, catalog, item, as_of)
                and not (item.get("start") or item.get("end_exclusive"))
                for item in checklist.get("time_conditions") or ()):
             result.add("V3", "查询清单中的时间条件缺少可核实的起止日期。")
         _check_direct(checklist, analysis, catalog, result, as_of)
     else:
+        _add_advisories(checklist, analysis, result)
         _check_times(checklist, analysis, result, as_of)
+        required = {**checklist, "filters": [item for item in checklist.get("filters") or () if not _soft_binding(item)]}
         unresolved_groups = _check_groups(checklist, analysis, result, execution_result) if checklist.get("group_by") else []
         _check_metric_tables(checklist, analysis, result)
         _check_measure_kind(checklist, analysis, result, question or checklist.get("question") or "")
         _check_fixed_metric_conditions(checklist, analysis, result, as_of)
-        _check_filters(checklist, sql, analysis, result, semantic_reviewer, unresolved_groups, as_of,
+        _check_filters(required, sql, analysis, result, semantic_reviewer, unresolved_groups, as_of,
                        question or checklist.get("question") or "")
         _check_joins(checklist, analysis, result)
+        _check_semijoin_keys(analysis, result)
         _check_cleaning(analysis, result)
         _check_shape(checklist, analysis, execution_result, result)
     if not any(issue["severity"] in {"failed", "unverified"} for issue in result.issues):
