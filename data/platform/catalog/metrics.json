@@ -356,7 +356,7 @@
         "获批用户支用转化率",
         "授信转化率（用户去重）"
       ],
-      "domain": "获客营销",
+      "domain": "授信准入",
       "answer_type": "scalar_rate",
       "primary_tables": [
         "dwd_credit_application",
@@ -370,12 +370,12 @@
       ],
       "compiled_sql": "SELECT 1.0 * COUNT(DISTINCT l.user_id) / NULLIF(COUNT(DISTINCT c.user_id), 0)\nFROM dwd_credit_application c\nLEFT JOIN dwd_loan_application l ON l.credit_apply_id = c.credit_apply_id AND l.loan_status = 'disbursed'\nWHERE c.credit_status = 'approved'",
       "last_preview_value": 0.923863162286191,
+      "calculation_notes": "用额度按成功放款认定。同一用户多笔授信或支用仍只计一人。",
+      "as_of_mode": "current_only",
       "sql_tables": [
         "dwd_credit_application",
         "dwd_loan_application"
-      ],
-      "calculation_notes": "用额度按成功放款认定。同一用户多笔授信或支用仍只计一人。",
-      "as_of_mode": "current_only"
+      ]
     },
     {
       "metric_id": "credit_apply_user_cnt",
@@ -794,13 +794,13 @@
         "credit_suc_order_cnt"
       ],
       "formula": "ROUND(1.0 * {credit_suc_amt} / NULLIF({credit_suc_order_cnt}, 0), 2)",
-      "compiled_sql": "WITH _ref_0(val) AS (\nSELECT SUM(approved_amount) AS val FROM \"dwd_credit_application\" WHERE (credit_status = 'approved')\n), _ref_1(val) AS (\nSELECT COUNT(*) AS val FROM \"dwd_credit_application\" WHERE (credit_status = 'approved')\n)\nSELECT ROUND ( 1.0 * CAST((SELECT val FROM _ref_0) AS REAL) / NULLIF ( CAST((SELECT val FROM _ref_1) AS REAL) , 0 ) , 2 ) AS val",
+      "compiled_sql": "WITH part_0(val) AS (\nSELECT SUM(approved_amount) AS val FROM \"dwd_credit_application\" WHERE (credit_status = 'approved')\n), part_1(val) AS (\nSELECT COUNT(*) AS val FROM \"dwd_credit_application\" WHERE (credit_status = 'approved')\n) SELECT ROUND(1.0 * part_0.val / NULLIF(part_1.val, 0), 2) AS val FROM part_0, part_1",
       "last_preview_value": 14058.64,
+      "calculation_notes": "金额与获批笔数使用同一审批期间。“平均授信额度”按获批笔数平均并四舍五入到分。",
+      "as_of_mode": "current_only",
       "sql_tables": [
         "dwd_credit_application"
-      ],
-      "calculation_notes": "金额与获批笔数使用同一审批期间。“平均授信额度”按获批笔数平均并四舍五入到分。",
-      "as_of_mode": "current_only"
+      ]
     },
     {
       "metric_id": "credit_to_loan_order_rate",
