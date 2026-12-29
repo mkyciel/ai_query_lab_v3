@@ -291,7 +291,7 @@ def run_tool_loop(
     soft_timeout_sec: float = 25.0, verification_checklist: dict | None = None, recorder=None,
     eval_mode: bool = False, verified_qa_store=None,
 ) -> dict:
-    from .fallback import is_exploratory_probe_sql
+    from .fallback import DETAIL_SAMPLE_NOTICE, is_exploratory_probe_sql, is_unrequested_detail_sample
 
     verify_checklist = checklist if verification_checklist is None else verification_checklist
     budget = _LoopBudget(llm_caller or call_llm_audited, question, config, soft_timeout_sec, max_total_tokens)
@@ -401,14 +401,19 @@ def run_tool_loop(
                 recorder.finish_step(sql_step, exit_edge="submit_to_verify", raw_output=execution,
                                      output_summary=f"SQL 已执行，返回 {len(execution['rows'])} 行")
                 verify_step = recorder.start_step("verify", input_summary=f"核对模型 SQL 与返回结果（{len(execution['rows'])} 行）")
-            reviewer = review if not semantic_review_used and budget.available() else None
+            sample = is_unrequested_detail_sample(sql, verify_checklist, catalog, question)
+            reviewer = review if not sample and not semantic_review_used and budget.available() else None
             verification = verify(sql, execution, execution_db, reviewer)
+            if sample and verification["level"] != "security_blocked":
+                checked = VerificationResult(**verification)
+                checked.add("V7", DETAIL_SAMPLE_NOTICE)
+                verification = checked.finish()
             if recorder:
                 recorder.finish_step(verify_step, output_summary="已完成交付前核对",
                                      checks=flow_verification_checks(verification), raw_output=verification)
                 if verification["level"] == "security_blocked":
                     recorder.link(verify_step, "present", rejected=True)
-            if formal and execution.get("ok") and verification["level"] != "security_blocked":
+            if formal and execution.get("ok") and verification["level"] != "security_blocked" and not sample:
                 formal_submissions.append((sql, execution, verification))
                 if formal_attempts == 1:
                     first_submit_passed = verification["passed"]
@@ -542,7 +547,7 @@ def run_tool_loop(
 
     runnable_sql, runnable_result = runnable_trials[-1] if runnable_trials else (None, None)
     if (submission is None and not formal_submissions and runnable_sql
-            and not is_exploratory_probe_sql(runnable_sql, verify_checklist, catalog)):
+            and not is_exploratory_probe_sql(runnable_sql, verify_checklist, catalog, question=question)):
         verification = None
         if runnable_result.get("_trial_sample"):
             # 收口查询仍受数据库行数、超时和访问范围限制。

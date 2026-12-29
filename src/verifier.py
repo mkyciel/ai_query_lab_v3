@@ -2426,7 +2426,8 @@ def _check_filters(checklist, sql, analysis, result, semantic_reviewer, unresolv
         field_name = condition.get("field")
         if _filter_values(operator, value) is None and (value is not None or operator in {"in", "not_in", "between"}):
             label = field_name or condition.get("raw_text") or "未映射字段"
-            result.add("V4", f"查询清单中的筛选条件「{label}」取值格式有误，请按运算符提供标量或一维取值列表。")
+            result.add("V4", f"查询清单中的筛选条件「{label}」取值格式有误，请按运算符提供标量或一维取值列表。",
+                       "note" if condition.get("match") == "unmapped" or not field_name else "failed")
             continue
         condition = {**condition, "operator": operator}
         ref = _field_ref(analysis, field_name)
@@ -2510,8 +2511,11 @@ def _check_filters(checklist, sql, analysis, result, semantic_reviewer, unresolv
                 if matches:
                     continue
             label = condition.get("field") or _physical_field(ref)
-            result.add("V4", f"SQL 遗漏了查询清单中的筛选条件「{raw}」（对应字段 {label}），"
-                       "该条件未包含在所选指标固定口径中，请补充该条件后重试。")
+            if condition.get("match") == "unmapped" or not condition.get("field"):
+                result.add("V4", f"入口筛选条件「{raw}」未能与目录字段及 SQL 对应，请核对实际筛选范围。", "note")
+            else:
+                result.add("V4", f"SQL 遗漏了查询清单中的筛选条件「{raw}」（对应字段 {label}），"
+                           "该条件未包含在所选指标固定口径中，请补充该条件后重试。")
         elif section == "group_by":
             alternative = _field_ref(analysis, candidate.get("field"))
             if alternative is None and candidate.get("covered") is True and len(ref) == 1:
@@ -3059,7 +3063,7 @@ def _constant_join_filter(analysis, scope, term, join):
     return None
 
 
-def _calendar_output_groups(analysis, output):
+def _calendar_output_groups(analysis, output, expressions=None):
     alignments = {}
     for scope in analysis.active_scopes:
         for _, target, pairs in _join_key_pairs(analysis, scope):
@@ -3089,7 +3093,9 @@ def _calendar_output_groups(analysis, output):
     if not alignments:
         return matched
     # 只沿直接投影追踪，避免把经过变换的展示列当成同一个分组键。
-    pending = [(output, expression) for expression in _output_expressions(analysis, output)]
+    pending = [(output, expression) for expression in (
+        _output_expressions(analysis, output) if expressions is None else expressions
+    )]
     seen = set()
     while pending:
         scope, expression = pending.pop()
@@ -3466,33 +3472,6 @@ def _enum_variants(info, value, rule):
     return matches | {code}
 
 
-def _case_covers(node, info, variants):
-    if not isinstance(node, exp.Case):
-        return False
-    normalized = _normalizer(node.this) or any(_normalizer(part) for part in node.walk())
-    if not normalized:
-        return False
-    mappings = {}
-    for branch in node.args.get("ifs", ()):
-        output = _literal_value(branch.args.get("true"))
-        if not isinstance(output, str):
-            continue
-        if node.this is not None:
-            raw = _literal_value(branch.this)
-            values = (raw,) if raw is not None else ()
-        else:
-            predicate = _predicate(branch.this)
-            values = predicate[2] if predicate and predicate[1] in {"=", "in"} and _normalizer(predicate[0]) else ()
-        mappings.update((value, output) for value in values)
-    default = node.args.get("default")
-    return all(
-        mappings.get(value.strip().lower(),
-                     value.strip().lower() if _normalizer(default) else _literal_value(default))
-        == _enum_code(value, info)
-        for value in variants if isinstance(value, str)
-    )
-
-
 _CLEANING_FUNCTIONS = frozenset({
     "abs", "coalesce", "glob", "ifnull", "iif", "instr", "length", "like", "lower", "ltrim", "nullif",
     "replace", "round", "rtrim", "substr", "substring", "trim", "upper",
@@ -3500,7 +3479,7 @@ _CLEANING_FUNCTIONS = frozenset({
 
 
 def _equivalent_cleaning(origin, info, rule, values, operator):
-    """只在隔离的内存连接中，对同一规范码的目录写法求值。"""
+    """在隔离的内存连接中验证规范码的含义及其变体。"""
     if not info["enums"]:
         return False
     nodes = list(origin.walk())
@@ -3511,6 +3490,7 @@ def _equivalent_cleaning(origin, info, rule, values, operator):
     ):
         return False
     scalar = origin.transform(lambda node: exp.Placeholder(this="sample") if isinstance(node, exp.Column) else node)
+    normalized_sql = "SELECT " + scalar.sql(dialect="sqlite")
     if operator in _REVERSE:
         comparison = next(cls for cls, symbol in _OPERATORS.items() if symbol == operator)
         scalar = comparison(this=scalar, expression=exp.convert(values[0]))
@@ -3526,8 +3506,9 @@ def _equivalent_cleaning(origin, info, rule, values, operator):
     statement = "SELECT " + scalar.sql(dialect="sqlite")
     if len(statement) > 4096:
         return False
-    selected = {_enum_code(value, info) for value in values} & info["enums"].keys()
-    evaluated = set()
+    enums = info["enums"]
+    selected = {_enum_code(value, info) for value in values} & enums.keys()
+    codes = {str(code).strip().casefold() for code in enums}
     try:
         with closing(sqlite3.connect(":memory:")) as db:
             if hasattr(db, "setlimit"):
@@ -3535,46 +3516,39 @@ def _equivalent_cleaning(origin, info, rule, values, operator):
             db.set_authorizer(lambda action, _argument, name, *_context: sqlite3.SQLITE_OK if (
                 action == sqlite3.SQLITE_SELECT or action == sqlite3.SQLITE_FUNCTION and name in _CLEANING_FUNCTIONS
             ) else sqlite3.SQLITE_DENY)
-            for code, entry in info["enums"].items():
+            for code, entry in enums.items():
                 variants = _enum_variants(info, code, rule) | set(_raw_enum_aliases(entry, rule))
-                canonical = db.execute(statement, {"sample": code}).fetchone()[0]
-                if canonical is None or any(db.execute(statement, {"sample": value}).fetchone()[0] != canonical
-                                               for value in variants - {code}):
+                canonical = db.execute(normalized_sql, {"sample": code}).fetchone()[0]
+                output = str(canonical).strip().casefold() if canonical is not None else None
+                label = str(entry["label"]).strip().casefold() if entry.get("label") is not None else None
+                same_code = output == str(code).strip().casefold() or output not in codes and output == label
+                if canonical is None or not same_code:
+                    return False
+                # 分组比较清洗后的值，筛选比较实际谓词结果，允许 IN 并列同一码的不同写法。
+                canonical_match = db.execute(statement, {"sample": code}).fetchone()[0] if operator else canonical
+                if canonical_match is None or any(db.execute(statement, {"sample": value}).fetchone()[0] != canonical_match
+                                                  for value in variants - {code}):
                     return False
                 if operator in {"=", "in", "!=", "not_in"} and selected:
                     expected = (code in selected) != (operator in {"!=", "not_in"})
-                    if bool(canonical) != expected:
+                    if bool(canonical_match) != expected:
                         return False
-                evaluated.add(canonical)
     except (sqlite3.Error, SqlglotError, ValueError, OverflowError):
         return False
-    return bool(operator) or len(evaluated) == len(info["enums"])
+    return True
 
 
 def _cleaned(analysis, scope, expression, info, rule, values, operator=None):
     _, origin = analysis.origin(scope, expression)
     mode = rule.get("mode")
-    if mode == "enum_case_map":
-        variants = set()
-        for value in values or tuple(info["enums"]):
-            variants.update(_enum_variants(info, value, rule))
-            variants.update(_raw_enum_aliases(info["enums"].get(_enum_code(value, info), {}), rule))
-        if _case_covers(origin, info, variants):
-            return True
-        if _normalizer(origin) and isinstance(_unwrap(_unwrap(origin.this).this), exp.Column):
-            normalized = {value.strip(" ").translate(str.maketrans(
-                "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz",
-            )) if isinstance(value, str) else value for value in variants}
-            if operator in {"=", "in"}:
-                if normalized == set(values):
-                    return True
-            elif all(_enum_code(value, info) == value for value in normalized):
-                return True
-        if isinstance(origin, exp.Column) and operator in {"=", "in"} and variants == set(values):
-            return True
-        return _equivalent_cleaning(origin, info, rule, values, operator)
     raw_variants = (isinstance(origin, exp.Column) and bool(values) and bool(info["enums"])
                     and all(_enum_variants(info, value, rule) <= set(values) for value in values))
+    if mode == "enum_case_map":
+        if raw_variants and operator in {"=", "in"} and all(
+            set(_raw_enum_aliases(info["enums"].get(_enum_code(value, info), {}), rule)) <= set(values) for value in values
+        ):
+            return True
+        return _equivalent_cleaning(origin, info, rule, values, operator)
     if mode == "lower_trim":
         return (_normalizer(origin) or raw_variants or bool(rule.get("dirty_examples"))
                 and _equivalent_cleaning(origin, info, rule, values, operator))
@@ -3747,6 +3721,23 @@ def _conditional_years(analysis, scope, expression):
     return years
 
 
+def _previous_period_order(analysis, scope, window):
+    order = window.args.get("order")
+    if not order or not order.expressions:
+        return False
+    leading_order = order.expressions[0]
+    if bool(leading_order.args.get("desc")) != isinstance(window.this, exp.Lead):
+        return False
+    key = leading_order.this
+    refs = analysis.refs(scope, key)
+    if not refs:
+        return bool(_calendar_output_groups(analysis, scope, (key,)))
+    origin_scope, origin = analysis.origin(scope, key)
+    return (all((analysis.catalog.get_field(*ref) or {}).get("time_grain") for ref in refs)
+            and not _uses_aggregate(analysis, origin_scope, origin)
+            and (isinstance(origin, exp.Column) or bool(_time_grain(_sqlite_time_literals(analysis, origin_scope, origin)))))
+
+
 def _comparison_measures(analysis, scope, expression, grain, bindings=(), seen=frozenset(), *, month_over_month=False):
     expression = _unwrap(expression)
     if projection := analysis._scalar_projection(expression):
@@ -3771,7 +3762,7 @@ def _comparison_measures(analysis, scope, expression, grain, bindings=(), seen=f
         offset = _literal_value(shift) if shift is not None else 1
         expected = 1 if month_over_month else {"month": 12, "quarter": 4, "year": 1}.get(grain)
         valid_offset = offset == expected or not month_over_month and offset == 1 and expression.args.get("partition_by")
-        if expression.args.get("order") is not None and valid_offset:
+        if valid_offset and _previous_period_order(analysis, scope, expression):
             for origin, bound, periods, _, years in _comparison_measures(
                 analysis, scope, expression.this.this, grain, bindings, seen, month_over_month=month_over_month,
             ):
@@ -3900,16 +3891,17 @@ def _has_period_comparison(checklist, analysis, *, month_over_month=False):
     return False
 
 
-def _lag_windows(analysis, scope, expression, seen=frozenset()):
+def _previous_period_windows(analysis, scope, expression, seen=frozenset()):
     scope, expression = analysis.origin(scope, expression)
     key = (scope, id(expression))
     if key in seen:
         return
     for node in walk_in_scope(expression):
-        if isinstance(node, exp.Window) and isinstance(node.this, exp.Lag):
+        if (isinstance(node, exp.Window) and isinstance(node.this, (exp.Lag, exp.Lead))
+                and _previous_period_order(analysis, scope, node)):
             yield scope, node
         elif isinstance(node, exp.Column) and node is not expression:
-            yield from _lag_windows(analysis, scope, node, seen | {key})
+            yield from _previous_period_windows(analysis, scope, node, seen | {key})
 
 
 def _display_period(value, grain):
@@ -3944,7 +3936,7 @@ def _lag_where_cuts_baseline(analysis, scope, where, ref, grain, baseline):
 
 def _lag_loses_baseline(checklist, analysis, execution, derived):
     rows = execution.get("rows") or ()
-    if not rows or not analysis.scopes or not analysis.tree.find(exp.Lag):
+    if not rows or not analysis.scopes or not analysis.tree.find(exp.Lag, exp.Lead):
         return False
     shifts = {item.get("calc_type") for item in derived} & {"mom", "yoy"}
     if not shifts:
@@ -3970,7 +3962,7 @@ def _lag_loses_baseline(checklist, analysis, execution, derived):
                     for pos, fields in enumerate(refs)
                 ) for row in rows):
                     continue
-                for scope, window in _lag_windows(analysis, output, expression):
+                for scope, window in _previous_period_windows(analysis, output, expression):
                     order, where = window.args.get("order"), scope.expression.args.get("where")
                     if where is not None and order is not None and ref in analysis.refs(scope, order) and any(
                         _lag_where_cuts_baseline(analysis, scope, where, ref, grain, baseline) for baseline in baselines
@@ -4037,6 +4029,28 @@ def _ratio_divisions(analysis, *, scalar_cte_only=False):
         if (isinstance(node, exp.Div) and _aggregate_value(analysis, scope, node.this)
                 and _aggregate_value(analysis, scope, node.expression, scalar_cte_only=scalar_cte_only)):
             yield scope, node
+
+
+def _has_result_ratio(analysis):
+    if next(_ratio_divisions(analysis), None):
+        return True
+
+    def measure(scope, operand):
+        return _uses_aggregate(analysis, scope, operand) or any(
+            field.get("semantic_role") == "measure" for ref in analysis.refs(scope, operand)
+            if (field := analysis.catalog.get_field(*ref))
+        )
+
+    for scope, node in _projected_nodes(analysis):
+        if isinstance(node, exp.Div) and all(measure(scope, operand) for operand in (node.this, node.expression)):
+            # 支持宽表中的现成度量，也支持分组聚合配合窗口计算全局分母。
+            return True
+        if isinstance(node, exp.Avg) and isinstance(indicator := _unwrap(node.this), exp.Case):
+            outputs = [_literal_value(branch.args.get("true")) for branch in indicator.args.get("ifs", ())]
+            outputs.append(_literal_value(indicator.args.get("default")))
+            if set(outputs) == {0, 1} and analysis.refs(scope, indicator):
+                return True
+    return False
 
 
 def _conditional_aggregate_parent(node):
@@ -4146,16 +4160,18 @@ def _check_shape(checklist, analysis, execution, result):
             if not isinstance(actual, exp.Literal) or not actual.is_int or str(actual.this) != str(expected):
                 result.add("V7", f"查询清单要求限制返回 {expected} 行，请在交付查询中添加匹配的 LIMIT。")
     derived = checklist.get("derived_calcs") or []
+    if any(item.get("calc_type") in {"share", "ratio"} for item in derived) and not _has_result_ratio(analysis):
+        result.add("V7", "查询清单要求占比或比率，请用对应的分子和分母计算并返回结果。")
     if any(item.get("calc_type") == "yoy" for item in derived) and not _has_period_comparison(checklist, analysis):
-        result.add("V7", "同比查询须覆盖本期与上年同期，并在结果中返回两期的差值、比值或变化率。")
+        result.add("V7", "同比查询须覆盖本期与上年同期，并返回两期的差值、比值或变化率。若使用窗口函数，请按时间顺序取正确基期。")
     if any(item.get("calc_type") == "mom" for item in derived) and not _has_period_comparison(
         checklist, analysis, month_over_month=True,
     ):
-        result.add("V7", "环比查询须覆盖本期与上期，并在结果中返回两期的差值、比值或变化率。")
+        result.add("V7", "环比查询须覆盖本期与上期，并返回两期的差值、比值或变化率。若使用窗口函数，请按时间顺序取正确基期。")
     if not execution or execution.get("ok") is False:
         return
     if _lag_loses_baseline(checklist, analysis, execution, derived):
-        result.add("V7", "同一层 WHERE 过滤掉了 LAG() 的基期，导致首期对比值为空。"
+        result.add("V7", "同一层 WHERE 过滤掉了窗口函数的基期，导致首期对比值为空。"
                    "请先在 CTE 或子查询中计算窗口值，再把展示周期的 WHERE 移到外层。")
     if any(not _soft_binding(item) for item in checklist.get("group_by") or ()) and not any(
         analysis.group_expressions(scope) for scope in analysis.active_scopes

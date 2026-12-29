@@ -295,7 +295,6 @@ def _run_data(state, catalog, connector, context, as_of, config, thinking_mode, 
         result[key] = loop.get(key, 0)
     for key in ("first_submit_passed", "retry_passed"):
         result[key] = loop.get(key, False)
-    result["formal_submissions"] = loop.get("formal_submissions", [])
     return result
 
 
@@ -522,8 +521,7 @@ def run_query_v3(
     parents = [seq for seq in (data_parent, policy_parent) if seq is not None]
     recorder.start_step("present", previous_seq=parents or None, input_summary="整理查询结果")
     response = presenter.present_result(state.response_state(), catalog, as_of=as_of, recorder=recorder)
-    response.update(formal_submissions=state.result.get("formal_submissions", []),
-                    first_submit_passed=state.result.get("first_submit_passed", False),
+    response.update(first_submit_passed=state.result.get("first_submit_passed", False),
                     retry_passed=state.result.get("retry_passed", False))
     end = {"answered": "verified", "no_data": "no_data", "unverified_fallback": "unverified",
            "clarified": "clarify", "rejected": "rejected"}.get(response["status"], "error")

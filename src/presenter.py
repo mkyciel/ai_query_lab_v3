@@ -95,9 +95,13 @@ def _projections(sql, columns, catalog):
     except (SqlglotError, TypeError, AttributeError):
         return []
     scope = analysis.scopes[-1]
-    return [(_projection_field(analysis, scope, projection), projection,
-             projection.find(exp.AggFunc) is not None or _uses_aggregate(analysis, scope, projection))
-            for projection in analysis.tree.selects]
+    result = []
+    for projection in analysis.tree.selects:
+        expression = projection.unalias()
+        _, origin = analysis.origin(scope, expression)
+        result.append((_projection_field(analysis, scope, expression), origin,
+                       expression.find(exp.AggFunc) is not None or _uses_aggregate(analysis, scope, expression)))
+    return result
 
 
 def _projection_field(analysis, scope, projection):
@@ -146,7 +150,9 @@ def _column_meta(columns, checklist, metrics, catalog, sql, route, used_tables):
             kind = calculation.get("calc_type")
             meta.append((_CALC_LABEL.get(kind) or "对比值", "%" if kind in {"mom", "yoy", "share", "ratio"} else ""))
             continue
-        if column:
+        if isinstance(projection, exp.Count) or isinstance(projection, exp.Filter) and isinstance(projection.this, exp.Count):
+            meta.append(("数量", "笔"))
+        elif column:
             meta.append((column.get("business_name") or f"结果列 {index + 1}", column.get("unit_or_enum", "")))
         elif projection and projection.find(exp.Count):
             meta.append(("数量", "笔"))
@@ -563,8 +569,19 @@ def present_result(query_state: dict, catalog: CatalogStore, *, as_of: str = DEF
     used_tables = query_state.get("used_tables") or verification.get("used_tables") or []
     used_fields = query_state.get("used_fields") or ([] if fallback else verification.get("used_fields") or [])
     columns, rows = execution.get("columns", []), execution.get("rows", [])
-    metrics = _metric_summary(checklist, catalog)
-    meta = _column_meta(columns, checklist, metrics, catalog, sql, query_state.get("route"), used_tables)
+    show_chart = sql and not attribution and query_state.get("route") not in {"policy_qa", "attribution_loop"} and (
+        status in {"answered", "no_data", "unverified_fallback"}
+    )
+    display_checklist, card = checklist, None
+    if show_chart:
+        unused = [*(checklist.get("unused_inferred_metrics") or ()), *(verification.get("unused_inferred_metrics") or ())]
+        card = build_caliber_card({**checklist, "unused_inferred_metrics": unused}, used_tables, catalog,
+                                  as_of=as_of, sql=sql, advisory_hints=advisory_hints)
+        adopted = {item["metric_id"] for item in (card or {}).get("metrics", ())}
+        display_checklist = {**checklist, "metrics": [item for item in checklist.get("metrics") or ()
+                                                      if not item.get("metric_id") or item["metric_id"] in adopted]}
+    metrics = _metric_summary(display_checklist, catalog)
+    meta = _column_meta(columns, display_checklist, metrics, catalog, sql, query_state.get("route"), used_tables)
     formatted = [[_format(value, meta[index][1] or "") if index < len(meta) else str(value)
                   for index, value in enumerate(row)] for row in rows]
     notice, empty_message = _cutoff(checklist, catalog, used_tables, as_of, execution, verification)
@@ -604,7 +621,7 @@ def present_result(query_state: dict, catalog: CatalogStore, *, as_of: str = DEF
              "待确认" if status == "clarified" else PARTIAL_EVIDENCE_BADGE if verification.get("status") == "partial_evidence"
              else "已核实" if verification.get("status") == "passed" and (sql or attribution) else None)
     unverified_reason = query_state.get("unverified_reason")
-    summary = build_query_conditions_summary(checklist, catalog, sql=sql, as_of=as_of) if sql and status != "rejected" else None
+    summary = build_query_conditions_summary(display_checklist, catalog, sql=sql, as_of=as_of) if sql and status != "rejected" else None
     notes = list(dict.fromkeys(checklist.get("chosen_caliber_notes") or ())) if not sql else []
     caliber = "；".join(notes) + "。" if notes else None
     if fallback:
@@ -648,21 +665,14 @@ def present_result(query_state: dict, catalog: CatalogStore, *, as_of: str = DEF
     }
     if recorder:
         recorder.finish_step(recorder.last_seq(), output_summary=badge or "已整理回答")
-    if sql and not attribution and query_state.get("route") not in {"policy_qa", "attribution_loop"} and (
-        status in {"answered", "no_data", "unverified_fallback"}
-    ):
+    if show_chart:
         if recorder:
             recorder.link(recorder.last_seq(), "chart")
             chart_step = recorder.start_step("chart", input_summary=f"查数结果 {len(rows)} 行 × {len(columns)} 列（核对标记：{badge or '未标记'}）")
         chart_rows = [] if status == "no_data" else rows
-        spec = recommend_chart(checklist, columns, chart_rows, catalog, verification_badge=badge,
+        spec = recommend_chart(display_checklist, columns, chart_rows, catalog, verification_badge=badge,
                                value_units=dict(zip(columns, (unit for _, unit in meta))))
-        unused = [*(checklist.get("unused_inferred_metrics") or ()), *(verification.get("unused_inferred_metrics") or ())]
-        card = build_caliber_card({**checklist, "unused_inferred_metrics": unused}, used_tables, catalog,
-                                  as_of=as_of, sql=sql, advisory_hints=advisory_hints)
-        adopted = {item["metric_id"] for item in (card or {}).get("metrics", ())}
-        response.update(chart_spec=spec, caliber_card=card,
-                        metric_summary=[item for item in metrics if item["metric_id"] is None or item["metric_id"] in adopted])
+        response.update(chart_spec=spec, caliber_card=card)
         if recorder:
             recorder.finish_step(chart_step, output_summary=spec.get("unverified_chart_warning") or "已推荐展示方式",
                                  raw_output={"图表规格": spec, "口径卡": response["caliber_card"]})

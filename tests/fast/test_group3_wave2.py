@@ -11,12 +11,15 @@ from unittest.mock import Mock, patch
 
 from catalog.store import CatalogStore
 from chart_recommender import build_caliber_card
+from db_connector import SQLiteConnector
 from pipeline import run_query_v3
 from presenter import build_query_conditions_summary, present_result
 from project_paths import WEB_DIR
 from session_store import SessionStore, _turn_context, rewrite_followup_question, update_session_snapshot
 from tools import run_phase1_eval
 from verifier import verify_before_delivery
+
+from tests.fast.test_pipeline import _response, _tool
 
 
 _AS_OF = "2026-10-15"
@@ -89,6 +92,41 @@ class Group3Wave2Tests(unittest.TestCase):
         self.assertEqual(result["metric_summary"], [])
         self.assertEqual(result["caliber_card"]["sources"][0]["table"], "dwd_user_info")
 
+    def test_display_and_chart_only_use_metrics_adopted_by_the_sql(self):
+        metric_id = "loan_suc_amt"
+        card = self.catalog.get_metric(metric_id)
+        metric = {"metric_id": metric_id, "match": "inferred"}
+        unrelated = "SELECT COUNT(*) AS val FROM dwd_user_info"
+        same_table_count = ("WITH counts AS (SELECT COUNT(disbursed_amount) AS n FROM dwd_loan_application) "
+                            "SELECT n AS val FROM counts")
+        adopted = "SELECT SUM(disbursed_amount) AS val FROM dwd_loan_application"
+        for sql, hints, stale, expected in ((unrelated, [], [], False), (same_table_count, _HINTS, [], False),
+                                            (same_table_count, [], [metric_id], False), (adopted, [], [], True)):
+            with self.subTest(sql=sql, hints=hints, stale=stale):
+                result = present_result({
+                    "status": "answered", "sql": sql,
+                    "checklist": {"metrics": [metric]},
+                    "verification": {"passed": True, "advisory_hints": hints, "unused_inferred_metrics": stale},
+                    "execution_result": {"columns": ["val"], "rows": [[42]]},
+                }, self.catalog, as_of=_AS_OF)
+                self.assertEqual(result["display_columns"] == [card["name"]], expected)
+                self.assertEqual(result["chart_spec"]["unit"] == card["unit"], expected)
+                self.assertEqual(result["formatted_rows"], [["42.00" if expected else "42"]])
+                self.assertEqual(bool(result["caliber_card"]["metrics"]), expected)
+
+    def test_nonfinite_formal_submission_serializes_through_public_response(self):
+        connector = SQLiteConnector()
+        sql = "SELECT 1e999 AS val"
+        caller = Mock(side_effect=[_response('{"intent":"data_query","metrics":[{"raw_text":"数值"}]}'),
+                                   _response(calls=[_tool("submit_answer", sql)])])
+        result = run_query_v3("计算数值", catalog=self.catalog, connector=connector, eval_mode=True, llm_caller=caller)
+        self.assertTrue(result["first_submit_passed"])
+        self.assertFalse(result["retry_passed"])
+        self.assertEqual(result["rows"], [[None]])
+        self.assertEqual(result["formatted_rows"], [["非有限数值"]])
+        self.assertNotIn("formal_submissions", result)
+        json.dumps(result, ensure_ascii=False, allow_nan=False)
+
     @unittest.skipUnless(_JSC.is_file(), "当前环境没有 JavaScriptCore 命令行")
     def test_answer_card_renders_both_advisories_after_the_answer(self):
         source = (WEB_DIR / "app.js").read_text(encoding="utf-8")
@@ -122,11 +160,12 @@ class Group3Wave2Tests(unittest.TestCase):
         catalog.get_metric.side_effect = {
             "a": {"source_table": "source_a"},
             "b": {"primary_tables": ["source_b"]},
+            "main_only": {"main_table": "source_b"},
             "combined": {"primary_tables": ["source_a", "source_b"], "depends_on": ["a", "b"]},
             "direct_combined": {"source_table": "source_a", "primary_tables": ["source_a", "source_b"],
                                 "depends_on": ["a", "b"]},
         }.get
-        checklist = {"metrics": [{"metric_id": key} for key in ("a", "b", "combined", "direct_combined")]}
+        checklist = {"metrics": [{"metric_id": key} for key in ("a", "b", "main_only", "combined", "direct_combined")]}
 
         def included(card):
             return [metric["metric_id"] for metric in card["metrics"]]
@@ -138,9 +177,9 @@ class Group3Wave2Tests(unittest.TestCase):
         sql = "SELECT COUNT(*) FROM source_a UNION ALL SELECT COUNT(*) FROM source_b"
         card = build_caliber_card({**checklist, "unused_inferred_metrics": ["a"]}, [], catalog, as_of=_AS_OF, sql=sql,
                                   advisory_hints=[{"type": "inferred_metric_not_used", "metric_id": "b"}])
-        self.assertEqual(included(card), ["combined", "direct_combined"])
+        self.assertEqual(included(card), ["main_only", "combined", "direct_combined"])
         self.assertEqual(included(build_caliber_card(checklist, [], catalog, as_of=_AS_OF)),
-                         ["a", "b", "combined", "direct_combined"])
+                         ["a", "b", "main_only", "combined", "direct_combined"])
 
     def test_followup_context_carries_only_verified_sql_and_user_choices(self):
         turn = {"status": "answered", "verification_badge": "已核实", "sql": "SELECT COUNT(*) FROM sample_events",

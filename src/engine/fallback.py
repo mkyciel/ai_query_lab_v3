@@ -37,6 +37,41 @@ from .tool_loop import (
 )
 
 
+_ROW_COUNT = r"[0-9零〇一二两三四五六七八九十百千]+"
+_ROW_UNIT = r"(?:[行条笔项名件张人]|个(?!\s*[年月周天日季度]))"
+_ROW_LIMIT_REQUEST = re.compile(
+    rf"(?:前|后|最多|至多|不超过)\s*{_ROW_COUNT}\s*(?={_ROW_UNIT}|[的，。？！,?!]|$)"
+    rf"|(?:取|列出|只看|只要|保留)\s*{_ROW_COUNT}\s*{_ROW_UNIT}"
+    rf"|(?:\btop|\bfirst|\blast|\blimit)\s*[- ]?\s*{_ROW_COUNT}\b", re.I,
+)
+DETAIL_SAMPLE_NOTICE = "SQL 仅返回少量明细样本，请移除未要求的 LIMIT 并提交完整结果。"
+
+
+def _requests_row_limit(checklist, question):
+    return bool(checklist.get("sort_limit") or _ROW_LIMIT_REQUEST.search(question))
+
+
+def is_unrequested_detail_sample(sql, checklist, catalog, question):
+    """识别交付 SQL 最外层的极小明细抽样。"""
+    if _requests_row_limit(checklist, question):
+        return False
+    try:
+        tree = sqlglot.parse_one(sql, read="sqlite")
+        limit = tree.args.get("limit") if isinstance(tree, exp.Query) else None
+        size = limit.expression if limit is not None else None
+        if not (isinstance(size, exp.Literal) and size.is_int and 1 <= int(size.this) <= 5):
+            return False
+        analysis = _SQLAnalysis(tree, catalog)
+    except (SqlglotError, TypeError, ValueError):
+        return False
+    if not analysis.scopes or not analysis.active_tables:
+        return False
+    output = analysis.scopes[-1]
+    return (not any(analysis.group_expressions(scope) for scope in _source_scopes(analysis, output))
+            and not any(_uses_aggregate(analysis, scope, expression)
+                        for scope, expression in _result_expressions(analysis, output)))
+
+
 def _wanted_tables(checklist, catalog, *, include_related=False):
     names = [(checklist.get("requested_source") or {}).get("table")]
     for item in checklist.get("metrics") or ():
@@ -91,7 +126,7 @@ def _requests_time_extrema(metrics, catalog):
     return False
 
 
-def is_exploratory_probe_sql(sql: str, checklist: dict, catalog: CatalogStore) -> bool:
+def is_exploratory_probe_sql(sql: str, checklist: dict, catalog: CatalogStore, *, question: str = "") -> bool:
     """仅用 SQL 结构和目录判断明显不符合交付形态的试探查询。"""
     try:
         tree = sqlglot.parse_one(sql, read="sqlite")
@@ -101,7 +136,7 @@ def is_exploratory_probe_sql(sql: str, checklist: dict, catalog: CatalogStore) -
     if not analysis.scopes:
         return True
     limit = tree.args.get("limit")
-    if not checklist.get("sort_limit") and limit is not None:
+    if not _requests_row_limit(checklist, question) and limit is not None:
         size = limit.expression
         if isinstance(size, exp.Literal) and size.is_int and 0 <= int(size.this) <= 20:
             return True
@@ -191,6 +226,8 @@ def _regenerate(question, checklist, toolbox, execution_db, as_of, config, calle
             return {"status": "error", "reason": "模型未返回可执行的 SQL。"}
         tables = execution_db.check_scope(sql)
         execution = execution_db.execute_readonly(sql, context=toolbox._query_context())
+        if is_unrequested_detail_sample(sql, checklist, toolbox.catalog, question):
+            return {"status": "error", "reason": DETAIL_SAMPLE_NOTICE}
     except SecurityViolationError as error:
         return rejected_result(toolbox.catalog, as_of, execution_verification(error))
     except (TimeoutError, RuntimeError, ValueError, OSError):
@@ -249,8 +286,10 @@ def run_fallback(
 
     if (last_verification or {}).get("level") == "security_blocked":
         return finish(rejected_result(catalog, as_of, last_verification))
-    if formal_submissions:
-        sql, execution, verification = formal_submissions[0]
+    formal = next((item for item in formal_submissions
+                   if not is_unrequested_detail_sample(item[0], checklist, catalog, question)), None)
+    if formal:
+        sql, execution, verification = formal
         reason = _unverified_reason(verification)
         return finish({
             "status": "unverified_fallback", "sql": sql, "execution_result": execution,
@@ -281,7 +320,7 @@ def run_fallback(
     previous = None
     trials = runnable_trials if runnable_trials is not None else [(last_runnable_sql, last_runnable_result)]
     for sql, execution in reversed(trials):
-        if not sql or is_exploratory_probe_sql(sql, checklist, catalog):
+        if not sql or is_exploratory_probe_sql(sql, checklist, catalog, question=question):
             continue
         try:
             previous = _reuse_trial(sql, execution, toolbox, execution_db)

@@ -1800,6 +1800,22 @@ def _time_events(checklist, question, metric_by_id, tables, catalog, *, scope=No
     mapped = [(item, metric_by_id[item["metric_id"]]) for item in checklist["metrics"]
               if item["metric_id"] in metric_by_id]
     source = (checklist["requested_source"] or {}).get("table")
+    named_mentions = []
+    if not mapped and checklist["time_conditions"]:
+        for name, table in available.items():
+            terms = (name, table.get("name"), *table.get("source_aliases", ()), *table.get("search_aliases", ()))
+            named_mentions.extend((name, *span) for term in terms if _term(term, question)
+                                  for span in _original_spans(question, term))
+    named_tables = {}
+    for name, left, right in named_mentions:
+        # 同一处原文优先保留覆盖范围更完整的目录名称。
+        if not any(start <= left and right <= end and (start, end) != (left, right)
+                   for _, start, end in named_mentions):
+            named_tables.setdefault(name, []).append((left, right))
+    named_table = next(iter(named_tables)) if len(named_tables) == 1 else None
+    if named_table and (available[named_table].get("validity_interval") or available[named_table].get("default_time_field")
+                        or sum(bool(field.get("clarify_candidate")) for field in by_table.get(named_table, ())) < 2):
+        named_table = None
     event_text = _time_evidence_text(question, [item for item, _ in mapped], [card for _, card in mapped], fields)
     related = {item.get("target_table") for item in checklist["exists_conditions"]}
     single_period = sum(item.get("time_mode") != "as_of_snapshot" for item in checklist["time_conditions"]) == 1
@@ -1836,8 +1852,8 @@ def _time_events(checklist, question, metric_by_id, tables, catalog, *, scope=No
         defaults = {card.get("default_time_field") for _, card in chosen} & by_ref.keys()
         metric_default = next(iter(defaults)) if len(defaults) == 1 else None
         mains = {source} if source else {_main_table(card) for _, card in chosen} - {None}
-        if not mains and free_table:
-            mains = {free_table}
+        if not mains and (free_table or named_table):
+            mains = {free_table or named_table}
         main = next(iter(mains)) if len(mains) == 1 else None
         hint_ref = condition.get("time_event") or ""
         hint = by_ref.get(hint_ref) or by_ref.get(f"{main}.{hint_ref}")
@@ -1851,6 +1867,7 @@ def _time_events(checklist, question, metric_by_id, tables, catalog, *, scope=No
         table_default = default if "." in default else f"{table_name}.{default}"
         table_default = table_default if table_default in by_ref else None
         snapshot = condition.get("time_mode") == "as_of_snapshot"
+        named_ambiguity = named_table is not None and table_name == named_table and not snapshot
 
         def reachable(target):
             return all(name == target or catalog.find_join_paths([name, target], scope=scope, safe_only=True)
@@ -1861,7 +1878,7 @@ def _time_events(checklist, question, metric_by_id, tables, catalog, *, scope=No
             question, evidence, available[hint["table"]], hint, condition.get("as_of") or DEFAULT_AS_OF,
         )
         explicit = False
-        if hint and (supported or not defaults and hint["table"] == main):
+        if hint and (supported or not named_ambiguity and not defaults and hint["table"] == main):
             event = None
             if reachable(hint["table"]):
                 matches = _time_matches(by_table[hint["table"]], evidence) if supported else []
@@ -1873,6 +1890,8 @@ def _time_events(checklist, question, metric_by_id, tables, catalog, *, scope=No
             fallback = table_default if source else metric_default or table_default
             search = _mask_spans(event_text if chosen and not source else question,
                                  _negated_evidence_spans(question, evidence))
+            if named_ambiguity:
+                search = _mask_spans(search, named_tables[named_table])
             local = _local_text(condition.get("raw_text"), search, condition.get("span"))
             matches = [] if snapshot else _time_matches(pool, local)
             if not matches and not snapshot and mains and not source:

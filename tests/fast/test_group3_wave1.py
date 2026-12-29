@@ -6,9 +6,11 @@ from unittest.mock import Mock, patch
 
 from catalog.store import CatalogStore
 from db_connector import SQLiteConnector
+from engine.fallback import run_fallback
 from engine.tool_loop import run_tool_loop
 from intake_router import _candidate_digest, _intake_messages, _time_events, analyze_and_route, dump_json
 from pipeline import run_query_v3
+from time_resolver import extract_time_coverage
 from verifier import verify_before_delivery
 
 from tests.fast.test_pipeline import _response, _tool
@@ -127,6 +129,43 @@ class Group3Wave1Tests(unittest.TestCase):
                              self.catalog, free_table=table["table"])
                 self.assertEqual(bool(checklist["ambiguities"]), not interval)
 
+    def test_iso_cutoffs_bind_the_named_snapshot_day_only(self):
+        for raw, day in (("截至 2027-01-15", "2027-01-15"), ("截止2026-12-31", "2026-12-31"),
+                         ("截至到 2026-06-30", "2026-06-30")):
+            with self.subTest(raw=raw):
+                coverage = extract_time_coverage(raw, "2026-12-31")
+                self.assertEqual(coverage["unrecognized"], [])
+                bound, = coverage["resolved"]
+                self.assertEqual((bound["time_mode"], bound["as_of"], bound["span"]),
+                                 ("as_of_snapshot", day, [0, len(raw)]))
+                self.assertIsNone(bound["start"])
+                self.assertIsNone(bound["end_exclusive"])
+        self.assertEqual(extract_time_coverage("2026-06-30")["resolved"][0]["time_mode"], "range")
+        self.assertFalse(extract_time_coverage("截至到 2026-02-30")["resolved"])
+        result = self.route("截至 2026-06-30 登记记录有多少？", metrics=[{"raw_text": "登记记录"}],
+                            time_conditions=[{"raw_text": "截至 2026-06-30"}])
+        self.assertFalse(result["checklist"].get("time_conflict_notice"))
+        self.assertEqual(result["checklist"]["time_conditions"][0]["as_of"], "2026-06-30")
+
+    def test_unmapped_measure_on_named_table_clarifies_time_event(self):
+        table = self.catalog.get_table("dwd_coll_ptp")
+        expected = {f"{table['table']}.{name}" for name, field in table["fields"].items()
+                    if field.get("clarify_candidate")}
+        for name in (table["table"], table["name"], table["source_aliases"][0], table["search_aliases"][0]):
+            with self.subTest(name=name):
+                result = self.route(f"2026年9月一共有多少笔{name}？", metrics=[{"raw_text": f"{name}笔数"}],
+                                    time_conditions=[{"raw_text": "2026年9月", "time_event": next(iter(sorted(expected))),
+                                                      "evidence_text": name}])
+                self.assertIsNone(result["checklist"]["metrics"][0]["metric_id"])
+                self.assertEqual(result["route"], "clarify")
+                self.assertEqual({item["field"] for item in result["clarification"]["options"]}, expected)
+        for question in ("2026年9月一共有多少笔记录？", "2026年9月按承诺到期日统计 ptp 有多少笔？",
+                         "2026年9月一共有多少笔 ptp 和授信申请？"):
+            with self.subTest(question=question):
+                result = self.route(question, metrics=[{"raw_text": "记录笔数"}],
+                                    time_conditions=[{"raw_text": "2026年9月"}])
+                self.assertIsNone(result["clarification"])
+
     def test_catalog_primary_key_supplements_physical_keys_except_validity_tables(self):
         with patch.object(self.catalog, "_unique_keys", {
             "dwd_credit_application": [frozenset({"bureau_snapshot_id"})],
@@ -187,6 +226,18 @@ class Group3Wave1Tests(unittest.TestCase):
         result = self.verify(siblings)
         self.assertIn("未在目录中登记", result["retry_prompt"])
 
+    def test_unmapped_filters_are_advisory_and_exact_filters_still_block(self):
+        sql = "SELECT COUNT(*) FROM dwd_loan_application"
+        raw = {"raw_text": "12期", "operator": "=", "value": 12}
+        for condition, query in ((dict(raw, match="unmapped", field="dwd_loan_application.term_months"), sql),
+                                 (dict(raw, field=None), sql + " WHERE term_months = 12"),
+                                 (dict(raw, field="", value={"value": 12}), sql)):
+            with self.subTest(condition=condition):
+                self.assertTrue(self.verify(query, filters=[condition])["passed"])
+        exact = dict(raw, match="exact", field="dwd_loan_application.term_months")
+        self.assertFalse(self.verify(sql, filters=[exact])["passed"])
+        self.assertTrue(self.verify(sql + " WHERE term_months = 12", filters=[exact])["passed"])
+
     def test_two_advisories_are_structured_and_feature_flag_can_downgrade(self):
         sql = "SELECT COUNT(*) FROM dwd_user_info"
         checklist = {"metrics": [{"metric_id": "loan_suc_amt", "match": "inferred"}],
@@ -222,6 +273,22 @@ class Group3Wave1Tests(unittest.TestCase):
             self.assertFalse(result["passed"], result["issues"])
             self.assertIn("脏码值", result["retry_prompt"])
 
+    def test_enum_cleaning_preserves_the_registered_meaning_of_every_code(self):
+        expression = ("CASE lower(trim(action_type)) WHEN '短信' THEN 'sms' "
+                      "WHEN 'phone' THEN '{phone}' WHEN 'in_app' THEN '{in_app}' ELSE lower(trim(action_type)) END")
+        for phone, in_app, expected in (("PHONE", "IN_APP", True), ("in_app", "phone", False)):
+            cleaned = expression.format(phone=phone, in_app=in_app)
+            for sql in (f"SELECT {cleaned}, COUNT(*) FROM dwd_coll_action GROUP BY 1",
+                        f"SELECT COUNT(*) FROM dwd_coll_action WHERE ({cleaned}) = 'sms'"):
+                with self.subTest(phone=phone, sql=sql):
+                    result = self.verify(sql)
+                    self.assertEqual(result["passed"], expected, result["issues"])
+        labels = ("CASE WHEN lower(trim(gender)) IN ('male', '男') THEN '{}' "
+                  "WHEN lower(trim(gender)) IN ('female', '女') THEN '{}' ELSE '未知' END")
+        for male_label, female_label, expected in (("男", "女", True), ("女", "男", False)):
+            result = self.verify(f"SELECT {labels.format(male_label, female_label)}, COUNT(*) FROM dwd_user_info GROUP BY 1")
+            self.assertEqual(result["passed"], expected, result["issues"])
+
     def test_fixed_conditions_can_use_one_output_and_must_coexist_in_that_output(self):
         card = self.catalog.get_metric("loan_suc_amt")
         card["base_where"] = ["loan_status = 'disbursed'", "term_months = 12"]
@@ -237,10 +304,19 @@ class Group3Wave1Tests(unittest.TestCase):
 
     def test_shape_notes_do_not_replace_comparison_or_execution_checks(self):
         sql = "SELECT COUNT(*) FROM dwd_user_info"
-        result = self.verify(sql, metrics=[{"raw_text": "汇总一"}, {"raw_text": "汇总二"}],
-                             derived_calcs=[{"calc_type": "share"}])
-        self.assertTrue(result["passed"])
-        self.assertEqual(len([issue for issue in result["issues"] if issue["severity"] == "note"]), 2)
+        rate = ("SELECT 1.0 * COUNT(CASE WHEN channel IS NOT NULL THEN 1 END) / COUNT(*) "
+                "FROM dwd_user_info")
+        for kind in ("share", "ratio"):
+            with self.subTest(kind=kind):
+                metrics = [{"raw_text": "汇总一"}, {"raw_text": "汇总二"}]
+                derived = [{"calc_type": kind}]
+                result = self.verify(rate, metrics=metrics, derived_calcs=derived)
+                self.assertTrue(result["passed"], result["issues"])
+                self.assertEqual(len([issue for issue in result["issues"] if issue["severity"] == "note"]), 2)
+                for wrong in (sql, sql.replace("COUNT(*)", "COUNT(*) / 100.0")):
+                    self.assertFalse(self.verify(wrong, derived_calcs=derived)["passed"])
+        window_ratio = "SELECT COUNT(*) * 1.0 / SUM(COUNT(*)) OVER () FROM dwd_user_info GROUP BY channel"
+        self.assertTrue(self.verify(window_ratio, derived_calcs=[{"calc_type": "share"}])["passed"])
         self.assertFalse(self.verify(sql, derived_calcs=[{"calc_type": "yoy"}])["passed"])
         self.assertFalse(self.verify(sql, derived_calcs=[{"calc_type": "mom"}])["passed"])
         period = {"start": "2026-02-01", "end_exclusive": "2026-04-01", "time_event_explicit": False}
@@ -252,6 +328,12 @@ class Group3Wave1Tests(unittest.TestCase):
         self.assertTrue(self.verify(window, time_conditions=[period], derived_calcs=[calc])["passed"])
         wrong = self.verify(window.replace("LAG(n)", "LAG(n, 2)"), time_conditions=[period], derived_calcs=[calc])
         self.assertIn("V7", {issue["rule_id"] for issue in wrong["issues"] if issue["severity"] == "failed"})
+        for function, key, expected in (("LAG", "n", False), ("LAG", "ym DESC", False),
+                                        ("LEAD", "ym", False), ("LEAD", "ym DESC", True)):
+            with self.subTest(function=function, key=key):
+                variant = window.replace("LAG", function).replace("ORDER BY ym", f"ORDER BY {key}")
+                result = self.verify(variant, time_conditions=[period], derived_calcs=[calc])
+                self.assertEqual(result["passed"], expected, result["issues"])
         result = verify_before_delivery({"metrics": [{"raw_text": "汇总记录"}]}, sql, {"ok": False},
                                         self.catalog, self.connector)
         self.assertFalse(result["passed"])
@@ -269,7 +351,7 @@ class Group3Wave1Tests(unittest.TestCase):
                               llm_caller=caller, eval_mode=True, shadow_fallback=True)
         self.assertEqual(result["status"], "unverified_fallback")
         self.assertEqual(result["sql"], sql)
-        self.assertEqual([item[0] for item in result["formal_submissions"]], [sql, later, later])
+        self.assertNotIn("formal_submissions", result)
         self.assertFalse(result["first_submit_passed"])
         self.assertFalse(result["retry_passed"])
         self.assertEqual(caller.call_count, 4)
@@ -291,3 +373,28 @@ class Group3Wave1Tests(unittest.TestCase):
                 self.assertEqual(result["first_submit_passed"], first)
                 self.assertEqual(result["retry_passed"], retry)
                 self.assertEqual([item[0] for item in result["formal_submissions"]], [valid] if first or retry else [])
+
+    def test_unrequested_tiny_detail_sample_is_retried_and_excluded_from_fallback(self):
+        probe = "SELECT register_time FROM dwd_user_info LIMIT 5"
+        complete = "SELECT COUNT(*) FROM dwd_user_info LIMIT 1"
+        checklist = {"metrics": [{"raw_text": "登记记录"}]}
+        caller = Mock(side_effect=[_response(calls=[_tool("submit_answer", probe)]),
+                                   _response(calls=[_tool("submit_answer", complete)])])
+        result = run_tool_loop("前5个月的登记记录有多少？", checklist, self.catalog, self.connector, llm_caller=caller)
+        self.assertEqual(result["sql"], complete)
+        self.assertFalse(result["first_submit_passed"])
+        self.assertTrue(result["retry_passed"])
+        self.assertEqual([item[0] for item in result["formal_submissions"]], [complete])
+        self.assertTrue(any("完整结果" in message.get("content", "") for message in caller.call_args.args[2]))
+        for question in ("列出前5条记录", "最多 5 条登记记录", "取一条登记记录"):
+            result = run_tool_loop(question, checklist, self.catalog, self.connector,
+                                   llm_caller=Mock(return_value=_response(calls=[_tool("submit_answer", probe)])))
+            self.assertEqual(result["sql"], probe)
+            self.assertTrue(result["first_submit_passed"])
+
+        execution = self.connector.execute_readonly(probe)
+        result = run_fallback("登记记录有多少？", checklist, self.catalog, self.connector,
+                              last_runnable_sql=probe, last_runnable_result=execution, last_verification=None,
+                              formal_submissions=[(probe, execution, {})], llm_caller=Mock(return_value=_response(probe)))
+        self.assertEqual(result["status"], "error")
+        self.assertIn("完整结果", result["reason"])

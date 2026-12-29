@@ -231,13 +231,11 @@ def build_caliber_card(checklist, used_tables, catalog, *, as_of, sql=None, advi
             continue
         metric = catalog.get_metric(metric_id)
         if metric:
-            source = (metric.get("source_table") or "").casefold()
+            sources = {name.casefold() for key in ("source_table", "main_table") if (name := metric.get(key))}
             primary = {table.casefold() for table in metric.get("primary_tables") or ()}
             composite = metric.get("depends_on") or metric.get("compose_mode")
-            matched = source in actual or bool(primary and (
-                primary <= actual if composite else primary & actual
-            ))
-            if (actual or statement is not None) and not matched:
+            matches_primary = bool(primary) and (primary <= actual if composite else not sources and bool(primary & actual))
+            if (actual or statement is not None) and not (sources & actual or matches_primary):
                 continue
             metrics.append({
                 "metric_id": metric_id,

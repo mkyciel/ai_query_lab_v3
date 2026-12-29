@@ -31,6 +31,7 @@ _EXPRESSIONS = re.compile(
     rf"|(?P<to_date>(?P<to_date_period>年初|今年|本年|{_RELATIVE_PERIOD})"
     r"\s*(?:以来|至今|截至(?:目前|观测日|现在)))"
     r"|(?P<snapshot>(?:截至|截止到)\s*(?:目前|观测日|现在)|到\s*现在|现在|目前)"
+    r"|(?:截至|截止)到?[^\S\r\n]*(?P<snapshot_day>[0-9]{4}-[0-9]{2}-[0-9]{2})(?![0-9])"
     rf"|{_NUMBER_BOUNDARY}(?P<calendar_edge>(?:(?P<cutoff>截至|截止到)\s*)?"
     rf"(?:(?:(?P<edge_year>{_YEAR})\s*)?(?P<edge_month>[0-9]{{1,2}})\s*月[底末]"
     r"|(?P<boundary_year>[0-9]{4})\s*年(?P<year_part>[底末初])))"
@@ -177,6 +178,9 @@ def _resolve_atom(match, observed, tomorrow, context_year, previous_period):
         return "range", tomorrow, end, year
     if match["snapshot"]:
         return "as_of_snapshot", None, None, None
+    if match["snapshot_day"]:
+        snapshot = date.fromisoformat(match["snapshot_day"])
+        return "as_of_snapshot", snapshot, None, snapshot.year
     if match["calendar_edge"]:
         reference = match["edge_year"] or match["boundary_year"]
         explicit_year = _year(reference, observed) if reference else None
@@ -253,7 +257,7 @@ def _resolve_group(parts, observed, tomorrow, context_year, previous_period):
     mode, start, end, year = _resolve_atom(parts[0], observed, tomorrow, context_year, previous_period)
     if len(parts) == 1:
         return mode, start, end, year
-    if start is None:
+    if start is None or mode == "as_of_snapshot":
         raise ValueError("缺少区间起始日期")
     if day := parts[1]["short_day"]:
         right_start = start.replace(day=int(day))
@@ -262,16 +266,17 @@ def _resolve_group(parts, observed, tomorrow, context_year, previous_period):
         _, right_start, right_end, right_year = _resolve_atom(
             parts[1], observed, tomorrow, start.year, (start, end)
         )
-    if right_start is None or right_start < start or right_end <= start:
+    if right_start is None or right_end is None or right_start < start or right_end <= start:
         raise ValueError("区间结束日期须在起始日期之后")
     return "range", start, right_end, right_year if right_year is not None else year
 
 
 def _resolved_item(raw, span, mode, start, end, observed, tomorrow):
-    start_iso = start.isoformat() if start is not None else None
+    snapshot = mode == "as_of_snapshot"
+    start_iso = start.isoformat() if start is not None and not snapshot else None
     end_iso = end.isoformat() if end is not None else None
-    # 截至类时间条件的上界由 end_exclusive 表示，as_of 记录解析时使用的观测日。
-    observed_iso = observed.isoformat()
+    # 显式快照使用指定日期作为观测时点，累计区间的上界放在 end_exclusive。
+    observed_iso = (start if snapshot and start is not None else observed).isoformat()
     description = (f"观测日 {observed_iso} 的快照" if mode == "as_of_snapshot"
                    else f"截至 {(end - _DAY).isoformat()}（含）" if start is None
                    else f"自 {start_iso}（含）至 {end_iso}（不含）")
@@ -383,7 +388,7 @@ def extract_time_coverage(text: str, as_of: str = DEFAULT_AS_OF) -> dict:
                 resolved.append(item)
                 if explicit_year is not None:
                     context_year = explicit_year
-                if begin is not None and not head_match["same_period"]:
+                if begin is not None and finish is not None and not head_match["same_period"]:
                     previous_period = begin, finish
         cursor = right
     return {"resolved": resolved, "unrecognized": unrecognized, "covered_spans": [item["span"] for item in resolved]}
