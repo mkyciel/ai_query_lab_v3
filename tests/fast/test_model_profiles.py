@@ -3,12 +3,15 @@ import os
 import socket
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from email.message import Message
 from http.client import HTTPResponse
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.error import HTTPError
 from urllib.parse import urlencode
+from urllib.request import HTTPHandler
+from urllib.response import addinfourl
 from unittest.mock import Mock, patch
 
 import app
@@ -164,6 +167,77 @@ class ModelProfilesTests(IsolatedModelConfigTest):
         self.assertFalse(status["api_key_present"])
         self.assertTrue(status["profiles"][0]["api_key_present"])
 
+    def test_deleted_profile_keeps_key_bound_including_after_legacy_migration(self):
+        old_key = "sample-deleted-profile-key"
+        original = {
+            "id": "old", "provider": "custom", "base_url": "https://OLD.example/v1",
+            "model": "旧模型", "api_key_env": "DELETED_TOKEN",
+        }
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                self.config.unlink(missing_ok=True)
+                model_config.save_model_profile({**original, "api_key": old_key})
+                if legacy:
+                    raw = json.loads(self.config.read_text())
+                    raw.pop("key_origins", None)
+                    self.config.write_text(json.dumps(raw), encoding="utf-8")
+                model_config.delete_model_profile("old")
+                raw = json.loads(self.config.read_text())
+                self.assertEqual(raw.get("key_origins", {}).get("DELETED_TOKEN"), "https://old.example:443")
+                self.assertNotIn(old_key, self.config.read_text())
+
+                changed = {**original, "base_url": "https://new.example/v1"}
+                with self.assertRaisesRegex(ValueError, "新 API Key"):
+                    model_config.save_model_profile(changed)
+                with self.assertRaisesRegex(ValueError, "新 API Key"):
+                    model_config.save_model_config({k: v for k, v in changed.items() if k != "id"})
+                with patch.object(llm_audit, "_read_response") as send:
+                    result = model_config.test_model_connection(changed)
+                    self.assertFalse(result["ok"])
+                    self.assertIn("新 API Key", result["message"])
+                    for config in (changed, {**changed, "api_key": old_key}):
+                        with self.assertRaisesRegex(RuntimeError, "新 API Key"):
+                            llm_audit.request_chat_completion([], config=config)
+                    send.assert_not_called()
+
+                with patch.object(llm_audit, "_read_response") as send:
+                    send.return_value = b'{"choices":[{"message":{"content":"OK"}}]}'
+                    self.assertTrue(model_config.test_model_connection(original)["ok"])
+                    self.assertEqual(send.call_args.args[0].get_header("Authorization"), f"Bearer {old_key}")
+                model_config.save_model_profile({**changed, "api_key": "sample-rotated-profile-key"})
+                self.assertEqual(json.loads(self.config.read_text())["key_origins"]["DELETED_TOKEN"],
+                                 "https://new.example:443")
+
+    def test_legacy_deepseek_key_is_usable_at_preset_origin(self):
+        preset = model_config.MODEL_PROVIDER_PRESETS["deepseek"]
+        self.config.write_text(json.dumps({"model": "deepseek-chat"}), encoding="utf-8")
+        self.dotenv.write_text(f'{preset["api_key_env"]}=sample-legacy-deepseek-key\n', encoding="utf-8")
+        with patch.object(llm_audit, "_read_response") as send:
+            send.return_value = b'{"choices":[{"message":{"content":"OK"}}]}'
+            self.assertEqual(llm_audit.request_chat_completion([])["content"], "OK")
+            self.assertTrue(model_config.test_model_connection()["ok"])
+            self.assertEqual(send.call_args.args[0].get_header("Authorization"), "Bearer sample-legacy-deepseek-key")
+        model_config.save_model_config({"thinking_mode": "enabled"})
+        self.assertEqual(json.loads(self.config.read_text())["key_origins"][preset["api_key_env"]],
+                         "https://api.deepseek.com:443")
+
+    def test_switching_to_preset_does_not_attach_a_key_bound_to_custom_origin(self):
+        saved = model_config.save_model_config({
+            "provider": "custom", "base_url": "https://custom.example/v1",
+            "model": "自定义模型", "api_key": "sample-custom-preset-key",
+        })
+        name = saved["api_key_env"]
+        with self.assertRaisesRegex(ValueError, "新 API Key"):
+            model_config.save_model_config({"provider": "deepseek", "api_key_env": name})
+        saved = model_config.save_model_config({"provider": "deepseek"})
+        self.assertFalse(saved["configured"])
+        self.assertEqual(saved["api_key_env"], "")
+        self.assertEqual(json.loads(self.config.read_text())["key_origins"][name], "https://custom.example:443")
+        with patch.object(llm_audit, "_read_response") as send:
+            with self.assertRaisesRegex(RuntimeError, "API 密钥"):
+                llm_audit.request_chat_completion([])
+            send.assert_not_called()
+
     def test_http_routes(self):
         # 使用完整的 HTTP 处理器，兼容不允许监听 TCP 端口的测试沙箱。
         with patch.object(app.ThreadingHTTPServer, "server_bind"), patch.object(
@@ -217,6 +291,38 @@ class ModelProfilesTests(IsolatedModelConfigTest):
 class OllamaTests(IsolatedModelConfigTest):
     MESSAGES = [{"role": "user", "content": "你好"}]
     COMPLETION = b'{"choices":[{"message":{"content":"OK"}}]}'
+
+    def test_remote_ollama_is_rejected_before_any_request(self):
+        config = {"provider": "ollama", "base_url": "https://localhost.example:11434/v1",
+                  "api_key_env": "OLLAMA_TOKEN", "api_key": "sample-remote-token"}
+        message = "本机 Ollama 服务仅允许回环地址（127.0.0.1 / localhost），如需访问远程接口请改选自定义服务商"
+        self.assertFalse(model_config.is_api_key_optional(config["provider"], config["base_url"]))
+        with patch.object(llm_audit, "_read_response") as send:
+            for save in (model_config.save_model_profile, model_config.save_model_config):
+                with self.assertRaises(ValueError) as error:
+                    save(config)
+                self.assertEqual(str(error.exception), message)
+            self.assertEqual(model_config.test_model_connection(config), {"ok": False, "message": message})
+            with self.assertRaises(RuntimeError) as error:
+                llm_audit.request_chat_completion(self.MESSAGES, config=config)
+            self.assertEqual(str(error.exception), message)
+            send.assert_not_called()
+        self.assertFalse(self.config.exists())
+        self.assertFalse(self.dotenv.exists())
+
+    def test_loopback_ollama_does_not_follow_redirects(self):
+        def redirect(request):
+            headers = Message()
+            headers["Location"] = "http://192.0.2.1/v1/chat/completions"
+            response = addinfourl(BytesIO(), headers, request.full_url, 303)
+            response.msg = "See Other"
+            return response
+
+        with patch.object(HTTPHandler, "http_open", side_effect=redirect) as send:
+            with self.assertRaisesRegex(RuntimeError, "HTTP 303"):
+                llm_audit.request_chat_completion(self.MESSAGES, config={"provider": "ollama"})
+            send.assert_called_once()
+            self.assertEqual(send.call_args.args[0].host, "127.0.0.1:11434")
 
     def test_ollama_without_key_and_with_explicit_key(self):
         with patch.object(llm_audit, "_read_response", return_value=self.COMPLETION) as send:

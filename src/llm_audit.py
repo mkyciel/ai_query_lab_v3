@@ -11,13 +11,19 @@ from queue import Empty, Queue
 from threading import Lock, Thread
 from time import monotonic, sleep
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
 
 if __package__:
-    from .model_config import _normalize_config, is_api_key_optional, is_ollama_endpoint, load_config, read_api_key_env
+    from .model_config import (
+        EndpointPolicyError, _normalize_config, is_api_key_optional, is_ollama_endpoint,
+        load_config, read_api_key_env, resolve_request_api_key,
+    )
     from .project_paths import LLM_LOGS_DIR
 else:
-    from model_config import _normalize_config, is_api_key_optional, is_ollama_endpoint, load_config, read_api_key_env
+    from model_config import (
+        EndpointPolicyError, _normalize_config, is_api_key_optional, is_ollama_endpoint,
+        load_config, read_api_key_env, resolve_request_api_key,
+    )
     from project_paths import LLM_LOGS_DIR
 
 
@@ -27,6 +33,11 @@ class ChatCompletionCancelled(RuntimeError):
 
 class _ChatCompletionError(RuntimeError):
     """模型请求失败。"""
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 _SUPPRESS_DISK = ContextVar("suppress_llm_audit_disk", default=False)
@@ -128,10 +139,11 @@ def _wait_for_retry(delay, events):
     _raise_if_cancelled(events)
 
 
-def _read_response(request, timeout, events):
+def _read_response(request, timeout, events, *, ollama=False):
     def read():
         _raise_if_cancelled(events)
-        with urlopen(request, timeout=timeout) as response:
+        open_request = build_opener(ProxyHandler({}), _NoRedirect()).open if ollama else urlopen
+        with open_request(request, timeout=timeout) as response:
             _raise_if_cancelled(events)
             return response.read()
 
@@ -211,12 +223,16 @@ def request_chat_completion(
     supplied = load_config() if config is None else config
     settings = _normalize_config(supplied)
     base_url, model = settings["base_url"], settings["model"]
-    key = supplied.get("api_key") or read_api_key_env(settings["api_key_env"])
+    loopback = is_api_key_optional(settings["provider"], base_url)
+    try:
+        key = resolve_request_api_key(settings, supplied.get("api_key") or "")
+    except EndpointPolicyError as error:
+        raise _ChatCompletionError(str(error)) from None
     if not base_url or not model:
         raise _ChatCompletionError("请先配置模型名称和接口地址")
     if (not isinstance(key, str) or not key.isascii()
             or any(ord(character) < 33 or ord(character) == 127 for character in key)
-            or (not key and not is_api_key_optional(settings["provider"], base_url))):
+            or (not key and not loopback)):
         raise _ChatCompletionError("请先配置有效的模型 API 密钥")
     endpoint = base_url if base_url.endswith("/chat/completions") else base_url + "/chat/completions"
     mode = settings["thinking_mode"] if thinking_mode is None else thinking_mode
@@ -227,7 +243,8 @@ def request_chat_completion(
     ):
         if value is not None:
             body[name] = value
-    if is_ollama_endpoint(settings["provider"], base_url):
+    ollama = is_ollama_endpoint(settings["provider"], base_url)
+    if ollama:
         if mode == "disabled":
             body["reasoning_effort"] = "none"
     elif mode in {"enabled", "disabled"}:
@@ -244,7 +261,7 @@ def request_chat_completion(
         if key:
             request.add_unredirected_header("Authorization", f"Bearer {key}")
         try:
-            response = _read_response(request, settings["timeout_seconds"], events)
+            response = _read_response(request, settings["timeout_seconds"], events, ollama=ollama)
             _raise_if_cancelled(events)
             secrets = _request_secrets({**settings, **supplied, "api_key": key})
             return _redact(_parse_completion(response, model), secrets)
