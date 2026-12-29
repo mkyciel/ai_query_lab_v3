@@ -153,22 +153,25 @@ window.MetadataEditor = (() => {
   }
 
   function mount(root, {api, busy, showDialog}) {
-    const scope = document.getElementById("metadata-scope");
-    const version = document.getElementById("metadata-version");
+    const kpis = document.getElementById("metadata-kpis");
     const tools = document.getElementById("metadata-tools");
     const navigation = el("nav", {class: "card metadata-nav", "aria-label": "元数据分类"});
     const pane = el("section", {class: "card stack metadata-editor-pane", "aria-label": "目录管理"});
     root.append(navigation, pane);
     let snapshot;
-    let menu = "pending";
+    let menu = "tables";
     let tableName = "";
     let enumField = "";
     let loadSequence = 0;
-    let showTableEditor = false;
     let metricSearch = "";
     let metricDomainFilter = "";
     let metricTypeFilter = "";
+    let tableSearch = "";
+    let tableDomain = null;
     let tableFieldSearch = "";
+    let tableFieldRole = "";
+    let tableFieldStatus = "";
+    let enumSearch = "";
     let relationSearch = "";
     let cleaningSearch = "";
     const fieldDrafts = new Map();
@@ -182,14 +185,35 @@ window.MetadataEditor = (() => {
     async function load() {
       const sequence = ++loadSequence;
       try {
-        const result = await api(`${prefix}/snapshot?scope=${encodeURIComponent(scope.value)}`);
+        const result = await api(`${prefix}/snapshot?scope=all`);
         if (sequence !== loadSequence) return;
         snapshot = result;
-        version.textContent = `${snapshot.catalog_stats.tables} 张表 · ${snapshot.catalog_stats.fields} 个字段 · 当前版本 ${snapshot.revision_id}`;
+        renderOverview();
         render();
       } catch (error) {
         if (sequence === loadSequence) message(error.message, "error");
       }
+    }
+
+    function renderOverview() {
+      const stats = snapshot?.catalog_stats;
+      const activeMetrics = snapshot?.metrics.metrics.filter(metric => !["deprecated", "hidden"].includes(metric.status)).length;
+      const items = [
+        ["数据表总数", stats?.tables], ["字段总数", stats?.fields],
+        ["待审字段数", stats?.pending_review_fields], ["已生效指标数", activeMetrics],
+        ["表关联关系数", stats?.relations], ["当前目录版本", snapshot?.revision_id]
+      ];
+      kpis.replaceChildren(...items.map(([label, value], index) => {
+        const pending = index === 2;
+        const content = [el("span", {}, label, pending ? el("span", {"aria-hidden": "true"}, " ↗") : null),
+          el("strong", {class: index === items.length - 1 ? "overview-version" : null}, show(value))];
+        return pending ? el("button", {type: "button", class: "overview-tile overview-link",
+          disabled: !snapshot, onclick: () => {
+            goTo("pending");
+            pane.firstElementChild.focus({preventScroll: true});
+            pane.scrollIntoView({block: "start"});
+          }}, content) : el("div", {class: "overview-tile"}, content);
+      }));
     }
 
     function task(button, fn, outlet = message) {
@@ -221,17 +245,11 @@ window.MetadataEditor = (() => {
     }
 
     function jumpFromImpact(event, type, row) {
-      const loadAll = async () => {
-        if (scope.value === "all") return;
-        scope.value = "all";
-        await load();
-      };
-      const jump = async () => {
+      const jump = () => {
         if (type === "field") {
           const key = row.field || row.reference || row.target_id || "";
           const [tableId, column] = key.split(".");
           const target = row.table || tableId;
-          if (!snapshot.tables[target]) await loadAll();
           if (!snapshot.tables[target]) {
             message("当前目录中找不到引用对象", "error");
             return;
@@ -239,11 +257,13 @@ window.MetadataEditor = (() => {
           tableName = target;
           if (row.attribute === "enums") {
             enumField = key;
+            enumSearch = "";
             goTo("enums");
           } else {
-            showTableEditor = Boolean(row.table);
+            tableDomain = null;
+            tableSearch = tableFieldSearch = tableFieldRole = tableFieldStatus = "";
             goTo("tables");
-            if (row.table) pane.querySelector("[data-table-editor]")?.focus();
+            if (row.table) openTableEditorDrawer(target);
             else if (snapshot.tables[target].fields[column]) fieldEditor(target, snapshot.tables[target].fields[column]);
             else message("未找到引用字段，已打开所属表", "error");
           }
@@ -256,7 +276,6 @@ window.MetadataEditor = (() => {
         };
         const [view, entries, key, edit] = options[type];
         const find = () => entries().find(item => item[key] === row[key]);
-        if (!find()) await loadAll();
         goTo(view);
         const target = find();
         if (target) edit(target);
@@ -284,14 +303,17 @@ window.MetadataEditor = (() => {
           ])), true)));
     }
 
-    function impactButton(type, id, outlet = message) {
+    function impactButton(type, id, outlet = message, label) {
       const button = action("影响范围", event => task(event.currentTarget, async () => {
         const target = typeof id === "function" ? id() : id;
         const impact = await impactType(type, target);
         outlet("");
         showDialog("影响范围", impactBody(impact));
       }, outlet));
-      button.setAttribute("aria-label", "查看影响范围");
+      if (label) {
+        button.textContent = label;
+        button.setAttribute("aria-label", label);
+      } else button.setAttribute("aria-label", "查看影响范围");
       return button;
     }
 
@@ -514,84 +536,217 @@ window.MetadataEditor = (() => {
       const dialog = showDialog(`编辑表信息 · ${data.name || selected}`, content, [], "meta-drawer");
     }
 
-    function tablesView() {
-      const available = tableOptions();
-      if (!Object.hasOwn(available, tableName)) tableName = Object.keys(available)[0];
-      const data = snapshot.tables[tableName];
-      if (!data) return empty("当前范围暂无表");
-      const selected = tableName;
-      const picker = select(available, selected);
-      picker.addEventListener("change", () => { showTableEditor = false; tableFieldSearch = ""; tableName = picker.value; render(); });
-      const searchBox = el("input", {type: "search", value: tableFieldSearch, placeholder: "搜索字段名、中文名或短别名…"});
-      const allFields = Object.values(data.fields);
-      const pendingCount = allFields.filter(f => f.review_status === "pending_review").length;
-      const sensitiveCount = allFields.filter(f => f.is_core_sensitive || f.sensitive || f.status === "sensitive").length;
-      const listHolder = el("div", {class: "stack"});
-      function renderFields() {
-        const q = normalize(tableFieldSearch);
-        const visible = q ? allFields.filter(f =>
-          normalize([f.column, f.business_name, ...(f.short_aliases || []), f.description].join(" ")).includes(q)
-        ) : allFields;
-        if (!visible.length) {
-          listHolder.replaceChildren(empty("没有匹配筛选条件的字段"));
-          return;
+    function searchControl(label, value, onSearch) {
+      const input = el("input", {type: "search", value, placeholder: label, "aria-label": label});
+      const clear = action("清空", () => {
+        input.value = "";
+        input.focus();
+        update();
+      });
+      clear.setAttribute("aria-label", `清空${label}`);
+      function update() {
+        clear.hidden = !input.value;
+        onSearch(input.value);
+      }
+      clear.hidden = !input.value;
+      input.addEventListener("input", update);
+      return el("div", {class: "asset-search"}, input, clear);
+    }
+
+    function assetPicker({title, label, rows, query, onSearch, current, choose, facets, pageSize}) {
+      const list = el("ul", {class: "asset-list catalog-list", tabindex: "0", "aria-label": title});
+      const count = el("p", {class: "asset-count muted", role: "status"});
+      const holder = el("div", {class: "asset-list-shell"}, list);
+      let matches = [];
+      let shown = 0;
+      const more = action("加载更多", () => {
+        const first = shown;
+        addPage();
+        list.children[first]?.firstElementChild.focus();
+      });
+
+      function addPage() {
+        const limit = pageSize ? Math.min(shown + pageSize, matches.length) : matches.length;
+        for (const row of matches.slice(shown, limit)) {
+          list.append(el("li", {}, el("button", {
+            class: "asset-option", type: "button", "aria-current": row.id === current ? "true" : null,
+            onclick: event => {
+              list.querySelector('[aria-current="true"]')?.removeAttribute("aria-current");
+              event.currentTarget.setAttribute("aria-current", "true");
+              if (current === row.id) return;
+              current = row.id;
+              choose(row.id);
+            }
+          },
+          el("span", {class: "asset-label"}, el("strong", {}, row.name),
+            el("code", {}, row.id), row.subtitle ? el("span", {class: "muted"}, row.subtitle) : null),
+          el("span", {class: "asset-badges"},
+            badge(row.count, "neutral"), row.pending ? badge(`待审 ${row.pending}`, "warn") : null))));
         }
-        listHolder.replaceChildren(table(["字段与中文名", "语义角色 / 类型", "状态与标签", "操作"], visible.map(field => {
-          const id = fieldKey(selected, field.column);
-          return [
-            el("div", {}, el("strong", {}, field.business_name || field.column),
-              el("div", {}, el("code", {}, field.column)),
-              field.short_aliases?.length ? el("div", {class: "meta-hint"}, `别名：${field.short_aliases.join("、")}`) : null),
+        shown = limit;
+        more.hidden = shown >= matches.length;
+        count.textContent = shown < matches.length ? `显示 ${shown} / ${matches.length} 项` : `共 ${matches.length} 项`;
+      }
+
+      function draw() {
+        const keyword = normalize(query);
+        matches = rows.filter(row => row.search.includes(keyword) && (!facets || facets.matches(row)));
+        shown = 0;
+        list.replaceChildren(...(matches.length ? [] : [el("li", {}, empty("没有匹配的目录资产"))]));
+        list.scrollTop = 0;
+        addPage();
+      }
+
+      const search = searchControl(label, query, value => {
+        query = value;
+        onSearch(value);
+        draw();
+      });
+      draw();
+      facets?.group.addEventListener("change", draw);
+      return el("aside", {class: "catalog-sidebar", "aria-label": title},
+        el("h4", {}, title), search, facets?.group, count, holder, more);
+    }
+
+    function tablesView() {
+      const domainNames = new Map(array(snapshot.domains_and_period?.domains).map(domain =>
+        [domain.domain_id || domain.id, domain.name || domain.domain_id || domain.id]));
+      const pendingByTable = new Map();
+      for (const field of snapshot.pending_review_fields) {
+        pendingByTable.set(field.table, (pendingByTable.get(field.table) || 0) + 1);
+      }
+      const rows = Object.entries(snapshot.tables).map(([id, entry]) => {
+        const name = entry.name || id;
+        const domain = entry.domain_id || "";
+        const domainName = domainNames.get(domain) || domain || "未划分业务域";
+        return {id, name, domain, subtitle: domainName, count: `${Object.keys(entry.fields).length} 个字段`,
+          pending: pendingByTable.get(id),
+          search: normalize([name, id, domain, domainName, ...array(entry.search_aliases), ...array(entry.source_aliases)].join(" "))};
+      });
+      if (!snapshot.tables[tableName]) tableName = rows[0]?.id;
+      const domains = new Map(rows.map(row => [row.domain, row.subtitle]));
+      if (tableDomain !== null && !domains.has(tableDomain)) tableDomain = null;
+      const group = el("div", {class: "catalog-facets", role: "group", "aria-label": "按业务域筛选"});
+      for (const [id, name] of [[null, "全部业务域"], ...domains]) {
+        group.append(el("button", {type: "button", "aria-pressed": String(tableDomain === id),
+          onclick: event => {
+            tableDomain = id;
+            group.querySelector('[aria-pressed="true"]')?.setAttribute("aria-pressed", "false");
+            event.currentTarget.setAttribute("aria-pressed", "true");
+            group.dispatchEvent(new Event("change"));
+          }}, name));
+      }
+      const detail = el("div", {class: "catalog-detail stack"});
+      function drawDetail() {
+        const data = snapshot.tables[tableName];
+        detail.replaceChildren(data ? tableDetail(tableName, data, domains.get(data.domain_id || "")) : empty("当前目录暂无表"));
+      }
+      const picker = assetPicker({
+        title: "表目录", label: "搜索表名、物理表名、业务域或别名", rows,
+        query: tableSearch, onSearch: value => { tableSearch = value; }, current: tableName,
+        facets: {group, matches: row => tableDomain === null || tableDomain === row.domain},
+        choose: id => {
+          tableName = id;
+          tableFieldSearch = tableFieldRole = tableFieldStatus = "";
+          drawDetail();
+        }
+      });
+      drawDetail();
+      return el("div", {class: "catalog-workspace"}, picker, detail);
+    }
+
+    function tableDetail(selected, data, domain) {
+      const allFields = Object.values(data.fields);
+      const indexed = allFields.map(field => ({
+        field, search: normalize([field.column, field.business_name, ...array(field.short_aliases),
+          ...array(field.time_aliases), field.description].join(" "))
+      }));
+      const roleOptions = Object.fromEntries([...new Set(allFields.map(field => field.semantic_role).filter(Boolean))]
+        .map(role => [role, roles[role] || role]));
+      const roleFilter = select(roleOptions, tableFieldRole, "全部语义角色");
+      roleFilter.setAttribute("aria-label", "字段语义角色");
+      const statusFilter = select({...fieldStatuses, pending_review: "待审字段"}, tableFieldStatus, "全部状态");
+      statusFilter.setAttribute("aria-label", "字段使用与审核状态");
+      const count = el("span", {class: "meta-count", role: "status"});
+      const list = el("div", {class: "stack"});
+
+      function drawFields() {
+        const keyword = normalize(tableFieldSearch);
+        const visible = indexed.filter(({field, search}) => search.includes(keyword)
+          && (!tableFieldRole || field.semantic_role === tableFieldRole)
+          && (!tableFieldStatus || (tableFieldStatus === "pending_review" ?
+            field.review_status === "pending_review" : (field.status || "active") === tableFieldStatus)));
+        count.textContent = `${visible.length} / ${allFields.length} 个字段`;
+        list.replaceChildren(visible.length ? table(["字段与中文名", "语义角色与类型", "状态与标签", "操作"],
+          visible.map(({field}) => [
+            el("div", {class: "asset-label"}, el("strong", {}, field.business_name || field.column),
+              el("code", {}, field.column),
+              field.short_aliases?.length ? el("span", {class: "meta-hint"}, `别名：${field.short_aliases.join("、")}`) : null),
             el("div", {}, badge(roles[field.semantic_role] || field.semantic_role || "未标注", "blue"),
-              el("div", {class: "meta-hint"}, [field.type, field.time_role ? `时间：${field.time_role}` : null].filter(Boolean).join(" · "))),
+              el("div", {class: "meta-hint"}, field.type)),
             el("div", {class: "actions"},
               badge(fieldStatuses[field.status] || "正常", field.status === "sensitive" ? "bad" : field.status === "deprecated" ? "warn" : "good"),
               field.review_status === "pending_review" ? badge("待审", "warn") : null,
-              field.is_core_sensitive ? badge("🔒 核心敏感列", "bad") : null,
+              field.is_core_sensitive ? badge("核心敏感列", "bad") : null,
               field.clarify_candidate ? badge("可触发澄清", "blue") : null),
-            el("div", {class: "actions"},
-              action("编辑", () => fieldEditor(selected, field)),
-              impactButton("field", id))
-          ];
-        })));
+            el("div", {class: "actions"}, action("编辑", () => fieldEditor(selected, field)),
+              impactButton("field", fieldKey(selected, field.column)))
+          ]), "catalog-field-table") : empty("没有匹配筛选条件的字段"));
       }
-      searchBox.addEventListener("input", () => { tableFieldSearch = searchBox.value; renderFields(); });
-      renderFields();
-      const editTableBtn = action("编辑表信息与有效期", () => openTableEditorDrawer(selected), "primary");
-      editTableBtn.setAttribute("data-table-editor", "");
-      if (showTableEditor) {
-        showTableEditor = false;
-        requestAnimationFrame(() => openTableEditorDrawer(selected));
-      }
+
+      const search = searchControl("搜索字段名、物理列名或别名", tableFieldSearch, value => {
+        tableFieldSearch = value;
+        drawFields();
+      });
+      roleFilter.addEventListener("change", () => { tableFieldRole = roleFilter.value; drawFields(); });
+      statusFilter.addEventListener("change", () => { tableFieldStatus = statusFilter.value; drawFields(); });
+      drawFields();
+      const validity = data.validity_interval;
+      const timeLabel = (current, fallback) => current ? el("code", {}, current) : fallback;
+      const period = validity?.valid_from || validity?.valid_to ? el("span", {},
+        timeLabel(validity.valid_from, "不限起点"), " 至 ", timeLabel(validity.valid_to, "长期")) : "未登记";
       return el("div", {class: "stack"},
-        el("div", {class: "meta-filter-bar"},
-          el("label", {class: "inline-scope"}, "选择表", picker),
-          searchBox,
-          editTableBtn,
-          impactButton("table", selected)),
-        el("div", {class: "meta-summary-strip"},
-          badge(`共 ${allFields.length} 个字段`, "blue"),
-          pendingCount ? badge(`待审 ${pendingCount}`, "warn") : badge("全部已审", "good"),
-          sensitiveCount ? badge(`敏感受保护 ${sensitiveCount}`, "bad") : null,
-          data.default_time_field ? badge(`默认时间：${data.default_time_field}`, "neutral") : null,
-          data.validity_interval?.valid_from ? badge(`有效期：${data.validity_interval.valid_from} ~ ${data.validity_interval.valid_to || "长期"}`, "neutral") : null),
-        data.description ? el("p", {class: "muted"}, data.description) : null,
-        listHolder);
+        el("section", {class: "catalog-detail-head stack"},
+          el("div", {class: "section-head"},
+            el("div", {class: "asset-label"}, el("h4", {}, data.name || selected), el("code", {}, selected)),
+            el("div", {class: "actions"},
+              action("编辑表信息与有效期", () => openTableEditorDrawer(selected), "primary"),
+              impactButton("table", selected, message, "影响分析"))),
+          pairs([["业务域", domain], ["默认时间字段", timeLabel(data.default_time_field, "未登记")], ["拉链有效期", period]]),
+          data.description ? el("p", {class: "muted"}, data.description) : null),
+        el("div", {class: "meta-filter-bar catalog-filters"}, search, roleFilter, statusFilter, count),
+        list);
     }
 
     function enumsView() {
-      const available = Object.fromEntries(Object.entries(snapshot.tables).flatMap(([id, entry]) =>
+      const maps = snapshot.enums_and_cleaning.enums;
+      const rows = Object.entries(snapshot.tables).flatMap(([id, entry]) =>
         Object.entries(entry.fields).filter(([, field]) =>
           !field.is_core_sensitive && !field.sensitive && field.status !== "sensitive")
-          .map(([column, field]) => [fieldKey(id, column), `${entry.name} · ${field.business_name || column}`])));
-      if (!Object.hasOwn(available, enumField)) {
-        enumField = Object.keys(snapshot.enums_and_cleaning.enums).find(key => Object.hasOwn(available, key))
-          || Object.keys(available)[0];
-      }
-      if (!enumField) return empty("当前范围没有可编辑的字段");
-      const [selectedTable, column] = enumField.split(".");
-      const picker = select(available, enumField);
-      picker.addEventListener("change", () => { enumField = picker.value; render(); });
+          .map(([column, field]) => {
+            const key = fieldKey(id, column);
+            const name = `${entry.name || id} · ${field.business_name || column}`;
+            const total = Object.keys(maps[key] || {}).length;
+            return {id: key, name, count: `${total} 项取值`, total,
+              search: normalize([name, key, ...array(field.short_aliases)].join(" "))};
+          })).sort((left, right) => Number(right.total > 0) - Number(left.total > 0));
+      const byId = new Map(rows.map(row => [row.id, row]));
+      if (!byId.has(enumField)) enumField = rows[0]?.id;
+      if (!enumField) return empty("当前目录没有可编辑的字段");
+      const detail = el("div", {class: "catalog-detail stack"}, enumDetail(byId.get(enumField)));
+      const picker = assetPicker({
+        title: "字段目录", label: "搜索表名、字段名、物理名或别名", rows,
+        query: enumSearch, onSearch: value => { enumSearch = value; }, current: enumField, pageSize: 80,
+        choose: id => {
+          enumField = id;
+          detail.replaceChildren(enumDetail(byId.get(id)));
+        }
+      });
+      return el("div", {class: "catalog-workspace"}, picker, detail);
+    }
+
+    function enumDetail(asset) {
+      const [selectedTable, column] = asset.id.split(".");
       const rows = el("tbody", {});
       function addRow(code = "", item = {}) {
         const codeBox = control(["code", "标准码", "required"], code, Boolean(code));
@@ -603,8 +758,11 @@ window.MetadataEditor = (() => {
         rows.append(row);
         return codeBox.input;
       }
-      for (const [code, item] of Object.entries(snapshot.enums_and_cleaning.enums[enumField] || {})) addRow(code, item);
-      return el("div", {class: "stack"}, el("label", {}, "选择字段", picker),
+      for (const [code, item] of Object.entries(snapshot.enums_and_cleaning.enums[asset.id] || {})) addRow(code, item);
+      return el("div", {class: "stack"},
+        el("div", {class: "catalog-detail-head section-head"},
+          el("div", {class: "asset-label"}, el("h4", {}, asset.name), el("code", {}, asset.id)),
+          badge(asset.count, "blue")),
         el("div", {class: "table-scroll"}, el("table", {},
           el("thead", {}, el("tr", {}, ["标准码", "中文显示名", "口语别名", "操作"]
             .map(text => el("th", {scope: "col"}, text)))), rows)),
@@ -614,7 +772,7 @@ window.MetadataEditor = (() => {
             const map = Object.fromEntries(entries);
             if (Object.keys(map).length !== entries.length) throw new Error("同一字段的标准码不能重复");
             await save("enums/upsert", {table: selectedTable, column, enum_map: map});
-          }), "primary"), impactButton("enum", enumField)));
+          }), "primary"), impactButton("enum", asset.id)));
     }
 
     function objectEditor({title, schema, data, locked, payload, options, extra, submit,
@@ -1482,7 +1640,7 @@ window.MetadataEditor = (() => {
         const result = el("div", {class: "stack", "aria-live": "polite"});
         const run = action("一键运行数据健康体检", event => task(event.currentTarget, async () => {
           result.replaceChildren(empty("正在运行已保存的质量规则…"));
-          const response = await api(`${prefix}/quality-rules/run`, {scope: scope.value});
+          const response = await api(`${prefix}/quality-rules/run`, {scope: "all"});
           const rows = array(response.results ?? response.checks ?? response);
           result.replaceChildren(table(["规则", "体检结论", "异常行数", "说明"], rows.map(row => [
             row.name ?? row.rule_name ?? row.rule_id,
@@ -1550,11 +1708,10 @@ window.MetadataEditor = (() => {
     }
 
     function workbookDialog() {
-      const selectedScope = scope.value;
       const file = el("input", {type: "file",
         accept: ".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"});
       const download = el("a", {class: "button", download: "",
-        href: `${prefix}/export.xlsx?scope=${encodeURIComponent(selectedScope)}`}, "导出 Excel");
+        href: `${prefix}/export.xlsx?scope=all`}, "下载 Excel 备份");
       const outlet = el("div", {class: "stack", "aria-live": "polite"});
       const labels = {add: "新增", added: "新增", insert: "新增", create: "新增",
         update: "修改", modify: "修改", modified: "修改", skip: "跳过", skipped: "跳过", error: "校验失败"};
@@ -1646,8 +1803,8 @@ window.MetadataEditor = (() => {
           if (current()) outlet.replaceChildren(el("p", {class: "notice bad"}, error.message));
         }
       });
-      const dialog = showDialog("批量导入 / 导出 Excel", el("div", {class: "stack"},
-        el("div", {class: "actions"}, download, badge(selectedScope === "all" ? "全量目录" : "阶段 1", "blue")),
+      const dialog = showDialog("备份与导入校验", el("div", {class: "stack"},
+        el("div", {class: "actions"}, download, badge("全量目录", "blue")),
         el("label", {}, "选择要导入的 Excel 文件", file), outlet), [apply]);
     }
 
@@ -1661,7 +1818,7 @@ window.MetadataEditor = (() => {
       let timer;
       let active = false;
       const start = action("启动快速回归", () => mutate("start", {
-        mode: picker.value, scope: scope.value, concurrency: 4
+        mode: picker.value, scope: "all", concurrency: 4
       }), "primary");
       const cancel = action("取消运行", () => mutate("cancel", {}), "danger");
       start.disabled = cancel.disabled = true;
@@ -1784,20 +1941,20 @@ window.MetadataEditor = (() => {
       navigation.replaceChildren(...menuGroups.map(([group, entries]) => el("section", {class: "metadata-nav-group"},
         el("h3", {}, group), entries.map(([key, label]) => el("button", {
           type: "button", "aria-current": key === menu ? "true" : null,
-          onclick: () => { showTableEditor = false; goTo(key); }
+          onclick: () => goTo(key)
         }, label, key === "pending" && snapshot ? badge(show(snapshot.pending_review_fields.length), "warn") : null)))));
       const heading = menus.find(([key]) => key === menu)[1];
       const views = {pending: () => fieldGrid(snapshot.pending_review_fields, true), tables: tablesView,
         enums: enumsView, cleaning: cleaningView, metrics: metricsView, relations: relationsView,
         handbook: handbookView, synonyms: synonymsView, security: securityView, intents: intentsView,
         quality: qualityView, domains: domainsView, revisions: revisionsView};
-      pane.replaceChildren(el("h3", {}, heading), notices, snapshot ? views[menu]() : empty("正在读取元数据目录"));
+      pane.replaceChildren(el("h3", {tabindex: "-1"}, heading), notices, snapshot ? views[menu]() : empty("正在读取元数据目录"));
     }
 
-    tools.replaceChildren(action("批量导入 / 导出 Excel", workbookDialog, "primary"),
-      action("开发集快速回归", regressionDialog),
-      action("版本历史", () => goTo("revisions")));
-    scope.addEventListener("change", () => { message(""); load(); });
+    tools.replaceChildren(el("a", {class: "button", download: "", href: `${prefix}/export.xlsx?scope=all`}, "导出 Excel"),
+      action("备份与导入校验", workbookDialog),
+      action("开发集快速回归", regressionDialog));
+    renderOverview();
     return {open() { if (!snapshot) render(); load(); }};
   }
 

@@ -6,7 +6,7 @@
   const $ = id => document.getElementById(id);
   const providerNames = {
     deepseek: "DeepSeek", dashscope: "阿里云百炼", zhipu: "智谱 AI",
-    moonshot: "月之暗面", openai: "OpenAI", custom: "自定义"
+    moonshot: "月之暗面", openai: "OpenAI", ollama: "本机 Ollama", custom: "自定义"
   };
   const categoryNames = {
     A_standard_metric: "标准指标", B_synonym_colloquial: "同义表达", C_field_selection_trap: "字段选择",
@@ -76,93 +76,278 @@
 
   let modelStatus = {};
   let presets = {};
+  let editingProfile = null;
+  let manualProfileName = false;
   let modelBusy = false;
+  const modelDialog = $("model-dialog");
+  const modelQuickSelect = $("model-quick-select");
+
+  function providerName(provider) {
+    return providerNames[provider] || provider;
+  }
+
+  function defaultProfileName(provider, model) {
+    return `${providerName(provider)} · ${model.trim() || "未命名模型"}`;
+  }
+
+  function setModelBusy(value) {
+    modelBusy = value;
+    modelQuickSelect.disabled = value || !modelStatus.profiles?.length;
+    for (const id of ["model-trigger", "model-fields", "model-close", "model-new", "model-test", "model-save", "model-activate"]) {
+      $(id).disabled = value;
+    }
+    $("model-delete").disabled = value || !editingProfile || modelStatus.profiles?.length <= 1;
+    for (const button of $("model-profiles").querySelectorAll("button")) button.disabled = value;
+  }
 
   function displayModel(status) {
     modelStatus = status;
-    $("model-status").textContent = status.configured ? `模型已配置 · ${status.model}` : "配置模型";
-    $("model-dot").classList.toggle("ready", Boolean(status.configured));
+    modelQuickSelect.replaceChildren(...(status.profiles || []).map(profile =>
+      el("option", {value: profile.id}, `${profile.name} · ${profile.configured ? "已就绪" : "待配置"}`)));
+    modelQuickSelect.value = status.active_profile_id;
+    const dot = $("model-dot");
+    dot.hidden = false;
+    dot.classList.toggle("ready", Boolean(status.configured));
+    feedback($("model-status"), status.configured ? `当前模型 ${status.model}` : "当前方案待配置");
   }
 
-  function fillModel(status) {
-    $("model-provider").value = status.provider;
-    $("model-name").value = status.model || "";
-    $("model-base").value = status.base_url || "";
-    $("model-key").value = "";
-    $("model-key-label").textContent = status.api_key_present ? "API 密钥（已配置）" : "API 密钥";
-    $("model-timeout").value = status.timeout_seconds ?? 45;
-    $("model-thinking").value = status.thinking_mode || "disabled";
+  function renderProfiles() {
+    $("model-profiles").replaceChildren(...modelStatus.profiles.map(profile => el("li", {},
+      el("button", {type: "button", class: "asset-option", "aria-current": profile.id === editingProfile?.id ? "true" : null,
+        disabled: modelBusy, onclick: () => {
+          selectProfile(profile);
+          $("model-profile-name").focus();
+        }},
+      el("strong", {}, profile.name),
+      el("span", {class: "actions"},
+        badge(providerName(profile.provider), "neutral"),
+        profile.active ? badge("当前生效", "blue") : null,
+        badge(profile.configured ? "已就绪" : "待配置", profile.configured ? "good" : "warn"))))));
   }
 
-  function modelPayload() {
-    return {provider: $("model-provider").value, model: $("model-name").value.trim(),
-      base_url: $("model-base").value.trim(), api_key: $("model-key").value,
-      timeout_seconds: $("model-timeout").valueAsNumber, thinking_mode: $("model-thinking").value};
+  function modelOrigin(address) {
+    try { return new URL(address).origin; }
+    catch { return ""; }
   }
 
-  async function updateModel(testing) {
-    if (modelBusy || !$("model-form").reportValidity()) return;
-    modelBusy = true;
-    const submit = $("model-form").querySelector("[type=submit]");
-    submit.disabled = $("model-test").disabled = true;
-    feedback($("model-message"), testing ? "正在测试连通性…" : "正在保存配置…");
-    try {
-      const result = await api(testing ? "/api/model-config/test" : "/api/model-config", modelPayload());
-      if (testing) feedback($("model-message"), result.message, result.ok ? "success" : "error");
-      else {
-        displayModel(result);
-        fillModel(result);
-        feedback($("model-message"), "模型配置已保存，新的问数请求将使用该配置。", "success");
-      }
-    } catch (error) {
-      feedback($("model-message"), error.message, "error");
-    } finally {
-      modelBusy = false;
-      submit.disabled = $("model-test").disabled = false;
+  function localModel() {
+    if ($("model-provider").value === "ollama") return true;
+    try { return ["localhost", "127.0.0.1", "[::1]"].includes(new URL($("model-base").value).hostname); }
+    catch { return false; }
+  }
+
+  function updateModelKeyHint() {
+    const local = localModel();
+    const saved = editingProfile;
+    const sameKey = saved?.api_key_present && saved.api_key_env === $("model-key-env").value.trim() &&
+      modelOrigin(saved.base_url) === modelOrigin($("model-base").value);
+    $("model-key-label").textContent = local ? "API 密钥（选填）" : "API 密钥";
+    $("model-key-hint").textContent = local ? "本机服务无需密钥（选填）。" : sameKey ?
+      "已配置密钥，留空保留已有密钥。" : "留空沿用对应环境变量中的密钥。接口地址变更时请使用该地址对应的密钥。";
+  }
+
+  function updateProfileName() {
+    if (!manualProfileName) {
+      $("model-profile-name").value = defaultProfileName($("model-provider").value, $("model-name").value);
     }
   }
 
-  $("model-trigger").addEventListener("click", event => busy(event.currentTarget, async () => {
-    try {
+  function clearDiscoveredModels() {
+    $("model-discovered-label").hidden = true;
+    $("model-discovered").replaceChildren();
+  }
+
+  function selectProfile(profile) {
+    editingProfile = profile;
+    const provider = profile?.provider || modelStatus.provider;
+    const config = profile || presets[provider];
+    manualProfileName = Boolean(profile && ![
+      defaultProfileName(provider, profile.model),
+      // 兼容服务端为旧方案生成的默认名称。
+      `${{zhipu: "智谱", ollama: "Ollama"}[provider]} · ${profile.model || "未命名模型"}`
+    ].includes(profile.name));
+    $("model-edit-title").textContent = profile ? "编辑方案" : "新建方案";
+    $("model-provider").value = provider;
+    $("model-name").value = config.model || "";
+    $("model-base").value = config.base_url || "";
+    $("model-profile-name").value = profile?.name || defaultProfileName(provider, config.model || "");
+    $("model-key-env").value = config.api_key_env || "";
+    $("model-timeout").value = profile?.timeout_seconds ?? modelStatus.timeout_seconds;
+    $("model-thinking").value = profile?.thinking_mode || "disabled";
+    $("model-key").value = "";
+    $("model-discover").hidden = provider !== "ollama";
+    $("model-advanced").open = false;
+    clearDiscoveredModels();
+    updateModelKeyHint();
+    renderProfiles();
+    feedback($("model-message"));
+    setModelBusy(modelBusy);
+  }
+
+  function modelPayload() {
+    const provider = $("model-provider").value;
+    const base_url = $("model-base").value.trim();
+    const api_key = $("model-key").value;
+    const api_key_env = $("model-key-env").value.trim();
+    const keepSavedEnv = editingProfile && modelOrigin(editingProfile.base_url) === modelOrigin(base_url);
+    const usePresetEnv = api_key_env === presets[provider].api_key_env;
+    return {provider, base_url, api_key, model: $("model-name").value.trim(),
+      api_key_env: localModel() && !api_key && !keepSavedEnv && usePresetEnv ? "" : api_key_env,
+      timeout_seconds: $("model-timeout").valueAsNumber, thinking_mode: $("model-thinking").value};
+  }
+
+  function validateModel(testing) {
+    if (!$("model-key-env").validity.valid || !$("model-timeout").validity.valid) $("model-advanced").open = true;
+    for (const id of ["model-profile-name", "model-name", "model-base", "model-timeout", "model-key-env"]) {
+      if (testing && id === "model-profile-name") continue;
+      if (!$(id).reportValidity()) return false;
+    }
+    if (!testing && !$("model-profile-name").value.trim()) {
+      feedback($("model-message"), "请输入方案名称。", "error");
+      $("model-profile-name").focus();
+      return false;
+    }
+    return true;
+  }
+
+  async function modelTask(outlet, progress, run) {
+    if (modelBusy) return;
+    setModelBusy(true);
+    feedback(outlet, progress);
+    try { await run(); }
+    catch (error) { feedback(outlet, error.message, "error"); }
+    finally { setModelBusy(false); }
+  }
+
+  async function updateModel(testing, activate = false) {
+    if (modelBusy || !validateModel(testing)) return;
+    const outlet = $("model-message");
+    await modelTask(outlet, testing ? "正在测试连通性…" : "正在保存方案…", async () => {
+      const payload = modelPayload();
+      if (testing) {
+        const result = await api("/api/model-config/test", {
+          ...payload, ...(editingProfile ? {profile_id: editingProfile.id} : {})
+        });
+        feedback(outlet, result.message, result.ok ? "success" : "error");
+        return;
+      }
+      const id = editingProfile?.id;
+      const previousIds = new Set(modelStatus.profiles.map(profile => profile.id));
+      const result = await api("/api/model-profiles", {
+        ...payload, name: $("model-profile-name").value.trim(), ...(id ? {id} : {}), activate
+      });
+      displayModel(result);
+      selectProfile(result.profiles.find(profile => id ? profile.id === id : !previousIds.has(profile.id))
+        || result.profiles.find(profile => profile.active));
+      feedback(outlet, activate ? `已保存并启用 ${editingProfile.name}` : `已保存 ${editingProfile.name}`, "success");
+    });
+  }
+
+  modelQuickSelect.addEventListener("change", () => {
+    const profile_id = modelQuickSelect.value;
+    if (profile_id === modelStatus.active_profile_id) return;
+    modelTask($("model-status"), "正在切换模型…", async () => {
+      try {
+        const result = await api("/api/model-profiles/switch", {profile_id});
+        displayModel(result);
+        feedback($("model-status"), `已切换至 ${result.model}${result.configured ? "" : "（待配置）"}`, "success");
+      } catch (error) {
+        const current = await api("/api/model-status").catch(() => modelStatus);
+        displayModel(current);
+        throw error;
+      }
+    });
+  });
+
+  $("model-trigger").addEventListener("click", async () => {
+    let loaded = false;
+    await modelTask($("model-status"), "正在读取模型方案…", async () => {
       const [status, options] = await Promise.all([api("/api/model-status"), api("/api/model-presets")]);
       presets = options;
       displayModel(status);
       $("model-provider").replaceChildren(...Object.keys(presets).map(provider =>
-        el("option", {value: provider}, providerNames[provider] || provider)));
-      fillModel(status);
-      feedback($("model-message"));
-      $("model-dialog").showModal();
-    } catch (error) {
-      showDialog("模型配置", empty(error.message));
+        el("option", {value: provider}, providerName(provider))));
+      selectProfile(status.profiles.find(profile => profile.active));
+      loaded = true;
+    });
+    if (loaded) {
+      modelDialog.showModal();
+      $("model-profile-name").focus();
     }
-  }));
+  });
+  $("model-new").addEventListener("click", () => {
+    selectProfile(null);
+    $("model-profile-name").focus();
+  });
+  $("model-profile-name").addEventListener("input", () => { manualProfileName = true; });
+  $("model-name").addEventListener("input", updateProfileName);
   $("model-provider").addEventListener("change", () => {
     const provider = $("model-provider").value;
-    fillModel(provider === modelStatus.provider ? modelStatus : {
-      ...presets[provider], provider, timeout_seconds: modelStatus.timeout_seconds,
-      thinking_mode: modelStatus.thinking_mode
-    });
+    const config = provider === editingProfile?.provider ? editingProfile : presets[provider];
+    $("model-name").value = config.model;
+    $("model-base").value = config.base_url;
+    $("model-key-env").value = config.api_key_env;
+    $("model-key").value = "";
+    $("model-discover").hidden = provider !== "ollama";
+    clearDiscoveredModels();
+    updateProfileName();
+    updateModelKeyHint();
     feedback($("model-message"));
   });
-  $("model-close").addEventListener("click", () => $("model-dialog").close());
-  $("model-dialog").addEventListener("close", () => { $("model-key").value = ""; });
+  $("model-base").addEventListener("input", () => {
+    clearDiscoveredModels();
+    updateModelKeyHint();
+  });
+  $("model-key-env").addEventListener("input", updateModelKeyHint);
+  $("model-discover").addEventListener("click", () => {
+    if (!$("model-base").reportValidity()) return;
+    modelTask($("model-message"), "正在检测本机模型…", async () => {
+      clearDiscoveredModels();
+      const result = await api(`/api/model-ollama-models?base_url=${encodeURIComponent($("model-base").value.trim())}`);
+      if (!result.ok) throw new Error(result.message);
+      const models = [...new Set(result.models)];
+      $("model-discovered").replaceChildren(el("option", {value: ""}, "请选择模型"),
+        ...models.map(model => el("option", {value: model}, model)));
+      $("model-discovered-label").hidden = !models.length;
+      feedback($("model-message"), models.length ? `找到 ${models.length} 个本机模型` : "本机尚未安装模型。",
+        models.length ? "success" : "");
+    });
+  });
+  $("model-discovered").addEventListener("change", () => {
+    const model = $("model-discovered").value;
+    if (!model) return;
+    $("model-name").value = model;
+    updateProfileName();
+  });
+  $("model-close").addEventListener("click", () => modelDialog.close());
+  modelDialog.addEventListener("cancel", event => { if (modelBusy) event.preventDefault(); });
+  modelDialog.addEventListener("close", () => { $("model-key").value = ""; });
   $("model-test").addEventListener("click", () => updateModel(true));
-  $("model-form").addEventListener("submit", event => { event.preventDefault(); updateModel(false); });
+  $("model-form").addEventListener("submit", event => {
+    event.preventDefault();
+    updateModel(false, event.submitter !== $("model-save"));
+  });
+  $("model-delete").addEventListener("click", () => {
+    if (modelBusy || !editingProfile || modelStatus.profiles.length <= 1) return;
+    const {id, name, active} = editingProfile;
+    const detail = active ? "删除后将自动启用剩余方案中的第一项。" : "";
+    if (!window.confirm(`确定删除方案“${name}”？${detail}`)) return;
+    modelTask($("model-message"), "正在删除方案…", async () => {
+      const result = await api(`/api/model-profiles/${encodeURIComponent(id)}`, undefined, "DELETE");
+      displayModel(result);
+      selectProfile(result.profiles.find(profile => profile.active));
+      feedback($("model-message"), active ? `已删除方案，当前方案为 ${result.active_profile_name}` : "已删除方案", "success");
+    });
+  });
 
   let exampleRequest = 0;
   async function loadExamples() {
     const request = ++exampleRequest;
-    const scope = $("query-scope").value || "all";
     $("query-examples").replaceChildren(el("span", {class: "muted"}, "正在载入示例"));
     try {
-      const data = await api(`/api/v3/examples?scope=${scope}`);
+      const data = await api("/api/v3/examples?scope=all");
       if (request !== exampleRequest) return;
       $("query-day").value ||= data.as_of;
-      for (const option of $("query-scope").options) {
-        const label = option.value === "phase1" ? "阶段 1" : "全量";
-        const note = option.value === "phase1" ? "张核心表" : "张表";
-        option.textContent = `${label} · ${data.scopes[option.value]} ${note}`;
-      }
       $("query-scope-summary").hidden = false;
       $("query-scope-summary").textContent = `当前目录 ${data.table_count} 张表`;
       const period = data.business_period;
@@ -175,7 +360,7 @@
           $("question").focus();
         }
       }, item.question)));
-      if (!data.examples.length) $("query-examples").append(empty("当前范围暂无示例"));
+      if (!data.examples.length) $("query-examples").append(empty("当前目录暂无示例"));
     } catch (error) {
       if (request === exampleRequest) $("query-examples").replaceChildren(empty(error.message));
     }
@@ -605,17 +790,13 @@
     $("question").value = "";
     const last = turns.at(-1);
     if (last?.as_of) $("query-day").value = last.as_of;
-    if (last?.scope && last.scope !== $("query-scope").value) {
-      $("query-scope").value = last.scope;
-      loadExamples();
-    }
     if (turns.length) $("query-examples").closest("details").open = false;
   }
 
   function runQuery(payload, question, resumedId = null, message) {
     const progress = resumedId ? "正在采用所选口径重新查询…" : "正在执行问数并核对结果…";
     return sessionAction(async () => {
-      const data = await api("/api/v3/query", payload);
+      const data = await api("/api/v3/query", {...payload, scope: "all"});
       sessionId = data.session_id;
       const session = sessions.find(item => item.session_id === sessionId) || {
         session_id: sessionId, title: Array.from(question.trim()).slice(0, 60).join("") || "新对话"
@@ -643,7 +824,6 @@
     }, progress, message);
   }
 
-  $("query-scope").addEventListener("change", loadExamples);
   $("query-form").addEventListener("submit", event => {
     event.preventDefault();
     const question = $("question").value.trim();
@@ -652,7 +832,7 @@
       $("question").focus();
       return;
     }
-    runQuery({question, scope: $("query-scope").value, as_of: $("query-day").value,
+    runQuery({question, as_of: $("query-day").value,
       thinking_mode: $("query-thinking").value || null, ...(sessionId ? {session_id: sessionId} : {})}, question);
   });
   $("session-new").addEventListener("click", () => {
@@ -801,10 +981,14 @@
   let reportsRequest = 0;
 
   function reportLabel(item) {
-    const phase = `阶段 ${item.phase}`;
-    const thinking = item.thinking_mode === "enabled" ? "思考开启" :
-      item.thinking_mode === "disabled" ? "思考关闭" : "";
-    return [phase, item.model, thinking, item.date || item.id].filter(Boolean).join(" · ");
+    const isNote = item.format === "markdown";
+    const source = isNote ? reports.find(report => report.id === item.id.replace(/\.md$/, ".json")) || item : item;
+    const scopeLabel = source.scope === "all" ? "全量目录" :
+      source.phase != null ? `历史归档 · 阶段 ${source.phase}` : "";
+    const thinking = source.thinking_mode === "enabled" ? "思考开启" :
+      source.thinking_mode === "disabled" ? "思考关闭" : "";
+    return [scopeLabel, source.model, thinking, source.date || source.id,
+      isNote ? "报告纪要" : "逐题结果"].filter(Boolean).join(" · ");
   }
 
   function renderReport() {
@@ -814,10 +998,34 @@
     if (selected.format === "markdown") {
       panel.replaceChildren(markdownView(selected.markdown));
     } else {
-      panel.replaceChildren(el("section", {}, el("h4", {}, "分类得分"),
-        categories(selected.by_category, selected.summary.runs)),
-      el("section", {}, el("h4", {}, "逐题明细"), detailList(selected.records)));
+      const summary = selected.summary;
+      panel.replaceChildren(
+        metricTiles(selected.sql_metrics || summary, summary,
+          selected.phase === 0 ? [["工具格式正确率", percent(summary.tool_format_success_rate)]] : []),
+        el("section", {class: "stack"}, el("h4", {}, "分类得分"),
+          categories(selected.by_category, summary.runs)),
+        el("section", {class: "stack"}, el("h4", {}, "逐题明细"), detailList(selected.records)));
     }
+  }
+
+  function overviewReport(report) {
+    const summary = report?.summary || {};
+    const metrics = report?.sql_metrics || summary;
+    const keys = ["numeric_accuracy", "process_compliance_rate", "consistent_numeric_rate",
+      "verified_wrong_number_rate", "false_block_rate", "p90_latency_ms"];
+    $("eval-overview-kpis").replaceChildren(...keys.map(key => {
+      const value = metrics[key] ?? summary[key];
+      return el("div", {class: "overview-tile"},
+        el("span", {}, measures.find(([measure]) => measure === key)[1]),
+        el("strong", {}, metricValue(key, value, metrics.runs ?? summary.runs)));
+    }));
+    const date = report?.date || (Number.isFinite(report?.updated_at) ?
+      new Date(report.updated_at * 1000).toLocaleDateString("zh-CN") : "");
+    $("eval-overview-meta").replaceChildren(...(report ? [
+      el("span", {class: "muted"}, date ? `报告日期 ${date}` : "未记录报告日期"),
+      badge(`目录版本 ${show(report.catalog_revision)}`, "blue"),
+      report.scope !== "all" ? badge("历史报告", "neutral") : null
+    ].filter(Boolean) : [badge("暂无公开报告", "neutral")]));
   }
 
   async function loadReports() {
@@ -825,36 +1033,27 @@
     try {
       const result = await api("/api/v3/eval-reports");
       if (current !== reportsRequest) return;
-      const saved = $("reports-select").value;
+      const select = $("reports-select");
+      const saved = select.value;
       reports = result.reports;
-      const zero = reports.filter(report => report.phase === 0 && report.format === "json");
-      const latestZero = reports.find(report => report.phase === 0 && report.format === "markdown");
-      const latestOne = reports.find(report => report.phase === 1 && report.format === "json");
-      $("phase-zero").replaceChildren(zero.length ? table(
-        ["模型", "思考模式", "样本次数", "工具格式正确率", "数值正确率", "一致率", "P90 耗时"],
-        zero.map(report => [report.model, report.thinking_mode === "enabled" ? "开启" :
-          report.thinking_mode === "disabled" ? "关闭" : "—", report.summary.total_attempts,
-        percent(report.summary.tool_format_success_rate), percent(report.summary.numeric_accuracy),
-        percent(report.summary.consistent_numeric_rate), ms(report.summary.p90_latency_ms)]))
-        : empty("暂无阶段 0 对比报告"));
-      if (latestZero) {
-        $("phase-zero").append(fold("查看对比报告", markdownView(latestZero.markdown)));
-      }
-      $("phase-one").replaceChildren(latestOne ? el("div", {class: "stack"},
-        el("div", {class: "actions"}, badge(
-          latestOne.summary.passed == null ? "待判定" : latestOne.summary.passed ? "验收通过" : "验收未通过",
-          latestOne.summary.passed ? "good" : "neutral"),
-        el("span", {class: "muted"}, `${show(latestOne.date)} · 目录版本 ${show(latestOne.catalog_revision)}`)),
-        metricTiles(latestOne.sql_metrics || latestOne.summary, latestOne.summary))
-        : el("div", {class: "stack"}, empty("尚未收到阶段 1 公开验收报告"), metricTiles({})));
-      $("reports-select").replaceChildren(...reports.map(item => el("option", {value: item.id}, reportLabel(item))));
-      if (reports.some(item => item.id === saved)) $("reports-select").value = saved;
+      // 接口按更新时间倒序返回。先找全量报告，再兼容历史报告。
+      const json = reports.filter(report => report.format === "json");
+      const latest = json.find(report => report.phase !== 0 && report.scope === "all")
+        || json.find(report => report.phase !== 0) || json[0];
+      overviewReport(latest);
+      select.replaceChildren(...reports.map(item => el("option", {value: item.id}, reportLabel(item))));
+      if (!reports.length) select.append(el("option", {value: ""}, "暂无公开报告"));
+      select.disabled = !reports.length;
+      select.value = reports.some(item => item.id === saved) ? saved : latest?.id || reports[0]?.id || "";
       renderReport();
     } catch (error) {
-      if (current === reportsRequest) $("reports-detail").replaceChildren(empty(error.message));
+      if (current !== reportsRequest) return;
+      $("eval-overview-meta").replaceChildren(el("p", {class: "feedback error", role: "status"}, error.message));
+      if (!reports.length) $("reports-detail").replaceChildren(empty("公开报告读取失败，请刷新重试。"));
     }
   }
 
+  overviewReport();
   $("reports-select").addEventListener("change", renderReport);
   $("reports-refresh").addEventListener("click", event => busy(event.currentTarget, loadReports));
 
@@ -950,7 +1149,7 @@
     busy(event.submitter || $("blind-form").querySelector("button"), async () => {
       try {
         const benchmark = await upload("blind-file");
-        await blindAction("start", {benchmark, scope: $("blind-scope").value,
+        await blindAction("start", {benchmark, scope: "all",
           runs: $("blind-runs").valueAsNumber, concurrency: $("blind-concurrency").valueAsNumber});
         if (blindState.job_id) $("blind-file").value = "";
       } catch (error) { feedback($("blind-message"), error.message, "error"); }
@@ -978,7 +1177,7 @@
       try {
         const catalog = await upload("distractor-file");
         const data = await api("/api/v3/distractor-eval", {tables: catalog?.tables, relations: catalog?.relations,
-          metrics: catalog?.metrics, scope: $("distractor-scope").value});
+          metrics: catalog?.metrics, scope: "all"});
         const channels = [["table", "按表检索"], ["field", "按字段检索"], ["metric", "按指标检索"]];
         target.replaceChildren(
           el("div", {class: "actions"}, badge(data.passed ? "达到目标" : "未达到目标", data.passed ? "good" : "warn"),
@@ -1083,11 +1282,10 @@
 
   $("distractor-e2e-start").addEventListener("click", () => {
     if (!$("distractor-form").reportValidity()) return;
-    const scope = $("distractor-scope").value;
     const rerun_baseline = $("distractor-rerun-baseline").checked;
     distractorAction("start", async () => {
       const catalog = await upload("distractor-file");
-      return {tables: catalog?.tables, relations: catalog?.relations, metrics: catalog?.metrics, scope, rerun_baseline};
+      return {tables: catalog?.tables, relations: catalog?.relations, metrics: catalog?.metrics, scope: "all", rerun_baseline};
     });
   });
   $("distractor-e2e-cancel").addEventListener("click",
@@ -1284,30 +1482,40 @@
   $("audit-form").addEventListener("submit", event => { event.preventDefault(); loadAudit(); });
   const governance = window.MetadataEditor.mount($("metadata-root"), {api, busy, showDialog});
 
-  const tabs = Array.from(document.querySelectorAll("[role=tab]"));
-  const entries = [null, () => { loadReports(); pollBlind(); pollDistractor(); }, () => governance.open(), loadAudit];
-
-  function selectTab(index, focus = false) {
-    for (const [position, tab] of tabs.entries()) {
-      const selected = position === index;
-      tab.setAttribute("aria-selected", selected);
-      tab.tabIndex = selected ? 0 : -1;
-      $(tab.getAttribute("aria-controls")).hidden = !selected;
+  function bindTabs(tablist, entries = []) {
+    const tabs = Array.from(tablist.querySelectorAll("[role=tab]"));
+    function selectTab(index, focus = false) {
+      for (const [position, tab] of tabs.entries()) {
+        const selected = position === index;
+        tab.setAttribute("aria-selected", selected);
+        tab.tabIndex = selected ? 0 : -1;
+        $(tab.getAttribute("aria-controls")).hidden = !selected;
+      }
+      if (focus) tabs[index].focus();
+      entries[index]?.();
     }
-    if (focus) tabs[index].focus();
-    entries[index]?.();
+    tabs.forEach((tab, index) => {
+      tab.addEventListener("click", () => selectTab(index));
+      tab.addEventListener("keydown", event => {
+        const last = tabs.length - 1;
+        const target = {ArrowLeft: (index + last) % tabs.length,
+          ArrowRight: (index + 1) % tabs.length, Home: 0, End: last}[event.key];
+        if (target === undefined) return;
+        event.preventDefault();
+        selectTab(target, true);
+      });
+    });
   }
 
-  tabs.forEach((tab, index) => {
-    tab.addEventListener("click", () => selectTab(index));
-    tab.addEventListener("keydown", event => {
-      const target = {ArrowLeft: (index + 3) % 4, ArrowRight: (index + 1) % 4, Home: 0, End: 3}[event.key];
-      if (target === undefined) return;
-      event.preventDefault();
-      selectTab(target, true);
+  bindTabs(document.querySelector(".masthead .tabs"),
+    [null, () => { loadReports(); pollBlind(); pollDistractor(); }, () => governance.open(), loadAudit]);
+  bindTabs($("eval-tabs"));
+  modelTask($("model-status"), "", async () => displayModel(await api("/api/model-status")))
+    .finally(() => {
+      if (!modelStatus.profiles?.length) {
+        modelQuickSelect.replaceChildren(el("option", {value: ""}, "模型方案读取失败"));
+      }
     });
-  });
-  api("/api/model-status").then(displayModel).catch(() => { $("model-status").textContent = "配置模型"; });
   loadExamples();
   const overview = el("div");
   $("query-flow").append(fold("查看执行链路总览", overview));

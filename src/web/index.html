@@ -20,10 +20,17 @@
           <p>统一语义目录 · 确定性直算 · 交付前核对</p>
         </div>
       </div>
-      <button class="model-trigger" id="model-trigger" type="button" aria-haspopup="dialog">
-        <span class="status-dot" id="model-dot" aria-hidden="true"></span>
-        <span id="model-status">读取模型配置</span><span aria-hidden="true">⚙</span>
-      </button>
+      <div class="model-controls">
+        <div class="model-quick">
+          <span class="status-dot" id="model-dot" hidden aria-hidden="true"></span>
+          <label class="sr-only" for="model-quick-select">快捷切换模型方案</label>
+          <select id="model-quick-select" disabled><option value="">正在读取模型方案</option></select>
+        </div>
+        <button class="model-trigger" id="model-trigger" type="button" aria-haspopup="dialog">
+          <span aria-hidden="true">⚙</span> 管理模型
+        </button>
+        <p id="model-status" class="feedback model-status" role="status"></p>
+      </div>
     </div>
     <nav class="frame tabs" role="tablist" aria-label="业务工作台">
       <button id="tab-query" role="tab" aria-controls="panel-query" aria-selected="true"><span>01</span> 问数</button>
@@ -50,7 +57,6 @@
       <section class="card compose" aria-labelledby="compose-title">
         <form id="query-form">
           <div class="compose-settings">
-            <label>目录范围<select id="query-scope"><option value="all" selected>全量目录</option><option value="phase1">阶段 1</option></select></label>
             <label>观测日<input id="query-day" type="date" required></label>
             <label>思考模式<select id="query-thinking"><option value="">跟随模型配置</option><option value="enabled">开启</option><option value="disabled">关闭</option></select></label>
           </div>
@@ -78,19 +84,28 @@
         <button id="reports-refresh" type="button">刷新报告</button>
       </div>
       <div class="stack">
-        <section class="card"><h3>阶段 0 · 20 题工具调用对比</h3><div id="phase-zero"></div></section>
-        <section class="card"><h3>阶段 1 · 公开开发集验收指标</h3><div id="phase-one"></div></section>
-        <section class="card">
+        <section class="card overview" aria-labelledby="eval-overview-title">
+          <div class="section-head">
+            <h3 id="eval-overview-title">最新全量公开评测概览</h3>
+            <div id="eval-overview-meta" class="actions" aria-live="polite"></div>
+          </div>
+          <div id="eval-overview-kpis" class="overview-grid"></div>
+        </section>
+        <div class="subtabs" id="eval-tabs" role="tablist" aria-label="评测类型">
+          <button id="tab-reports" type="button" role="tab" aria-controls="panel-reports" aria-selected="true">公开评测报告</button>
+          <button id="tab-blind" type="button" role="tab" aria-controls="panel-blind" aria-selected="false" tabindex="-1">本地盲测考场</button>
+          <button id="tab-distractor" type="button" role="tab" aria-controls="panel-distractor" aria-selected="false" tabindex="-1">抗干扰测试</button>
+        </div>
+        <section id="panel-reports" class="card eval-panel" role="tabpanel" aria-labelledby="tab-reports">
           <div class="section-head"><h3>公开评测报告</h3><label class="sr-only" for="reports-select">选择报告</label><select id="reports-select"></select></div>
           <div id="reports-detail" class="stack"></div>
         </section>
-        <section class="card">
+        <section id="panel-blind" class="card eval-panel" role="tabpanel" aria-labelledby="tab-blind" hidden>
           <div class="section-head"><h3>本地盲测考场</h3><span id="blind-state" class="badge neutral">暂无任务</span></div>
           <p class="muted">支持单轮 JSON 题集（<code>questions</code>）和多轮 JSON 题集（<code>groups</code>，组格式同 <code>multi_turn_dev_v3.json</code>）。也可上传脱敏 JSON 归档恢复汇总。</p>
           <p class="muted">逐题、逐轮明细仅驻留本次任务内存，可在当前页面查看。导出文件仅含脱敏统计。</p>
           <form id="blind-form" class="toolbar">
             <label>题集或脱敏归档<input id="blind-file" type="file" accept=".json,application/json" required></label>
-            <label>范围<select id="blind-scope"><option value="phase1">阶段 1</option><option value="all">全量目录</option></select></label>
             <label>重复评测次数<input id="blind-runs" type="number" min="1" max="20" value="3" required></label>
             <label>并发数<input id="blind-concurrency" type="number" min="1" max="32" value="4" required></label>
             <button class="primary" type="submit">上传并处理</button>
@@ -106,12 +121,11 @@
           <p id="blind-message" class="feedback" role="status"></p>
           <div id="blind-summary" class="stack"></div><div id="blind-detail-list" class="stack"></div>
         </section>
-        <section class="card">
-          <div class="section-head"><h3>干扰表抗干扰测试</h3><span id="distractor-e2e-state" class="badge neutral">暂无任务</span></div>
+        <section id="panel-distractor" class="card eval-panel" role="tabpanel" aria-labelledby="tab-distractor" hidden>
+          <div class="section-head"><h3>抗干扰测试</h3><span id="distractor-e2e-state" class="badge neutral">暂无任务</span></div>
           <p class="muted">上传含有 <code>tables</code> 对象的 JSON，使用公开开发集比较干扰前后的检索和答题结果。</p>
           <form id="distractor-form" class="toolbar">
             <label>干扰目录<input id="distractor-file" type="file" accept=".json,application/json" required></label>
-            <label>范围<select id="distractor-scope"><option value="phase1">阶段 1</option><option value="all">全量目录</option></select></label>
             <label class="distractor-baseline"><input id="distractor-rerun-baseline" type="checkbox">同步重跑基准</label>
             <button class="primary" type="submit">快速测算选表召回</button>
             <button id="distractor-e2e-start" type="button">运行端到端干扰测试（临时库建空表）</button>
@@ -133,12 +147,13 @@
 
     <section id="panel-metadata" role="tabpanel" aria-labelledby="tab-metadata" hidden>
       <div class="page-heading metadata-heading">
-        <div><h2>元数据治理</h2><p id="metadata-version">管理目录定义、审核字段和恢复历史版本。</p></div>
-        <div class="metadata-header-controls">
-          <label class="inline-scope">目录范围<select id="metadata-scope"><option value="all" selected>全量目录</option><option value="phase1">阶段 1</option></select></label>
-          <div id="metadata-tools" class="metadata-header-tools" role="group" aria-label="目录全局工具"></div>
-        </div>
+        <div><h2>元数据治理</h2><p>管理目录定义、审核字段和恢复历史版本。</p></div>
+        <div id="metadata-tools" class="metadata-header-tools" role="group" aria-label="目录全局工具"></div>
       </div>
+      <section class="card overview metadata-overview" aria-labelledby="metadata-overview-title">
+        <h3 id="metadata-overview-title">目录资产健康度</h3>
+        <div id="metadata-kpis" class="overview-grid"></div>
+      </section>
       <div id="metadata-root" class="metadata-layout"></div>
     </section>
 
@@ -182,22 +197,54 @@
   </main>
 
   <dialog id="model-dialog" aria-labelledby="model-dialog-title">
-    <form id="model-form" class="stack">
-      <div class="section-head"><h2 id="model-dialog-title">模型配置</h2><button class="icon-button" id="model-close" type="button" aria-label="关闭">×</button></div>
-      <div class="form-grid">
-        <label>预设服务商<select id="model-provider" required></select></label>
-        <label>模型名称<input id="model-name" required></label>
-        <label class="wide">接口地址（Base URL）<input id="model-base" type="url" required></label>
-        <label class="wide"><span id="model-key-label">API 密钥</span><input id="model-key" type="password" autocomplete="new-password" placeholder="留空保留已配置的密钥"></label>
-        <label>请求超时（秒）<input id="model-timeout" type="number" min="0.1" step="any" required></label>
-        <label>思考模式<select id="model-thinking"><option value="disabled">关闭</option><option value="enabled">开启</option></select></label>
-      </div>
-      <p id="model-message" class="feedback" role="status"></p>
-      <div class="actions end">
-        <button id="model-test" type="button">测试连通性</button>
-        <button class="primary" type="submit">保存配置</button>
-      </div>
-    </form>
+    <div class="section-head model-dialog-head">
+      <h2 id="model-dialog-title">多模型配置</h2>
+      <button class="icon-button" id="model-close" type="button" aria-label="关闭">×</button>
+    </div>
+    <div class="model-layout">
+      <aside class="model-sidebar" aria-labelledby="model-profiles-title">
+        <h3 id="model-profiles-title">已保存方案</h3>
+        <ul id="model-profiles" class="asset-list model-profiles"></ul>
+        <button id="model-new" type="button">+ 新建方案</button>
+      </aside>
+      <form id="model-form" class="model-form" novalidate>
+        <fieldset id="model-fields" class="stack">
+          <legend id="model-edit-title">编辑方案</legend>
+          <div class="form-grid">
+            <label>方案名称<input id="model-profile-name" required></label>
+            <label>预设服务商<select id="model-provider" required></select></label>
+            <div class="wide model-name-row">
+              <label>模型名称<input id="model-name" required></label>
+              <button id="model-discover" type="button" hidden>检测本机模型</button>
+            </div>
+            <label class="wide" id="model-discovered-label" hidden>已安装模型<select id="model-discovered"></select></label>
+            <label class="wide">接口地址（Base URL）<input id="model-base" type="url" required></label>
+            <label class="wide"><span id="model-key-label">API 密钥</span>
+              <input id="model-key" type="password" autocomplete="new-password" aria-describedby="model-key-hint">
+              <span id="model-key-hint" class="meta-hint"></span>
+            </label>
+          </div>
+          <details class="trace-block" id="model-advanced">
+            <summary>高级设置</summary>
+            <div class="form-grid">
+              <label class="wide">密钥环境变量名<input id="model-key-env" pattern="[A-Za-z_][A-Za-z_0-9]*" spellcheck="false">
+                <span class="meta-hint">配置多套密钥时，可为方案指定独立的环境变量名。</span>
+              </label>
+              <label>请求超时（秒）<input id="model-timeout" type="number" min="0.1" step="any" required></label>
+              <label>思考模式<select id="model-thinking"><option value="disabled">关闭</option><option value="enabled">开启</option></select></label>
+            </div>
+          </details>
+        </fieldset>
+        <p id="model-message" class="feedback" role="status"></p>
+        <div class="actions model-footer">
+          <button id="model-test" type="button">测试连通性</button>
+          <button id="model-delete" class="danger" type="button" disabled>删除方案</button>
+          <span class="model-footer-spacer"></span>
+          <button id="model-save" type="submit">仅保存</button>
+          <button id="model-activate" class="primary" type="submit">保存并启用</button>
+        </div>
+      </form>
+    </div>
   </dialog>
   <dialog id="workbench-dialog" aria-labelledby="workbench-dialog-title"></dialog>
 </body>
