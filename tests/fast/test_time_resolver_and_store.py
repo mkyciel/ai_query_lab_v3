@@ -176,10 +176,18 @@ class TestTimeCoverage(unittest.TestCase):
         })
         self.assertTrue(extract_time_coverage("2026 年 12")["unrecognized"])
 
+    def test_open_ended_period_stops_before_the_named_period(self):
+        for fragment, end in (("2026年3月之前", "2026-03-01"), ("2026年3月以前", "2026-03-01"),
+                              ("2026年3月5日以前", "2026-03-05"), ("去年之前", "2026-01-01")):
+            with self.subTest(fragment=fragment):
+                item, = resolve_time_expression(fragment, "2027-01-15")
+                self.assertEqual((item["raw_text"], item["time_mode"], item["start"], item["end_exclusive"]),
+                                 (fragment, "up_to_as_of", None, end))
+
     def test_incomplete_or_invalid_periods_cover_the_whole_fragment(self):
         for fragment in (
             "2026年3月中旬前三天", "2026年3月中旬的前三天",
-            "2026年3月之前", "2026年3月至今", "2026年3月上上旬",
+            "2026年3月以后", "2026年3月至今", "2026年3月上上旬",
             "2026年3月15", "2026年3月到", "2026年3月到明年3月", "昨天到下周三",
             "2026年1月至3月后", "2026年3月-2月", "2026年1月-2月-3月",
             "2025年第53周", "2026-02-29", "最近0天", "上上上个月", "第3月", "近2026年3月",

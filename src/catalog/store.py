@@ -601,6 +601,57 @@ class CatalogStore:
     def list_tables(self, scope=None):
         return [deepcopy(self._data["tables"][name]) for name in self.get_scope_tables(scope)]
 
+    def physical_identifiers(self):
+        """供输出后检使用，包含所有作用域及未展示的目录字段。"""
+        self.reload_if_changed()
+        tables = self._data["entities"]["tables"]
+        return {name.casefold() for name in tables} | {
+            column.casefold() for table in tables.values() for column in table["fields"]
+        }
+
+    def identifier_name_lookup(self, table_name, column_name):
+        """返回编号对应的名称字段，仅使用目录登记的主键和单值外键。"""
+        allowed = set(self.get_scope_tables())
+        data = self._data
+        visible = data["tables"]
+        entities = data["entities"]["tables"]
+        ref = table_name, column_name
+        if table_name not in allowed or column_name not in visible[table_name]["fields"]:
+            return None
+
+        def lookup(target, key):
+            if target not in allowed or tuple(entities[target].get("primary_key") or ()) != (key,):
+                return None
+            fields = visible[target]["fields"]
+            if key not in fields:
+                return None
+            stem = re.sub(r"_(?:id|code|key|no|number)$", "", key)
+            preferred = f"{stem}_name"
+            if fields.get(preferred, {}).get("semantic_role") in {"dimension", "history_attr"}:
+                return target, key, preferred
+            names = [name for name, field in fields.items()
+                     if name.endswith("_name") and field.get("semantic_role") == "dimension"]
+            if len(names) == 1:
+                return target, key, names[0]
+            return None
+
+        if direct := lookup(*ref):
+            return direct
+        matches = set()
+        for relation in data["relations"]["relations"]:
+            pairs = relation["join_columns"]
+            cardinality = relation["cardinality"]
+            if (relation.get("relation_kind") != "foreign_key_1n" or cardinality not in {"N:1", "1:1"}
+                    or len(pairs) != 1 or relation.get("fanout_risk") or relation.get("valid_interval")):
+                continue
+            source = relation["from_table"], pairs[0]["from_column"]
+            target = relation["to_table"], pairs[0]["to_column"]
+            if source == ref and (match := lookup(*target)):
+                matches.add(match)
+            elif cardinality == "1:1" and target == ref and (match := lookup(*source)):
+                matches.add(match)
+        return next(iter(matches)) if len(matches) == 1 else None
+
     def get_field(self, table_name, column_name):
         if table_name not in self.get_scope_tables():
             return None

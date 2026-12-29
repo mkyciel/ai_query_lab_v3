@@ -759,9 +759,22 @@ def _strict_metric(item, checklist):
     )
 
 
-def _strict_time(checklist, condition):
+def _names_time_field(catalog, condition):
+    """原文写出目录登记的时间名称才算指定了时间字段。"""
+    table, _, column = str(condition.get("time_event") or "").rpartition(".")
+    entry = (catalog.get_field(table, column) or {}) if table else {}
+    text = str(condition.get("evidence_text") or "") + str(condition.get("raw_text") or "")
+    names = [name for name in (entry.get("business_name"), *(entry.get("short_aliases") or ()),
+                               *(entry.get("time_aliases") or ())) if isinstance(name, str)]
+    spoken = re.findall(r"(?:按照?|以)([\u4e00-\u9fff]{2,8}?(?:时间|日期|日))", text)
+    return any(name in text for name in names if re.search(r"时间|日期|日$", name)) or any(
+        phrase in name or name in phrase for phrase in spoken for name in names)
+
+
+def _strict_time(checklist, condition, catalog):
     return (condition.get("user_confirmed") is True
-            or condition.get("time_event_explicit", bool(condition.get("time_event")))
+            or ("time_event_explicit" not in condition and bool(condition.get("time_event")))
+            or bool(condition.get("time_event_explicit")) and _names_time_field(catalog, condition)
             or any(_strict_metric(item, checklist) for item in _checklist_metrics(checklist, condition)))
 
 
@@ -769,7 +782,8 @@ def _soft_binding(item):
     return isinstance(item, dict) and item.get("match") in {"alias", "inferred"}
 
 
-def _check_time_ranges(checklist, analysis, result, as_of, *, scopes=None, aggregate_filters=True, extra=()):
+def _check_time_ranges(checklist, analysis, result, as_of, *, scopes=None, aggregate_filters=True, extra=(),
+                       matched_snapshots=None):
     if scopes is None:
         scopes = analysis.outer_time_scopes()
     conditions_by_scope = {}
@@ -786,7 +800,7 @@ def _check_time_ranges(checklist, analysis, result, as_of, *, scopes=None, aggre
             local.append(list(_conjuncts(root)))
     covered = set()
     for condition in checklist.get("time_conditions") or []:
-        strict = _strict_time(checklist, condition)
+        strict = _strict_time(checklist, condition, analysis.catalog)
         event = condition.get("time_event") if strict else None
         metric_items = _checklist_metrics(checklist, condition)
         if strict and not event:
@@ -810,6 +824,8 @@ def _check_time_ranges(checklist, analysis, result, as_of, *, scopes=None, aggre
         source = (checklist.get("requested_source") or {}).get("table")
         hinted_ref = _field_ref(analysis, condition.get("time_event"))
         date_table = source if find_time_column and hinted_ref and hinted_ref[0] == source else None
+        single_day_snapshot = not strict and start_day is not None and end_day == start_day + timedelta(days=1)
+        range_hint = None if single_day_snapshot else hinted_ref
         windows = {"prev_1_month": -1, "prev_1_quarter": -3, "prev_1_year": -12}
         metrics = {item.get(key) for item in metric_items for key in ("id", "metric_id")} - {None}
         starts = {start_day}
@@ -828,22 +844,38 @@ def _check_time_ranges(checklist, analysis, result, as_of, *, scopes=None, aggre
             for terms in (base, *([*base, *branch] for branch in conditional)):
                 accepted_here, wrong_end_here = _ranges_in_terms(
                     analysis, scope, terms, ref, find_time_column, mode, start_day, end_day,
-                    {prior[0]} if prior else starts, date_table=date_table,
+                    {prior[0]} if prior else starts, date_table=date_table, hinted=range_hint,
                 )
                 if prior:
                     combined_window |= accepted_here
                     current |= _ranges_in_terms(
                         analysis, scope, terms, ref, find_time_column, mode, start_day, end_day, {start_day},
-                        date_table=date_table,
+                        date_table=date_table, hinted=range_hint,
                     )[0]
                     previous |= _ranges_in_terms(
                         analysis, scope, terms, ref, find_time_column, mode, prior[0], prior[1], {prior[0]},
-                        date_table=date_table,
+                        date_table=date_table, hinted=range_hint,
                     )[0]
                 else:
                     current |= accepted_here
                 wrong_end |= wrong_end_here
         accepted = (combined_window or (current & previous)) if prior else current
+        if (not accepted and not prior and calculations and len(starts) == 1 and start_day and end_day
+                and any(isinstance(node, (exp.Lag, exp.Lead)) for node in analysis.tree.walk())):
+            # 计算环比需要更早的基期。只放宽起点，终点仍须一致。
+            for scope, (base, *conditional) in conditions_by_scope.items():
+                for terms in (base, *([*base, *branch] for branch in conditional)):
+                    accepted |= _ranges_in_terms(analysis, scope, terms, ref, find_time_column, mode, start_day, end_day,
+                                                 starts, date_table=date_table, earlier_start=True, hinted=range_hint)[0]
+        if not accepted and single_day_snapshot:
+            # 指定某一天、来源是有效期表时，核对这一天有效的版本。
+            snapshot = {"time_conditions": [{**condition, "time_mode": "as_of_snapshot", "time_event": None,
+                                             "as_of": start_day.isoformat()}], "metrics": [],
+                        "requested_source": checklist.get("requested_source")}
+            if terms := _validity_snapshot_terms(snapshot, analysis, as_of, scopes=scopes):
+                if matched_snapshots is not None:
+                    matched_snapshots.update(terms)
+                continue
         if not accepted or wrong_end and not find_time_column:
             label = event or ("目录中的时间字段" if find_time_column else "未映射时间字段")
             result.add("V3", f"SQL 中的时间条件与查询清单不一致：清单要求「{label}」范围为 "
@@ -853,7 +885,8 @@ def _check_time_ranges(checklist, analysis, result, as_of, *, scopes=None, aggre
     return covered
 
 
-def _ranges_in_terms(analysis, scope, terms, ref, find_time_column, mode, start_day, end_day, starts, *, date_table=None):
+def _ranges_in_terms(analysis, scope, terms, ref, find_time_column, mode, start_day, end_day, starts, *, date_table=None,
+                     earlier_start=False, hinted=None):
     bounds_by_column = {}
     accepted, wrong_end = set(), False
     predicates = []
@@ -877,6 +910,9 @@ def _ranges_in_terms(analysis, scope, terms, ref, find_time_column, mode, start_
             if len(refs) != 1:
                 continue
             column = next(iter(refs))
+            interval = _validity_interval(analysis, column[0])
+            if interval and column != hinted and column[1] in (interval["valid_from"], interval["valid_to"]):
+                continue
             if date_table and column[0] != date_table:
                 continue
         if column is None or not _time_operand(analysis, scope, operand, column):
@@ -923,7 +959,8 @@ def _ranges_in_terms(analysis, scope, terms, ref, find_time_column, mode, start_
         (lower if op in {">=", ">"} else upper).append((boundary, op))
     for column, (lower, upper) in bounds_by_column.items():
         lower_ok = start_day is None and mode == "up_to_as_of" or (
-            bool(lower) and start_day is not None and max(lower) in {(day, ">=") for day in starts}
+            bool(lower) and start_day is not None and (
+                max(lower) in {(day, ">=") for day in starts} or earlier_start and max(lower)[0] < start_day)
             and all(op != ">" or boundary < max(lower)[0] for boundary, op in lower)
         )
         upper_ok = bool(upper) and end_day is not None and min(upper) == (end_day, "<")
@@ -1033,7 +1070,7 @@ def _validity_interval(analysis, table):
     return (analysis.catalog.get_table(table) or {}).get("validity_interval")
 
 
-def _validity_snapshot_terms(checklist, analysis, as_of, result=None):
+def _validity_snapshot_terms(checklist, analysis, as_of, result=None, *, scopes=None):
     """返回符合登记边界的有效期条件。列用对而比较符不符时，在 result 中写明应有写法。"""
     allowed = set()
     for item in checklist.get("time_conditions") or ():
@@ -1045,7 +1082,7 @@ def _validity_snapshot_terms(checklist, analysis, as_of, result=None):
             _main_table(analysis.catalog.get_metric(metric.get("metric_id")) or {})
             for metric in _checklist_metrics(checklist, item)
         } - {None}
-        for scope, root in analysis.conditions():
+        for scope, root in analysis.conditions(scopes=scopes):
             if not isinstance(root.parent, exp.Where):
                 continue
             from_clause = scope.expression.args.get("from_") or scope.expression.args.get("from")
@@ -1284,6 +1321,30 @@ def _aligned_time_terms(checklist, analysis, groups, matched_events):
     return allowed
 
 
+def _observation_bound(analysis, scope, term, ref, as_of):
+    """截至观测日（含当天），或取观测日当天的快照，不改变统计范围。"""
+    spec = _predicate(term, lambda node: _literal_value(_sqlite_time_literals(analysis, scope, node)))
+    observed = _day(as_of)
+    if not spec or not observed or len(spec[2]) != 1 or not _time_operand(analysis, scope, spec[0], ref):
+        return False
+    value = str(spec[2][0])
+    op = spec[1]
+    if op == "=":
+        return value == as_of and (analysis.catalog.get_field(*ref) or {}).get("time_role") == "snapshot"
+    if op == "<":
+        return _midnight_boundary(value) == observed + timedelta(days=1)
+    if op != "<=":
+        return False
+    if value == as_of:
+        return True
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return (moment.tzinfo is None and moment.date() == observed
+            and moment.time().isoformat(timespec="seconds") == "23:59:59")
+
+
 def _observation_cutoff(analysis, scope, term, ref, as_of, periods):
     def literal(node):
         if isinstance(node, exp.Anonymous) and node.name.casefold() == "date" and len(node.expressions) == 2:
@@ -1308,10 +1369,11 @@ def _observation_cutoff(analysis, scope, term, ref, as_of, periods):
 
 
 def _check_times(checklist, analysis, result, as_of):
-    matched_events = _check_time_ranges(checklist, analysis, result, as_of)
+    snapshot_terms = set()
+    matched_events = _check_time_ranges(checklist, analysis, result, as_of, matched_snapshots=snapshot_terms)
     requested_fields = set(matched_events)
     requested_fields.update(ref for item in checklist.get("time_conditions") or ()
-                            if _strict_time(checklist, item)
+                            if _strict_time(checklist, item, analysis.catalog)
                             and not _snapshot_time_condition(checklist, analysis.catalog, item, as_of)
                             and (ref := _field_ref(analysis, item.get("time_event"))))
     child_scopes, joined_children, relative_terms = set(), {}, set()
@@ -1333,7 +1395,7 @@ def _check_times(checklist, analysis, result, as_of):
                 joined_children.setdefault(scope, set()).add(target)
     strict_metrics = [item for item in checklist.get("metrics") or () if _strict_metric(item, checklist)]
     allowed = _snapshot_requirements({**checklist, "metrics": strict_metrics}, analysis, result, as_of)
-    snapshot_terms = _validity_snapshot_terms(checklist, analysis, as_of, result)
+    snapshot_terms.update(_validity_snapshot_terms(checklist, analysis, as_of, result))
     for item in checklist.get("time_conditions") or ():
         observed = _day(item.get("as_of") or as_of)
         if (item.get("time_mode") != "as_of_snapshot" or not observed
@@ -1344,12 +1406,15 @@ def _check_times(checklist, analysis, result, as_of):
             result.add("V3", "快照观测日晚于当前观测日。")
             continue
         snapshot = {**checklist, "metrics": strict_metrics, "time_conditions": [
-            item if _strict_time(checklist, item) else {**item, "time_event": None},
+            item if _strict_time(checklist, item, analysis.catalog) else {**item, "time_event": None},
         ]}
         if not _validity_snapshot_terms(snapshot, analysis, as_of, result):
             period = {**item, "time_mode": "up_to_as_of", "start": None, "end_exclusive": None, "as_of": observed.isoformat()}
             _check_time_ranges({**checklist, "time_conditions": [period]}, analysis, result, as_of)
-    if not strict_metrics and not any(_strict_time(checklist, item) for item in checklist.get("time_conditions") or ()):
+    if not strict_metrics and not any(
+        item.get("user_confirmed") is True or item.get("time_event_explicit", bool(item.get("time_event")))
+        for item in checklist.get("time_conditions") or ()
+    ):
         return
     component_periods = {}
     for metric in checklist.get("metrics") or ():
@@ -1417,6 +1482,8 @@ def _check_times(checklist, analysis, result, as_of):
     for scope, term, unexpected in dated_terms:
         if len(unexpected) == 1:
             ref = next(iter(unexpected))
+            if not strict_metrics and _observation_bound(analysis, scope, term, ref, as_of):
+                continue
             from_clause = scope.expression.args.get("from_") or scope.expression.args.get("from")
             source = analysis.sources[scope].get(from_clause.this.alias_or_name.casefold()) if from_clause else None
             local_tables = analysis.source_tables(source) if source is not None else set()
@@ -3614,7 +3681,7 @@ def _latest_outside(checklist, analysis, as_of):
         if (start_date := _day(start)) is None:
             return None
         starts.append(start_date)
-        ref = _field_ref(analysis, condition.get("time_event")) if _strict_time(checklist, condition) else None
+        ref = _field_ref(analysis, condition.get("time_event")) if _strict_time(checklist, condition, analysis.catalog) else None
         if ref:
             time_tables.add(ref[0])
     if not starts:

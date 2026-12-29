@@ -175,16 +175,55 @@ class Group3Wave1Tests(unittest.TestCase):
                              [frozenset({"bureau_snapshot_id"}), frozenset({"credit_apply_id"})])
             self.assertEqual(self.catalog.get_unique_keys("dwd_user_risk_level_hist"), [])
 
-    def test_soft_time_keeps_date_bounds_and_explicit_time_stays_strict(self):
+    def test_soft_time_keeps_date_bounds_and_named_time_stays_strict(self):
         sql = ("SELECT COUNT(*) FROM dwd_credit_application WHERE decision_time >= '2026-05-01' "
                "AND decision_time < '2026-06-01' AND apply_time >= '2026-01-01'")
         period = {"time_event": "dwd_credit_application.apply_time", "time_event_explicit": False,
                   "start": "2026-05-01", "end_exclusive": "2026-06-01"}
+        extra = sql
+        sql = sql.replace(" AND apply_time >= '2026-01-01'", "")
         self.assertTrue(self.verify(sql, time_conditions=[period])["passed"])
+        self.assertTrue(self.verify(extra, time_conditions=[period])["passed"])
         self.assertFalse(self.verify(sql.replace("2026-06-01", "2026-05-31"), time_conditions=[period])["passed"])
-        self.assertFalse(self.verify(sql, time_conditions=[dict(period, time_event_explicit=True)])["passed"])
+        guessed = dict(period, time_event_explicit=True, evidence_text="2026年5月授信")
+        self.assertTrue(self.verify(sql, time_conditions=[guessed])["passed"])
+        self.assertFalse(self.verify(extra, time_conditions=[guessed])["passed"])
+        named = dict(period, time_event_explicit=True, evidence_text="按申请时间算，2026年5月")
+        self.assertFalse(self.verify(sql, time_conditions=[named])["passed"])
         self.assertFalse(self.verify(sql, time_conditions=[period],
                                      metrics=[{"metric_id": "credit_apply_order_cnt", "match": "alias"}])["passed"])
+
+    def test_comparison_may_read_an_earlier_base_period(self):
+        sql = ("WITH q AS (SELECT substr(apply_time, 1, 7) AS ym, COUNT(*) AS n FROM dwd_credit_application "
+               "WHERE apply_time >= '{}' AND apply_time < '{}' GROUP BY 1), "
+               "w AS (SELECT ym, n, LAG(n) OVER (ORDER BY ym) AS p FROM q) SELECT ym, n, 1.0 * (n - p) / p FROM w WHERE ym >= '2026-01'")
+        period = {"time_event": "dwd_credit_application.apply_time", "time_event_explicit": False,
+                  "start": "2026-01-01", "end_exclusive": "2027-01-01"}
+        calls = {"time_conditions": [period], "derived_calcs": [{"raw_text": "环比怎么变", "calc_type": "diff"}]}
+        self.assertTrue(self.verify(sql.format("2025-10-01", "2027-01-01"), **calls)["passed"])
+        self.assertFalse(self.verify(sql.format("2025-10-01", "2026-10-01"), **calls)["passed"])
+        self.assertFalse(self.verify(sql.format("2025-10-01", "2027-01-01"), time_conditions=[period])["passed"])
+
+    def test_single_day_on_history_table_requires_the_valid_version(self):
+        sql = "SELECT COUNT(DISTINCT user_id) FROM dwd_user_risk_level_hist WHERE risk_level = 'A' AND {}"
+        period = {"time_event_explicit": False, "start": "2026-06-30", "end_exclusive": "2026-07-01"}
+        hinted = dict(period, time_event="dwd_user_risk_level_hist.valid_from")
+        for item in (period, hinted, dict(hinted, time_event_explicit=True, evidence_text="查这天版本")):
+            for condition, passed in (("valid_from <= '2026-06-30' AND valid_to > '2026-06-30'", True),
+                                      ("valid_from >= '2026-06-30' AND valid_from < '2026-07-01'", False), ("1 = 1", False)):
+                with self.subTest(condition=condition, time_condition=item):
+                    self.assertEqual(self.verify(sql.format(condition), time_conditions=[item])["passed"], passed)
+
+    def test_observation_day_bound_is_not_an_extra_restriction(self):
+        sql = ("SELECT COUNT(*) FROM dwd_loan_application l JOIN dwd_user_info u ON u.user_id = l.user_id "
+               "WHERE u.register_time >= '2026-01-01' AND u.register_time < '2026-07-01' AND l.loan_status = 'disbursed'")
+        period = {"time_event": "dwd_user_info.register_time", "time_event_explicit": True, "evidence_text": "2026年上半年注册",
+                  "start": "2026-01-01", "end_exclusive": "2026-07-01"}
+        for extra, passed in (("", True), (" AND l.disbursement_time <= '2027-01-15 23:59:59'", True),
+                              (" AND l.disbursement_time <= '2027-01-15 12:00:00'", False),
+                              (" AND l.disbursement_time < '2027-01-16'", True), (" AND l.disbursement_time < '2026-07-01'", False)):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.verify(sql + extra, time_conditions=[period])["passed"], passed)
 
     def test_parsed_child_range_and_historical_snapshot_are_still_required(self):
         query = ("SELECT COUNT(*) FROM dwd_credit_application c WHERE EXISTS "

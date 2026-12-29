@@ -400,7 +400,7 @@ def run_query_v3(
                         for turn in turns[-3:]
                     ]}
                     rewrite = rewrite_followup_question(
-                        question, rewrite_context, llm_caller=caller, config=settings or {},
+                        question, rewrite_context, llm_caller=caller, config=settings or {}, catalog=catalog,
                     )
                     deadline += min(monotonic() - rewrite_started, 5)
                     rewrite_calls = attempts
@@ -520,7 +520,7 @@ def run_query_v3(
     )
     parents = [seq for seq in (data_parent, policy_parent) if seq is not None]
     recorder.start_step("present", previous_seq=parents or None, input_summary="整理查询结果")
-    response = presenter.present_result(state.response_state(), catalog, as_of=as_of, recorder=recorder)
+    response = presenter.present_result(state.response_state(), catalog, as_of=as_of, recorder=recorder, context=context)
     response.update(first_submit_passed=state.result.get("first_submit_passed", False),
                     retry_passed=state.result.get("retry_passed", False))
     end = {"answered": "verified", "no_data": "no_data", "unverified_fallback": "unverified",

@@ -59,6 +59,7 @@ _RANGE_JOIN = re.compile(rf"\s*{_JOIN}\s*")
 _SENTENCE_END = re.compile(r"[。！？!?；;\n]|(?<!\d)\.|\.(?!\d)")
 _SPACE = re.compile(r"\s*")
 _EVENT_WINDOW = re.compile(rf"(?:之后|以后|后)\s*(?P<count>{_COUNT})\s*(?P<unit>天|个?月)(?:之?内|里)")
+_BEFORE = re.compile(r"\s*(?:之前|以前)(?!\s*[0-9零〇一二两三四五六七八九十百千])")
 _YEAR_GROUPS = ("half_year", "quarter_year", "quarter_tail", "week_year", "iso_year", "month_year",
                 "short_year", "year")
 _NON_CALENDAR_QUANTITY = re.compile(
@@ -70,7 +71,7 @@ _LEFT_RESIDUE = re.compile(
     r"|[上前近第]|(?<![一看查问算计数列说])下)\s*$"
 )
 _RIGHT_RESIDUE = re.compile(
-    rf"\s*(?:至今|{_JOIN}|[/／]|截至|截止到|同期|以来|之前|之后|"
+    rf"\s*(?:至今|{_JOIN}|[/／]|截至|截止到|同期|以来|之前|之后|以前|以后|"
     rf"[前后第](?:\s*{_COUNT})?(?:\s*个?(?:工作日|星期|[天周月年日号]))?"
     rf"|的\s*[前后第]?\s*{_COUNT}\s*个?(?:工作日|星期|[天周月年日号])"
     rf"|{_COUNT}\s*(?:个?(?:工作日|星期|[天周月年日号季]))|[0-9]+"
@@ -361,9 +362,12 @@ def extract_time_coverage(text: str, as_of: str = DEFAULT_AS_OF) -> dict:
         parts = _expression_group(text, head_match)
         start = head_match.start()
         end = parts[-1].end()
+        before = _BEFORE.match(text, end) if len(parts) == 1 else None
+        if before:
+            end = before.end()
         last = parts[-1]
         left, right = _residue_span(text, cursor, start, end,
-                                    ends_with_year=bool(last["year"]) and last["year"].endswith("年")
+                                    ends_with_year=not before and bool(last["year"]) and last["year"].endswith("年")
                                     and last.end("year") == end)
         if _SENTENCE_END.search(text, cursor, left):
             context_year = previous_period = None
@@ -379,9 +383,13 @@ def extract_time_coverage(text: str, as_of: str = DEFAULT_AS_OF) -> dict:
                 mode, begin, finish, explicit_year = _resolve_group(
                     parts, observed, tomorrow, year, previous_period
                 )
+                if before and (mode != "range" or begin is None):
+                    raise ValueError("截止边界缺少具体日期")
             except (ValueError, OverflowError):
                 unrecognized.append({"raw_text": raw, "span": span, "reason": "日期、时间数量或区间顺序无效"})
             else:
+                if before:
+                    mode, begin, finish = "up_to_as_of", None, begin
                 item = _resolved_item(raw, span, mode, begin, finish, observed, tomorrow)
                 if head_match["remaining_period"] or head_match["remainder"]:
                     item["is_remainder"] = True

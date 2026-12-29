@@ -78,6 +78,107 @@ class Group3Wave2Tests(unittest.TestCase):
             for fragment in ("截至观测日", "入口草稿筛选", "登记性别=男", "now"):
                 self.assertNotIn(fragment, summary)
 
+    def test_conditions_unwrap_cleaning_functions_and_display_exists(self):
+        sql = """
+            WITH loans AS (SELECT user_id FROM dwd_loan_application)
+            SELECT COUNT(*) FROM dwd_user_info u
+            WHERE LOWER(TRIM(u.gender)) IN ('female')
+              AND CAST(COALESCE(NULLIF(RTRIM(u.gender), ''), 'male') AS TEXT) = 'female'
+              AND EXISTS (SELECT 1 FROM loans l WHERE l.user_id = u.user_id)
+              AND NOT (EXISTS (SELECT 1 FROM dwd_credit_application c WHERE c.user_id = u.user_id))
+        """
+        summary = build_query_conditions_summary({}, self.catalog, sql=sql)
+        for fragment in ("登记性别属于女", "登记性别=女",
+                         f"存在关联记录：{self.catalog.get_table('dwd_loan_application')['name']}",
+                         f"不存在关联记录：{self.catalog.get_table('dwd_credit_application')['name']}"):
+            self.assertIn(fragment, summary)
+        self.assertNotIn("另有条件未列出", summary)
+
+    def test_conditions_follow_cte_chain_and_display_month_bounds(self):
+        sql = """
+            WITH unused AS (SELECT * FROM dwd_user_info WHERE gender = 'other'),
+            periods AS (
+                SELECT SUBSTR(register_time, 1, 7) AS period, COUNT(*) AS n FROM dwd_user_info
+                WHERE register_time >= '2026-01-01' AND register_time < '2027-01-01'
+                  AND gender = 'female' GROUP BY 1
+            ), changes AS (SELECT period, n, LAG(n) OVER (ORDER BY period) AS prev FROM periods)
+            SELECT period, n, prev FROM changes WHERE {}
+        """
+        for condition, label in (
+            ("period >= '2026-02' AND period < '2026-07'", "2026-02（含）至 2026-07（不含）"),
+            ("period > '2026-02' AND period <= '2026-06'", "2026-02（不含）至 2026-06（含）"),
+            ("period BETWEEN '2026-02' AND '2026-06'", "2026-02 至 2026-06（含两端）"),
+            ("period = '2026-02'", "等于 2026-02"),
+        ):
+            with self.subTest(condition=condition):
+                summary = build_query_conditions_summary({}, self.catalog, sql=sql.format(condition), as_of=_AS_OF)
+                for fragment in (f"{label}（正式注册时间按月份）", "2026-01-01（含）至 2027-01-01（不含）",
+                                 "筛选 登记性别=女", "分组 正式注册时间（按月份）", f"观测日 {_AS_OF}"):
+                    self.assertIn(fragment, summary)
+                self.assertNotIn("另有条件未列出", summary)
+                self.assertNotIn("其他", summary)
+
+    def test_conditions_warn_about_unsupported_where_and_having(self):
+        statements = (
+            "WITH q AS (SELECT * FROM dwd_user_info WHERE gender LIKE 'f%') SELECT COUNT(*) FROM q",
+            "WITH q AS (SELECT COUNT(*) AS n FROM dwd_user_info HAVING COUNT(*) > 1) SELECT n FROM q",
+            "SELECT COUNT(*) FROM dwd_user_info WHERE gender = 'female' OR gender IS NULL",
+            "SELECT gender, COUNT(*) FROM dwd_user_info GROUP BY gender HAVING COUNT(*) > 1",
+        )
+        for statement in statements:
+            with self.subTest(statement=statement):
+                summary = build_query_conditions_summary({}, self.catalog, sql=statement)
+                self.assertTrue(summary.endswith("另有条件未列出，请查看 SQL"), summary)
+                self.assertEqual(summary.count("另有条件未列出"), 1)
+
+    def test_identifier_names_use_one_batched_lookup_and_preserve_raw_result(self):
+        sql = """
+            WITH counts AS (
+                SELECT c.campaign_id AS activity, p.product_id AS product, COUNT(*) AS n
+                FROM dwd_credit_application c JOIN dim_loan_product p ON p.product_id = c.product_id
+                WHERE c.campaign_id IS NOT NULL GROUP BY 1, 2 LIMIT 3
+            ) SELECT activity, product, n FROM counts
+        """
+        connector = self.catalog.db_connector
+        execution = connector.execute_readonly(sql)
+        rows = execution["rows"]
+        self.assertTrue(rows)
+        raw = [row[:] for row in rows]
+        verification = {"passed": True, "level": "passed", "checklist_notices": []}
+        self.catalog.get_table_max_dates()
+        with patch.object(connector, "execute_readonly", wraps=connector.execute_readonly) as execute:
+            result = present_result({"status": "answered", "sql": sql, "verification": verification,
+                                     "execution_result": execution}, self.catalog)
+        execute.assert_called_once()
+        lookup_sql, parameters = execute.call_args.args
+        self.assertEqual(set(parameters), {value for row in rows for value in row[:2]})
+        self.assertEqual(lookup_sql.count("?"), len(parameters))
+        self.assertEqual(result["sql"], sql)
+        self.assertEqual(result["verification_badge"], "已核实")
+        self.assertEqual(verification, {"passed": True, "level": "passed", "checklist_notices": []})
+        self.assertIs(result["rows"], rows)
+        self.assertEqual(rows, raw)
+        for row, formatted in zip(rows, result["formatted_rows"]):
+            for value, display in zip(row[:2], formatted[:2]):
+                self.assertTrue(display.startswith(f"{value}（") and display.endswith("）"), display)
+
+    def test_identifier_names_leave_selected_names_missing_matches_and_large_batches_alone(self):
+        sql = "SELECT campaign_id, COUNT(*) AS n FROM dim_mkt_campaign GROUP BY 1"
+        state = {"status": "answered", "sql": sql, "execution_result": {
+            "columns": ["campaign_id", "n"], "rows": [["假设不存在的编号", 1]],
+        }}
+        result = present_result(state, self.catalog)
+        self.assertEqual(result["formatted_rows"], [["假设不存在的编号", "1"]])
+        named_sql = "SELECT campaign_id, campaign_name FROM dim_mkt_campaign LIMIT 1"
+        named_result = self.catalog.db_connector.execute_readonly(named_sql)
+        state["execution_result"]["rows"] = [[str(index), 1] for index in range(501)]
+        with patch.object(self.catalog.db_connector, "execute_readonly", wraps=self.catalog.db_connector.execute_readonly) as execute:
+            named = present_result({**state, "sql": named_sql, "execution_result": named_result}, self.catalog)
+            large = present_result(state, self.catalog)
+        execute.assert_not_called()
+        self.assertEqual(named["formatted_rows"], named["rows"])
+        self.assertEqual(large["formatted_rows"][0], ["0", "1"])
+
     def test_presenter_keeps_hints_separate_and_removes_stale_metric(self):
         result = present_result({
             "status": "answered", "sql": "SELECT COUNT(*) FROM dwd_user_info WHERE gender = 'female'",
@@ -201,6 +302,34 @@ class Group3Wave2Tests(unittest.TestCase):
         self.assertTrue(all("sql" not in item for item in payload[1:]))
         self.assertIn("沿用实际 SQL", messages[0]["content"])
         self.assertNotIn(secret, messages[1]["content"])
+
+    def test_followup_retries_without_sql_after_detecting_a_catalog_identifier(self):
+        sql = "SELECT gender FROM dwd_user_info"
+        session = {"turns": [{"question": "查看登记性别", "status": "answered", "sql": sql}]}
+        question = "改按月"
+        clean = {"is_followup": True, "standalone_question": "按月查看登记性别"}
+        for leaked in ("按月查看 DWD_USER_INFO", "按月查看 `Gender`", "按月查看u.gender"):
+            with self.subTest(leaked=leaked):
+                dirty = {"is_followup": True, "standalone_question": leaked}
+                caller = Mock(side_effect=[{"content": dirty}, {"content": clean}])
+                result = rewrite_followup_question(question, session, llm_caller=caller, config={}, catalog=self.catalog)
+                self.assertEqual(result, clean)
+                self.assertEqual(caller.call_count, 2)
+                first, retry = [call.args[2] for call in caller.call_args_list]
+                self.assertEqual(json.loads(first[1]["content"])["history"][0]["sql"], sql)
+                self.assertNotIn("sql", json.loads(retry[1]["content"])["history"][0])
+                self.assertIn("只能使用自然业务说法", retry[0]["content"])
+
+        caller = Mock(return_value={"content": {"is_followup": True, "standalone_question": "查看dwd_user_info2"}})
+        result = rewrite_followup_question(question, session, llm_caller=caller, config={}, catalog=self.catalog)
+        self.assertEqual(result["standalone_question"], "查看dwd_user_info2")
+        caller.assert_called_once()
+
+        caller = Mock(return_value={"content": {"is_followup": True, "standalone_question": "查看dwd_user_info"}})
+        result = rewrite_followup_question(question, session, llm_caller=caller, config={}, catalog=self.catalog)
+        self.assertEqual(result["standalone_question"], question)
+        self.assertIn("fallback_notice", result)
+        self.assertEqual(caller.call_count, 2)
 
     def test_session_storage_compacts_and_redacts_sql_before_persisting(self):
         turn = {"status": "answered", "verification_badge": "已核实", "advisory_hints": _HINTS}

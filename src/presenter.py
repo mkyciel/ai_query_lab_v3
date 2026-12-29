@@ -17,8 +17,8 @@ if __package__ == "src":
     from .catalog.store import CatalogStore, _text
     from .engine.direct_compiler import _enum_code
     from .project_paths import DEFAULT_AS_OF
-    from .security_policy import SQLExecutionError
-    from .verifier import (_SQLAnalysis, _conjuncts, _literal_value, _predicate, _shifted_time_expression,
+    from .security_policy import SQLExecutionError, sql_identifier
+    from .verifier import (_SQLAnalysis, _conjuncts, _literal_value, _predicate, _set_branches, _shifted_time_expression,
                            _sqlite_time_literals, _time_grain, _uses_aggregate, _unwrap)
 else:
     from attribution_engine import PARTIAL_EVIDENCE_BADGE
@@ -27,14 +27,18 @@ else:
     from catalog.store import CatalogStore, _text
     from engine.direct_compiler import _enum_code
     from project_paths import DEFAULT_AS_OF
-    from security_policy import SQLExecutionError
-    from verifier import (_SQLAnalysis, _conjuncts, _literal_value, _predicate, _shifted_time_expression,
+    from security_policy import SQLExecutionError, sql_identifier
+    from verifier import (_SQLAnalysis, _conjuncts, _literal_value, _predicate, _set_branches, _shifted_time_expression,
                           _sqlite_time_literals, _time_grain, _uses_aggregate, _unwrap)
 
 
 _GRAIN_LABEL = {"month": "月份", "quarter": "季度", "year": "年份"}
 _CALC_LABEL = {"mom": "环比", "yoy": "同比", "share": "占比", "ratio": "比值", "diff": "差值"}
 _HAN = re.compile(r"[\u3400-\u9fff]")
+_ISO_MONTH = re.compile(r"[0-9]{4}-(?:0[1-9]|1[0-2])")
+_UNLISTED_CONDITIONS = "另有条件未列出，请查看 SQL"
+_CLEANING_WRAPPERS = (exp.Lower, exp.Upper, exp.Trim, exp.Coalesce, exp.Nullif)
+_NAME_LOOKUP_LIMIT = 500
 
 
 def _field(catalog, reference):
@@ -111,10 +115,9 @@ def _projection_field(analysis, scope, projection):
     return None
 
 
-def _column_meta(columns, checklist, metrics, catalog, sql, route, used_tables):
+def _column_meta(columns, checklist, metrics, catalog, projections, route, used_tables):
     groups = checklist.get("group_by", ())
     calculations = checklist.get("derived_calcs", ())
-    projections = _projections(sql, columns, catalog)
     meta = []
     metric_index = 0
     calc_index = 0
@@ -179,6 +182,59 @@ def _format(value, unit):
     return str(value)
 
 
+def _add_identifier_names(formatted, rows, projections, catalog, context):
+    execute = getattr(catalog.db_connector, "execute_readonly", None)
+    if not callable(execute) or not rows or not projections:
+        return
+    selected = {ref for ref, _, _ in projections if ref}
+    by_column, batches = {}, {}
+    total = 0
+    for index, (ref, origin, aggregate) in enumerate(projections):
+        if aggregate or not isinstance(origin, exp.Column) or not ref:
+            continue
+        lookup = catalog.identifier_name_lookup(*ref.rsplit(".", 1))
+        if not lookup or f"{lookup[0]}.{lookup[2]}" in selected:
+            continue
+        by_column[index] = lookup
+        identifiers = batches.setdefault(lookup, {})
+        for row in rows:
+            if index >= len(row):
+                continue
+            value = row[index]
+            if type(value) in (str, int, float) and (not isinstance(value, float) or math.isfinite(value)):
+                if value not in identifiers:
+                    total += 1
+                    if total > _NAME_LOOKUP_LIMIT:
+                        return
+                    identifiers[value] = None
+    if not total:
+        return
+
+    statements, parameters, targets = [], [], []
+    for lookup, identifiers in batches.items():
+        if not identifiers:
+            continue
+        table, key, name = map(sql_identifier, lookup)
+        values = ", ".join("(?)" for _ in identifiers)
+        statements.append(f"SELECT {len(targets)}, ids.column1, dim.{name} FROM (VALUES {values}) AS ids "
+                          f"JOIN {table} AS dim ON dim.{key} = ids.column1 GROUP BY ids.column1 HAVING COUNT(*) = 1")
+        targets.append(lookup)
+        parameters.extend(identifiers)
+    try:
+        result = execute(" UNION ALL ".join(statements), parameters, max_rows=total, timeout_seconds=1, context=context)
+    except SQLExecutionError:
+        return
+    if result.get("truncated"):
+        return
+    names = {(targets[batch], identifier): name for batch, identifier, name in result.get("rows", ())
+             if name is not None and str(name).strip()}
+    for row, display in zip(rows, formatted):
+        for index, lookup in by_column.items():
+            if index < len(row) and type(value := row[index]) in (str, int, float):
+                if (name := names.get((lookup, value))) is not None:
+                    display[index] = f"{value}（{name}）"
+
+
 def _date(value):
     try:
         return date.fromisoformat(value)
@@ -204,6 +260,16 @@ def _iso_boundary(value):
     return value[:10] == moment.date().isoformat() and value[10:11] in {" ", "T"}
 
 
+def _time_boundary(value, grain):
+    if not isinstance(value, str):
+        return False
+    if grain == "day":
+        return _iso_boundary(value) and _date(value) is not None
+    if grain == "month":
+        return _ISO_MONTH.fullmatch(value) is not None
+    return bool(_ISO_MONTH.fullmatch(value)) or _iso_boundary(value)
+
+
 def _sql_literal(node):
     node = _unwrap(node)
     if isinstance(node, exp.Date) and list(node.iter_expressions()) == [node.this]:
@@ -218,6 +284,20 @@ def _physical_ref(analysis, scope, node):
         if len(sources) == 1 and isinstance(sources[0], exp.Table):
             return sources[0].name.casefold(), node.name.casefold()
     return None
+
+
+def _clean_origin(analysis, scope, node):
+    scope, node = analysis.origin(scope, node)
+    seen = set()
+    while isinstance(node, (exp.Cast, *_CLEANING_WRAPPERS)) and id(node) not in seen:
+        seen.add(id(node))
+        if not isinstance(node, exp.Cast) and any(
+            item is not node.this and not isinstance(_unwrap(item), exp.Null) and _sql_literal(item) is None
+            for item in node.iter_expressions()
+        ):
+            break
+        scope, node = analysis.origin(scope, node.this)
+    return scope, node
 
 
 def _group_time_grain(analysis, scope, origin):
@@ -269,78 +349,117 @@ def _confirmed_caliber_labels(checklist, catalog):
     return list(dict.fromkeys(labels))
 
 
+def _query_source_scopes(analysis, outer):
+    pending, seen = [outer], set()
+    while pending:
+        scope = pending.pop()
+        if scope in seen:
+            continue
+        seen.add(scope)
+        yield scope
+        sources = (*analysis.sources[scope].values(), *_set_branches(scope))
+        pending.extend(source for source in reversed(sources) if source in analysis.active_scopes)
+
+
+def _exists_label(analysis, term):
+    negated = isinstance(term, exp.Not)
+    exists = _unwrap(term.this) if negated else term
+    if not isinstance(exists, exp.Exists):
+        return None
+    select = _unwrap(exists.this)
+    scope = analysis.scopes_by_expression.get(id(select))
+    seen = set()
+    while scope is not None and scope not in seen:
+        seen.add(scope)
+        source = scope.expression.args.get("from_") or scope.expression.args.get("from")
+        source = analysis.sources[scope].get(source.this.alias_or_name.casefold()) if source else None
+        if isinstance(source, exp.Table):
+            table = analysis.catalog.get_table(source.name.casefold()) or {}
+            name = table.get("name")
+            if name and _HAN.search(name):
+                return f"{'不' if negated else ''}存在关联记录：{name}"
+            break
+        scope = source
+    return None
+
+
+def _filter_label(catalog, ref, label, op, values):
+    if op in {"is_null", "is_not_null"}:
+        return f"{label}{'为空' if op == 'is_null' else '不为空'}"
+    if op == "between":
+        return f"{label}介于 {values[0]} 至 {values[1]}（含两端）"
+    operator = {"in": "属于", "not_in": "不属于", "!=": "≠", ">=": "≥", "<=": "≤"}.get(op, op)
+    info = catalog.get_enum_and_cleaning(*ref)
+    shown = [info["enums"].get(str(_enum_code(value, info)), {}).get("label") or str(value)
+             for value in values]
+    return f"{label}{operator}{'、'.join(dict.fromkeys(shown))}"
+
+
+def _describe_predicate(analysis, scope, term, bounds, filters):
+    if label := _exists_label(analysis, term):
+        filters.append(label)
+        return True
+    predicate = _predicate(term, literal=lambda node: _sql_literal(_sqlite_time_literals(analysis, scope, node)))
+    if not predicate:
+        return False
+    subject, op, values = predicate
+    origin_scope, origin = _clean_origin(analysis, scope, subject)
+    ref = _physical_ref(analysis, origin_scope, origin)
+    grain = None
+    if ref is None:
+        refs = analysis.refs(origin_scope, origin)
+        if len(refs) != 1 or (grain := _group_time_grain(analysis, origin_scope, origin)) not in {"month", "day"}:
+            return False
+        ref = next(iter(refs))
+    field = analysis.catalog.get_field(*ref) or {}
+    label = field.get("business_name") or field.get("name")
+    if not label:
+        return False
+    if _is_time_field(field) and op in {"=", ">=", ">", "<=", "<", "between"}:
+        if grain == "month":
+            label += "按月份"
+        elif grain == "day":
+            label += "按日"
+        valid = all(_time_boundary(value, grain) for value in values)
+        if valid:
+            key = (scope, subject.sql(dialect="sqlite", normalize=True))
+            bounds.setdefault(key, (label, []))[1].append((op, values))
+        return valid
+    if grain:
+        return False
+    filters.append(_filter_label(analysis.catalog, ref, label, op, values))
+    return True
+
+
 def _sql_query_clauses(sql, catalog):
-    """展示可归到单一目录字段的顶层筛选和分组。"""
+    """从实际数据来源提取可展示的筛选条件与分组。"""
     statement = _parse_delivered_sql(sql)
     if statement is None:
-        return {}, None
+        return {}, None, True
     try:
         analysis = _SQLAnalysis(statement, catalog)
     except (SqlglotError, RecursionError):
-        return {}, None
+        return {}, None, True
     if not analysis.scopes:
-        return {}, None
+        return {}, None, True
     outer = analysis.scopes[-1]
-    scopes = [outer]
-    sources = list(analysis.sources[outer].values())
-    if len(sources) == 1 and sources[0] in analysis.active_scopes:
-        scopes.append(sources[0])
-
-    # 有日期条件但无法安全翻译时，也不能把它说成观测日快照。
+    scopes = list(_query_source_scopes(analysis, outer))
     has_date_filter = any(_is_time_field(catalog.get_field(*ref)) for scope, clause in analysis.conditions()
                           for ref in analysis.refs(scope, clause))
     bounds, filters, groups = {}, [], []
+    # 存在性等子查询中的 CTE 条件不能作为主查询的筛选条件直接列出。
+    unlisted = any(scope.is_cte and scope not in scopes and (scope.expression.args.get("where")
+                   or scope.expression.args.get("having")) for scope in analysis.active_scopes)
     for scope in scopes:
-        where = scope.expression.args.get("where")
-        if where is None:
-            continue
-        for term in _conjuncts(_sqlite_time_literals(analysis, scope, where.this)):
-            predicate = _predicate(term, literal=_sql_literal)
-            if not predicate:
-                continue
-            subject, op, values = predicate
-            if not isinstance(subject, (exp.Column, exp.Date)):
-                continue
-            origin_scope, origin = analysis.origin(scope, subject)
-            day_grain = isinstance(origin, exp.Date) and list(origin.iter_expressions()) == [origin.this]
-            if day_grain:
-                origin_scope, origin = analysis.origin(origin_scope, origin.this)
-            ref = _physical_ref(analysis, origin_scope, origin)
-            if ref is None:
-                continue
-            field = catalog.get_field(*ref) or {}
-            label = field.get("business_name") or field.get("name")
-            if not label:
-                continue
-            if _is_time_field(field) and op in {"=", ">=", ">", "<=", "<", "between"}:
-                if all(map(_iso_boundary, values)) and (not day_grain or all(_date(value) for value in values)):
-                    key = (scope, subject.sql(dialect="sqlite", normalize=True))
-                    bounds.setdefault(key, (f"{label}按日" if day_grain else label, []))[1].append((op, values))
-                continue
-            if day_grain:
-                continue
-            if op in {"is_null", "is_not_null"}:
-                filters.append(f"{label}{'为空' if op == 'is_null' else '不为空'}")
-            elif op in {"=", "in"}:
-                info = catalog.get_enum_and_cleaning(*ref)
-                shown = [info["enums"].get(str(value), {}).get("label") or str(value)
-                         for value in values]
-                filters.append(f"{label}{'属于' if op == 'in' else '='}{'、'.join(dict.fromkeys(shown))}")
-
-    group = outer.expression.args.get("group")
-    if group is not None:
-        projections = []
-        for item in outer.expression.selects:
-            if item.is_star:
-                break
-            projections.append(item.unalias())
-        for item in group.expressions:
-            if isinstance(item, exp.Literal) and item.is_int:
-                index = int(item.this) - 1
-                if not 0 <= index < len(projections):
-                    continue
-                item = projections[index]
-            origin_scope, origin = analysis.origin(outer, item)
+        for clause_name in ("where", "having"):
+            if clause := scope.expression.args.get(clause_name):
+                if clause_name == "having":
+                    has_date_filter |= any(_is_time_field(catalog.get_field(*ref)) for ref in analysis.refs(scope, clause))
+                for term in _conjuncts(clause.this):
+                    if not _describe_predicate(analysis, scope, term, bounds, filters):
+                        unlisted = True
+        for item in analysis.group_expressions(scope):
+            origin_scope, origin = _clean_origin(analysis, scope, item)
             refs = analysis.refs(origin_scope, origin)
             if len(refs) != 1:
                 continue
@@ -356,11 +475,11 @@ def _sql_query_clauses(sql, catalog):
                 continue
             grain_label = _GRAIN_LABEL.get(grain)
             groups.append(f"{label}（按{grain_label}）" if grain_label else label)
-    elif isinstance(outer.expression, exp.Select) and not any(
-        scope.expression.args.get("group") is not None for scope in analysis.active_scopes
+    if isinstance(outer.expression, exp.Select) and not any(
+        scope.expression.args.get("group") is not None for scope in scopes
     ):
         groups.append("无")
-    return {"时间": _date_labels(bounds), "筛选": filters, "分组": groups}, has_date_filter
+    return {"时间": _date_labels(bounds), "筛选": filters, "分组": groups}, has_date_filter, unlisted
 
 
 def build_query_conditions_summary(checklist, catalog, *, sql=None, as_of=None) -> str | None:
@@ -368,7 +487,7 @@ def build_query_conditions_summary(checklist, catalog, *, sql=None, as_of=None) 
     if checklist.get("intent") in {"reject", "clarify_needed", "policy_qa"}:
         return None
     if isinstance(sql, str) and sql.strip():
-        clauses, has_date_filter = _sql_query_clauses(sql, catalog)
+        clauses, has_date_filter, unlisted = _sql_query_clauses(sql, catalog)
         times = checklist.get("time_conditions") or ()
         observation = as_of or next((item["as_of"] for item in times if item.get("as_of")), None)
         if has_date_filter is False:
@@ -384,6 +503,8 @@ def build_query_conditions_summary(checklist, catalog, *, sql=None, as_of=None) 
             clauses["观测日"] = [observation]
         clauses["已确认口径"] = _confirmed_caliber_labels(checklist, catalog)
         sections = [f"{heading} {'、'.join(dict.fromkeys(labels))}" for heading, labels in clauses.items() if labels]
+        if unlisted:
+            sections.append(_UNLISTED_CONDITIONS)
         return "本次查询条件：" + "；".join(sections) if sections else None
     if not checklist:
         return None
@@ -533,7 +654,8 @@ def _catalog_revision(catalog):
     return max(revisions, default=fallback)
 
 
-def present_result(query_state: dict, catalog: CatalogStore, *, as_of: str = DEFAULT_AS_OF, recorder=None) -> dict:
+def present_result(query_state: dict, catalog: CatalogStore, *, as_of: str = DEFAULT_AS_OF, recorder=None,
+                   context=None) -> dict:
     catalog.reload_if_changed()
     checklist = query_state.get("checklist") or {}
     execution = query_state.get("execution_result") or {}
@@ -581,9 +703,11 @@ def present_result(query_state: dict, catalog: CatalogStore, *, as_of: str = DEF
         display_checklist = {**checklist, "metrics": [item for item in checklist.get("metrics") or ()
                                                       if not item.get("metric_id") or item["metric_id"] in adopted]}
     metrics = _metric_summary(display_checklist, catalog)
-    meta = _column_meta(columns, display_checklist, metrics, catalog, sql, query_state.get("route"), used_tables)
+    projections = _projections(sql, columns, catalog)
+    meta = _column_meta(columns, display_checklist, metrics, catalog, projections, query_state.get("route"), used_tables)
     formatted = [[_format(value, meta[index][1] or "") if index < len(meta) else str(value)
                   for index, value in enumerate(row)] for row in rows]
+    _add_identifier_names(formatted, rows, projections, catalog, context)
     notice, empty_message = _cutoff(checklist, catalog, used_tables, as_of, execution, verification)
     answer = query_state.get("answer_text") or ""
     clarification = _clarification_options(query_state.get("clarification"), catalog)
