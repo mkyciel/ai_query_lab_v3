@@ -524,8 +524,7 @@ def run_query_v3(
     response = presenter.present_result(state.response_state(), catalog, as_of=as_of, recorder=recorder)
     response.update(formal_submissions=state.result.get("formal_submissions", []),
                     first_submit_passed=state.result.get("first_submit_passed", False),
-                    retry_passed=state.result.get("retry_passed", False),
-                    advisory_hints=(state.result.get("verification") or {}).get("advisory_hints", []))
+                    retry_passed=state.result.get("retry_passed", False))
     end = {"answered": "verified", "no_data": "no_data", "unverified_fallback": "unverified",
            "clarified": "clarify", "rejected": "rejected"}.get(response["status"], "error")
     if response["status"] == "answered" and response["verification_badge"] == PARTIAL_EVIDENCE_BADGE:
@@ -549,7 +548,8 @@ def run_query_v3(
     turn = {
         "question": original_question, "rewritten_question": question,
         "scope": scope, "as_of": as_of,
-        "checklist": _with_confirmed_labels(response["checklist"], catalog), "route": response["route"], "sql": response["sql"],
+        "checklist": _with_confirmed_labels(response["checklist"], catalog), "route": response["route"],
+        "sql": recorder.metadata.get("sql"), "advisory_hints": response["advisory_hints"],
         "result_summary": {"row_count": len(response["rows"]), "columns": response["columns"],
                            "summary": response["answer_text"][:300]},
         "status": response["status"], "verification_badge": response["verification_badge"],

@@ -10,8 +10,17 @@ from itertools import islice
 from math import fsum, isfinite
 from statistics import mean
 
+import sqlglot
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
+from sqlglot import exp
+from sqlglot.errors import SqlglotError
+from sqlglot.optimizer.scope import Scope, build_scope
+
+if __package__:
+    from .verifier import _set_branches
+else:
+    from verifier import _set_branches
 
 
 _EXPORT_LIMIT = 5000
@@ -166,13 +175,70 @@ def recommend_chart(checklist, columns, rows, catalog, *, verification_badge="�
     return spec
 
 
-def build_caliber_card(checklist, used_tables, catalog, *, as_of) -> dict | None:
+def _parse_delivered_sql(sql):
+    if not isinstance(sql, str) or not sql.strip():
+        return None
+    try:
+        statements = [item for item in sqlglot.parse(sql, read="sqlite")
+                      if item is not None and not isinstance(item, exp.Semicolon)]
+    except (SqlglotError, RecursionError):
+        return None
+    if len(statements) == 1 and isinstance(statements[0], exp.Query):
+        return statements[0]
+    return None
+
+
+def _queried_tables(statement):
+    pending = [build_scope(statement)]
+    seen = set()
+    tables = {}
+    while pending:
+        scope = pending.pop()
+        if scope is None or scope in seen:
+            continue
+        seen.add(scope)
+        pending.extend((*_set_branches(scope), *scope.subquery_scopes))
+        for _, source in scope.selected_sources.values():
+            if isinstance(source, Scope):
+                pending.append(source)
+            elif isinstance(source, exp.Table) and isinstance(source.this, exp.Identifier):
+                tables.setdefault(source.name.casefold(), source.name)
+    return tables
+
+
+def build_caliber_card(checklist, used_tables, catalog, *, as_of, sql=None, advisory_hints=None) -> dict | None:
     """收集标准指标口径和实际引用表的数据日期。"""
-    metric_ids = dict.fromkeys(item.get("metric_id") for item in (checklist or {}).get("metrics") or ())
+    checklist = checklist or {}
+    metric_ids = dict.fromkeys(item.get("metric_id") for item in checklist.get("metrics") or ())
+    unused = {item.get("metric_id") if isinstance(item, dict) else item
+              for item in checklist.get("unused_inferred_metrics") or ()}
+    unused.update(hint.get("metric_id") for hint in advisory_hints or ()
+                  if isinstance(hint, dict) and hint.get("type") == "inferred_metric_not_used")
+    statement = _parse_delivered_sql(sql)
+    reported_names = {name.casefold(): name for name in used_tables or ()}
+    if statement is not None:
+        try:
+            queried = _queried_tables(statement)
+        except (SqlglotError, RecursionError):
+            queried = reported_names
+        names = [reported_names.get(key, key) for key in queried]
+    else:
+        names = list(reported_names.values())
+    actual = {name.casefold() for name in names}
     metrics = []
     for metric_id in filter(None, metric_ids):
+        if metric_id in unused:
+            continue
         metric = catalog.get_metric(metric_id)
         if metric:
+            source = (metric.get("source_table") or "").casefold()
+            primary = {table.casefold() for table in metric.get("primary_tables") or ()}
+            composite = metric.get("depends_on") or metric.get("compose_mode")
+            matched = source in actual or bool(primary and (
+                primary <= actual if composite else primary & actual
+            ))
+            if (actual or statement is not None) and not matched:
+                continue
             metrics.append({
                 "metric_id": metric_id,
                 "name": metric.get("name"),
@@ -181,7 +247,6 @@ def build_caliber_card(checklist, used_tables, catalog, *, as_of) -> dict | None
                 "calculation_notes": metric.get("calculation_notes"),
                 "unit": metric.get("unit"),
             })
-    names = list(dict.fromkeys(used_tables or ()))
     dates = catalog.get_table_max_dates(as_of=as_of) if names else {}
     sources = []
     for name in names:

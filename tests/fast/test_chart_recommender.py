@@ -135,7 +135,7 @@ class ChartRecommenderTests(unittest.TestCase):
             "unit": "笔",
         }
         catalog = Mock()
-        catalog.get_metric.return_value = metric
+        catalog.get_metric.return_value = {**metric, "source_table": "sample_events"}
         catalog.get_table.return_value = {"name": "事件明细"}
         catalog.get_table_max_dates.return_value = {"sample_events": "2025-02-10"}
         checklist = {"metrics": [{"metric_id": "sample_count"}, {"metric_id": "sample_count"}]}

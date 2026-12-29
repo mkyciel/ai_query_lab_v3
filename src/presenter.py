@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 import sqlglot
 from sqlglot import exp
@@ -12,22 +12,24 @@ from sqlglot.errors import SqlglotError
 
 if __package__ == "src":
     from .attribution_engine import PARTIAL_EVIDENCE_BADGE
-    from .chart_recommender import build_caliber_card, recommend_chart
+    from .chart_recommender import _parse_delivered_sql, build_caliber_card, recommend_chart
     from .intake_router import checklist_verification_notices
     from .catalog.store import CatalogStore, _text
     from .engine.direct_compiler import _enum_code
     from .project_paths import DEFAULT_AS_OF
     from .security_policy import SQLExecutionError
-    from .verifier import _SQLAnalysis, _uses_aggregate
+    from .verifier import (_SQLAnalysis, _conjuncts, _literal_value, _predicate, _shifted_time_expression,
+                           _sqlite_time_literals, _time_grain, _uses_aggregate, _unwrap)
 else:
     from attribution_engine import PARTIAL_EVIDENCE_BADGE
-    from chart_recommender import build_caliber_card, recommend_chart
+    from chart_recommender import _parse_delivered_sql, build_caliber_card, recommend_chart
     from intake_router import checklist_verification_notices
     from catalog.store import CatalogStore, _text
     from engine.direct_compiler import _enum_code
     from project_paths import DEFAULT_AS_OF
     from security_policy import SQLExecutionError
-    from verifier import _SQLAnalysis, _uses_aggregate
+    from verifier import (_SQLAnalysis, _conjuncts, _literal_value, _predicate, _shifted_time_expression,
+                          _sqlite_time_literals, _time_grain, _uses_aggregate, _unwrap)
 
 
 _GRAIN_LABEL = {"month": "月份", "quarter": "季度", "year": "年份"}
@@ -178,8 +180,206 @@ def _date(value):
         return None
 
 
-def build_query_conditions_summary(checklist, catalog) -> str | None:
-    if not checklist or checklist.get("intent") in {"reject", "clarify_needed", "policy_qa"}:
+def _is_time_field(field):
+    return field and (field.get("time_grain") or field.get("time_role") or field.get("semantic_role") == "time"
+                      or str(field.get("type", "")).upper() in {"DATE", "DATETIME", "TIMESTAMP"})
+
+
+def _iso_boundary(value):
+    if not isinstance(value, str):
+        return False
+    day = _date(value)
+    if day:
+        return day.isoformat() == value
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return value[:10] == moment.date().isoformat() and value[10:11] in {" ", "T"}
+
+
+def _sql_literal(node):
+    node = _unwrap(node)
+    if isinstance(node, exp.Date) and list(node.iter_expressions()) == [node.this]:
+        value = _literal_value(node.this)
+        return value if (day := _date(value)) and day.isoformat() == value else None
+    return _literal_value(node)
+
+
+def _physical_ref(analysis, scope, node):
+    if isinstance(node, exp.Column):
+        sources = analysis._sources_for(scope, node, outer=False)
+        if len(sources) == 1 and isinstance(sources[0], exp.Table):
+            return sources[0].name.casefold(), node.name.casefold()
+    return None
+
+
+def _group_time_grain(analysis, scope, origin):
+    cooked = _sqlite_time_literals(analysis, scope, origin)
+    grain = _time_grain(cooked)
+    if not grain or _shifted_time_expression(analysis, scope, origin):
+        return None
+    for node in cooked.walk():
+        if isinstance(node, (exp.Substring, exp.TimeToStr, exp.Date)):
+            operand = _unwrap(node.this)
+        elif isinstance(node, exp.Anonymous) and node.name.casefold() == "strftime" and len(node.expressions) >= 2:
+            operand = _unwrap(node.expressions[1])
+        else:
+            continue
+        while isinstance(operand, (exp.TsOrDsToTimestamp, exp.Date)) and list(operand.iter_expressions()) == [operand.this]:
+            operand = _unwrap(operand.this)
+        if not _physical_ref(analysis, *analysis.origin(scope, operand)):
+            return None
+    return grain
+
+
+def _date_labels(bounds):
+    labels = []
+    operators = {"=": "等于", ">=": "不早于", ">": "晚于", "<=": "不晚于", "<": "早于"}
+    for label, terms in bounds.values():
+        lower = [(op, values[0]) for op, values in terms if op in {">", ">="}]
+        upper = [(op, values[0]) for op, values in terms if op in {"<", "<="}]
+        if len(lower) == len(upper) == 1 and len(terms) == 2:
+            (start_op, start), (end_op, end) = lower[0], upper[0]
+            labels.append(f"{start}（{'含' if start_op == '>=' else '不含'}）至 "
+                          f"{end}（{'含' if end_op == '<=' else '不含'}）（{label}）")
+            continue
+        for op, values in terms:
+            period = f"{values[0]} 至 {values[1]}（含两端）" if op == "between" else f"{operators[op]} {values[0]}"
+            labels.append(f"{period}（{label}）")
+    return labels
+
+
+def _confirmed_caliber_labels(checklist, catalog):
+    labels = []
+    for section, key, lookup in (("metrics", "metric_id", catalog.get_metric),
+                                 ("time_conditions", "time_event", lambda ref: _field(catalog, ref))):
+        for item in checklist.get(section) or ():
+            if item.get("user_confirmed") is True:
+                metadata = lookup(item.get(key)) or {}
+                label = item.get("confirmed_label") or metadata.get("business_name") or metadata.get("name")
+                if label:
+                    labels.append(label)
+    return list(dict.fromkeys(labels))
+
+
+def _sql_query_clauses(sql, catalog):
+    """展示可归到单一目录字段的顶层筛选和分组。"""
+    statement = _parse_delivered_sql(sql)
+    if statement is None:
+        return {}, None
+    try:
+        analysis = _SQLAnalysis(statement, catalog)
+    except (SqlglotError, RecursionError):
+        return {}, None
+    if not analysis.scopes:
+        return {}, None
+    outer = analysis.scopes[-1]
+    scopes = [outer]
+    sources = list(analysis.sources[outer].values())
+    if len(sources) == 1 and sources[0] in analysis.active_scopes:
+        scopes.append(sources[0])
+
+    # 有日期条件但无法安全翻译时，也不能把它说成观测日快照。
+    has_date_filter = any(_is_time_field(catalog.get_field(*ref)) for scope, clause in analysis.conditions()
+                          for ref in analysis.refs(scope, clause))
+    bounds, filters, groups = {}, [], []
+    for scope in scopes:
+        where = scope.expression.args.get("where")
+        if where is None:
+            continue
+        for term in _conjuncts(_sqlite_time_literals(analysis, scope, where.this)):
+            predicate = _predicate(term, literal=_sql_literal)
+            if not predicate:
+                continue
+            subject, op, values = predicate
+            if not isinstance(subject, (exp.Column, exp.Date)):
+                continue
+            origin_scope, origin = analysis.origin(scope, subject)
+            day_grain = isinstance(origin, exp.Date) and list(origin.iter_expressions()) == [origin.this]
+            if day_grain:
+                origin_scope, origin = analysis.origin(origin_scope, origin.this)
+            ref = _physical_ref(analysis, origin_scope, origin)
+            if ref is None:
+                continue
+            field = catalog.get_field(*ref) or {}
+            label = field.get("business_name") or field.get("name")
+            if not label:
+                continue
+            if _is_time_field(field) and op in {"=", ">=", ">", "<=", "<", "between"}:
+                if all(map(_iso_boundary, values)) and (not day_grain or all(_date(value) for value in values)):
+                    key = (scope, subject.sql(dialect="sqlite", normalize=True))
+                    bounds.setdefault(key, (f"{label}按日" if day_grain else label, []))[1].append((op, values))
+                continue
+            if day_grain:
+                continue
+            if op in {"is_null", "is_not_null"}:
+                filters.append(f"{label}{'为空' if op == 'is_null' else '不为空'}")
+            elif op in {"=", "in"}:
+                info = catalog.get_enum_and_cleaning(*ref)
+                shown = [info["enums"].get(str(value), {}).get("label") or str(value)
+                         for value in values]
+                filters.append(f"{label}{'属于' if op == 'in' else '='}{'、'.join(dict.fromkeys(shown))}")
+
+    group = outer.expression.args.get("group")
+    if group is not None:
+        projections = []
+        for item in outer.expression.selects:
+            if item.is_star:
+                break
+            projections.append(item.unalias())
+        for item in group.expressions:
+            if isinstance(item, exp.Literal) and item.is_int:
+                index = int(item.this) - 1
+                if not 0 <= index < len(projections):
+                    continue
+                item = projections[index]
+            origin_scope, origin = analysis.origin(outer, item)
+            refs = analysis.refs(origin_scope, origin)
+            if len(refs) != 1:
+                continue
+            field = catalog.get_field(*next(iter(refs))) or {}
+            label = field.get("business_name") or field.get("name")
+            if not label:
+                continue
+            if isinstance(origin, exp.Column):
+                if not _physical_ref(analysis, origin_scope, origin):
+                    continue
+                grain = field.get("time_grain") if _is_time_field(field) else None
+            elif not _is_time_field(field) or not (grain := _group_time_grain(analysis, origin_scope, origin)):
+                continue
+            grain_label = _GRAIN_LABEL.get(grain)
+            groups.append(f"{label}（按{grain_label}）" if grain_label else label)
+    elif isinstance(outer.expression, exp.Select) and not any(
+        scope.expression.args.get("group") is not None for scope in analysis.active_scopes
+    ):
+        groups.append("无")
+    return {"时间": _date_labels(bounds), "筛选": filters, "分组": groups}, has_date_filter
+
+
+def build_query_conditions_summary(checklist, catalog, *, sql=None, as_of=None) -> str | None:
+    checklist = checklist or {}
+    if checklist.get("intent") in {"reject", "clarify_needed", "policy_qa"}:
+        return None
+    if isinstance(sql, str) and sql.strip():
+        clauses, has_date_filter = _sql_query_clauses(sql, catalog)
+        times = checklist.get("time_conditions") or ()
+        observation = as_of or next((item["as_of"] for item in times if item.get("as_of")), None)
+        if has_date_filter is False:
+            snapshots = list(dict.fromkeys(
+                item.get("as_of") or observation or DEFAULT_AS_OF
+                for item in times if item.get("time_mode") == "as_of_snapshot"
+            ))
+            if snapshots:
+                clauses["时间"] = [f"截至观测日（{day}）" for day in snapshots]
+                if observation in snapshots:
+                    observation = None
+        if observation:
+            clauses["观测日"] = [observation]
+        clauses["已确认口径"] = _confirmed_caliber_labels(checklist, catalog)
+        sections = [f"{heading} {'、'.join(dict.fromkeys(labels))}" for heading, labels in clauses.items() if labels]
+        return "本次查询条件：" + "；".join(sections) if sections else None
+    if not checklist:
         return None
     metric_names = {}
     for item in checklist.get("metrics") or ():
@@ -356,6 +556,10 @@ def present_result(query_state: dict, catalog: CatalogStore, *, as_of: str = DEF
     if fallback:
         verification["is_fallback"] = True
         verification["status"] = "failed"
+    advisory_hints = []
+    for hint in verification.get("advisory_hints") or ():
+        if hint not in advisory_hints:
+            advisory_hints.append(hint)
     used_tables = query_state.get("used_tables") or verification.get("used_tables") or []
     used_fields = query_state.get("used_fields") or ([] if fallback else verification.get("used_fields") or [])
     columns, rows = execution.get("columns", []), execution.get("rows", [])
@@ -400,8 +604,8 @@ def present_result(query_state: dict, catalog: CatalogStore, *, as_of: str = DEF
              "待确认" if status == "clarified" else PARTIAL_EVIDENCE_BADGE if verification.get("status") == "partial_evidence"
              else "已核实" if verification.get("status") == "passed" and (sql or attribution) else None)
     unverified_reason = query_state.get("unverified_reason")
-    summary = build_query_conditions_summary(checklist, catalog) if sql and status != "rejected" else None
-    notes = list(dict.fromkeys(checklist.get("chosen_caliber_notes") or ()))
+    summary = build_query_conditions_summary(checklist, catalog, sql=sql, as_of=as_of) if sql and status != "rejected" else None
+    notes = list(dict.fromkeys(checklist.get("chosen_caliber_notes") or ())) if not sql else []
     caliber = "；".join(notes) + "。" if notes else None
     if fallback:
         shown_reason = unverified_reason
@@ -431,7 +635,7 @@ def present_result(query_state: dict, catalog: CatalogStore, *, as_of: str = DEF
         "data_cutoff_notice": notice, "metric_summary": metrics, "citations": citations,
         "policy_citations": documents, "used_tables": used_tables, "used_fields": used_fields,
         "checklist": checklist, "route": query_state.get("route"), "route_reason": query_state.get("route_reason"),
-        "verification": verification, "tool_trace": query_state.get("tool_trace") or [],
+        "verification": verification, "advisory_hints": advisory_hints, "tool_trace": query_state.get("tool_trace") or [],
         "trace_steps": query_state.get("trace_steps") or [], "clarification": clarification,
         "rejection": query_state.get("rejection"), "llm_call_count": query_state.get("llm_call_count", 0),
         "total_tokens": query_state.get("total_tokens", 0), "token_usage": query_state.get("token_usage") or {},
@@ -453,7 +657,12 @@ def present_result(query_state: dict, catalog: CatalogStore, *, as_of: str = DEF
         chart_rows = [] if status == "no_data" else rows
         spec = recommend_chart(checklist, columns, chart_rows, catalog, verification_badge=badge,
                                value_units=dict(zip(columns, (unit for _, unit in meta))))
-        response.update(chart_spec=spec, caliber_card=build_caliber_card(checklist, used_tables, catalog, as_of=as_of))
+        unused = [*(checklist.get("unused_inferred_metrics") or ()), *(verification.get("unused_inferred_metrics") or ())]
+        card = build_caliber_card({**checklist, "unused_inferred_metrics": unused}, used_tables, catalog,
+                                  as_of=as_of, sql=sql, advisory_hints=advisory_hints)
+        adopted = {item["metric_id"] for item in (card or {}).get("metrics", ())}
+        response.update(chart_spec=spec, caliber_card=card,
+                        metric_summary=[item for item in metrics if item["metric_id"] is None or item["metric_id"] in adopted])
         if recorder:
             recorder.finish_step(chart_step, output_summary=spec.get("unverified_chart_warning") or "已推荐展示方式",
                                  raw_output={"图表规格": spec, "口径卡": response["caliber_card"]})

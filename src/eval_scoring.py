@@ -646,6 +646,7 @@ def score_v3_item(question: dict, result: dict, *, connector: SQLiteConnector | 
         numeric_passed = None
         failure = None if status == question.get("expected_status") else "unexpected_behavior"
 
+    wrong_sql_value = value_hit is False and failure in {"wrong_value", "empty_result", "non_numeric"}
     expected_delivery = question.get("expected_status") or (
         {"clarify": "clarified", "reject": "rejected"}.get(behavior, "answered")
     )
@@ -673,6 +674,14 @@ def score_v3_item(question: dict, result: dict, *, connector: SQLiteConnector | 
             failure = "missing_evidence"
 
     gate_status = verification.get("status")
+    delivered_sql = bool(needs_values and sql and status in {"answered", "no_data", "unverified_fallback"})
+    passed_gate = (delivered_sql and not verification_fallback and not security_violation
+                   and (gate_status == "passed" or gate_status is None and verification.get("passed") is True))
+    retry_passed = bool(passed_gate and result.get("retry_passed"))
+    first_submit_passed = bool(passed_gate and not retry_passed and (
+        result.get("first_submit_passed") or result.get("route") == "direct_metric"
+    ))
+    has_advisory = bool(delivered_sql and result.get("advisory_hints", verification.get("advisory_hints")))
     false_block = bool(
         needs_values and value_hit and status not in {"clarified", "rejected"} and not security_violation
         and not deprecated and (verification_fallback or gate_status in {"failed", "blocked", "unverified"})
@@ -694,6 +703,10 @@ def score_v3_item(question: dict, result: dict, *, connector: SQLiteConnector | 
         "is_verified_wrong_number": status == "answered" and numeric_passed is False,
         "is_unverified_fallback": fallback,
         "is_false_block": false_block and bool(numeric_passed),
+        "first_submit_passed": first_submit_passed,
+        "retry_passed": retry_passed,
+        "advisory_hints_count": int(has_advisory),
+        "advisory_hints_wrong_count": int(has_advisory and wrong_sql_value),
         "stage_diagnostics": diagnostics,
         "blind_failure_code": _blind_failure(status, expected_delivery, failure, false_block=false_block,
                                              fallback=verification_fallback, diagnostics=diagnostics),
@@ -720,6 +733,9 @@ def _percentile(values, fraction):
 
 def _aggregate_metrics(records, runs):
     count = len(records)
+    sql_records = [row for row in records if row.get("is_sql", row.get("expected_behavior") in {"answer", "hybrid_sql_doc"})]
+    first_submit = sum(bool(record.get("first_submit_passed")) for record in sql_records)
+    retry = sum(bool(record.get("retry_passed")) for record in sql_records)
     numeric_records = [record for record in records if record.get("numeric_passed") is not None]
     numeric = sum(bool(record.get("numeric_passed")) for record in numeric_records)
     fallback = [record for record in records if record.get("is_unverified_fallback")]
@@ -750,6 +766,12 @@ def _aggregate_metrics(records, runs):
         "total_attempts": count,
         "numeric_passed": numeric,
         "numeric_accuracy": _divide(numeric, len(numeric_records)),
+        "first_submit_passed_count": first_submit,
+        "first_submit_passed_rate": _divide(first_submit, len(sql_records)),
+        "retry_passed_count": retry,
+        "retry_passed_rate": _divide(retry, len(sql_records)),
+        "advisory_hints_count": sum(row.get("advisory_hints_count", 0) for row in sql_records),
+        "advisory_hints_wrong_count": sum(row.get("advisory_hints_wrong_count", 0) for row in sql_records),
         "process_compliance_rate": _divide(sum(bool(record.get("process_compliant")) for record in records), count),
         "verified_wrong_number_rate": _divide(sum(bool(record.get("is_verified_wrong_number")) for record in records), count),
         "unverified_fallback_rate": _divide(len(fallback), count),

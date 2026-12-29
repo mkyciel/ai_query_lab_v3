@@ -359,7 +359,8 @@ class Wave2EngineTests(unittest.TestCase):
 
     def test_query_conditions_summary_uses_catalog_names_and_inclusive_dates(self):
         checklist = {
-            "metrics": [metric("user_reg_cnt", "注册用户数"), {"id": "m2", "metric_id": "credit_suc_order_cnt"}],
+            "metrics": [dict(metric("user_reg_cnt", "注册用户数"), user_confirmed=True),
+                        {"id": "m2", "metric_id": "credit_suc_order_cnt"}],
             "time_conditions": [
                 time_condition(REGISTERED, applies_to_metrics=["m1"]),
                 {"time_mode": "as_of_snapshot", "as_of": "2027-01-15", "applies_to_metrics": ["m2"]},
@@ -378,10 +379,11 @@ class Wave2EngineTests(unittest.TestCase):
         result = present_result({"status": "answered", "sql": f"SELECT COUNT(*) FROM {USERS}",
                                  "checklist": checklist, "policy_answer": "说明"}, self.catalog)
         summary = result["query_conditions_summary"]
-        for fragment in ("注册用户数：2026-01-01 至 2026-12-31", "获批授信笔数：截至观测日（2027-01-15）",
-                         "不存在", "聚合条件 至少两条记录", "派生计算 同比", "排序 前5名"):
+        for fragment in ("截至观测日（2027-01-15）", "分组 无", "已确认口径 注册用户数"):
             self.assertIn(fragment, summary)
-        self.assertIn("按人数算", result["chosen_caliber_notice"])
+        for fragment in ("2026-01-01 至 2026-12-31", "登记性别=男", "不存在", "聚合条件", "派生计算", "排序"):
+            self.assertNotIn(fragment, summary)
+        self.assertIsNone(result["chosen_caliber_notice"])
         self.assertIsNone(present_result({"status": "answered", "route": "policy_qa"}, self.catalog)[
             "query_conditions_summary"])
 

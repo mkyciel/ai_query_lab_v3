@@ -392,8 +392,13 @@ def render_markdown(report):
     total, valid = report["tool_calls_total"], report["tool_calls_valid"]
     tool_rate = f"{valid / total:.2%}（{valid}/{total}）" if total else "无工具调用"
     lines.extend([
+        f"| 首次即通过 | {sql.get('first_submit_passed_count', 0)} 次（{sql.get('first_submit_passed_rate', 0):.2%}） |",
+        f"| 退回后通过 | {sql.get('retry_passed_count', 0)} 次（{sql.get('retry_passed_rate', 0):.2%}） |",
+        f"| 触发页面提示 | {sql.get('advisory_hints_count', 0)} 次 |",
+        f"| 触发页面提示且数值错误 | {sql.get('advisory_hints_wrong_count', 0)} 次 |",
         f"| 条件或分组丢失或替换 | {report['condition_loss_or_replacement_count']} 次 |",
         f"| 条件或分组结构待复核 | {report['condition_review_count']} 次 |", "",
+        "通过率按 SQL 题作答次数计算。同一作答出现多条页面提示时计一次。", "",
         f"工具调用格式正确率 {tool_rate}", "",
         "SQL 结构差异可能来自等价改写。数值与流程均通过的结构差异单独列示。", "",
         "## 阶段验收检查", "",

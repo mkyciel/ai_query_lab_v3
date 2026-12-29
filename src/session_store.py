@@ -11,12 +11,17 @@ from time import monotonic, sleep
 from typing import TypedDict
 from uuid import uuid4
 
+import sqlglot
+from sqlglot.errors import SqlglotError
+
 if __package__:
     from .engine.tool_loop import call_before
+    from .flow_definition import FlowRecorder
     from .model_config import load_config, parse_json
     from .project_paths import PROJECT_ROOT
 else:
     from engine.tool_loop import call_before
+    from flow_definition import FlowRecorder
     from model_config import load_config, parse_json
     from project_paths import PROJECT_ROOT
 
@@ -24,11 +29,12 @@ else:
 DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "runtime" / "sessions.db"
 SESSION_LIMIT = 200
 _LOCK_TIMEOUT = 5.0
+_SQL_CONTEXT_LIMIT = 1200
 PREVIOUS_UNVERIFIED_NOTICE = "提示：上一个答案未核实，本次追问基于上一轮提问条件继续，请留意核对。"
 REWRITE_FALLBACK_NOTICE = "未关联上文，已按当前提问独立查询"
 
 _TURN_KEYS = (
-    "turn_id", "question", "rewritten_question", "checklist", "route", "sql",
+    "turn_id", "question", "rewritten_question", "checklist", "route", "sql", "advisory_hints",
     "result_summary", "status", "verification_badge", "pending_ambiguity", "scope", "as_of", "answer",
 )
 _SELECTIONS = {
@@ -51,6 +57,33 @@ class ConversationSession(TypedDict):
     updated_at: str
 
 
+def _compact_sql(sql, *, redact=None):
+    if not isinstance(sql, str) or not sql.strip():
+        return None
+    redact = redact or FlowRecorder(eval_mode=True)._redact
+    if redact(sql) != sql:
+        return None
+    if "--" in sql or "/*" in sql:
+        try:
+            statements = sqlglot.parse(sql, read="sqlite")
+            sql = "\n".join(statement.sql(dialect="sqlite", comments=False) for statement in statements if statement)
+        except (SqlglotError, RecursionError):
+            return None
+    sql = sql.strip()
+    if len(sql) > _SQL_CONTEXT_LIMIT:
+        return sql[:_SQL_CONTEXT_LIMIT - 1] + "…"
+    return sql or None
+
+
+def _compact_turn_sql(turns):
+    redact = None
+    for item in turns:
+        if item.get("sql"):
+            redact = redact or FlowRecorder(eval_mode=True)._redact
+            item["sql"] = _compact_sql(item["sql"], redact=redact)
+    return turns
+
+
 def update_session_snapshot(previous, turn, *, session_id=None, title=None) -> ConversationSession:
     """生成可传给下一次查询的会话副本。"""
     item = deepcopy({key: turn[key] for key in _TURN_KEYS if key in turn})
@@ -62,6 +95,7 @@ def update_session_snapshot(previous, turn, *, session_id=None, title=None) -> C
             break
     else:
         turns.append(item)
+    _compact_turn_sql(turns)
     default_title = (item.get("question") or "").strip()[:60] or "新对话"
     return ConversationSession(
         session_id=session_id or (previous or {}).get("session_id") or f"sess_{uuid4().hex}",
@@ -116,7 +150,7 @@ class SessionStore:
     def _decode(row) -> ConversationSession:
         return ConversationSession(
             session_id=row["session_id"], title=row["title"],
-            turns=json.loads(row["turns_json"]), updated_at=row["updated_at"],
+            turns=_compact_turn_sql(json.loads(row["turns_json"])), updated_at=row["updated_at"],
         )
 
     def list_sessions(self, *, eval_mode=False, summary=False) -> list[dict]:
@@ -340,14 +374,14 @@ def _compact(value):
     return None
 
 
-def _turn_context(turn):
+def _turn_context(turn, *, redact_sql=None):
     checklist = turn.get("checklist") or {}
     summary = turn.get("result_summary")
     if isinstance(summary, dict):
         summary = {key: _compact(summary[key]) for key in ("row_count", "columns", "summary") if key in summary}
     else:
         summary = _compact(summary) if isinstance(summary, str) else None
-    return {
+    context = {
         **{key: _compact(turn.get(key)) for key in ("question", "rewritten_question", "status", "verification_badge")},
         "checklist": {
             section: [{key: _compact(item[key]) for key in keys if key in item}
@@ -356,6 +390,10 @@ def _turn_context(turn):
         },
         "result_summary": summary,
     }
+    if turn.get("status") == "answered" and turn.get("verification_badge") != "答案未核实":
+        if sql := _compact_sql(turn.get("sql"), redact=redact_sql):
+            context["sql"] = sql
+    return context
 
 
 def rewrite_followup_question(
@@ -369,6 +407,8 @@ def rewrite_followup_question(
 
     try:
         deadline = monotonic() + min(float(timeout_seconds), 5.0)
+        config = load_config() if config is None else config
+        redact_sql = FlowRecorder(eval_mode=True, config=config)._redact
         messages = [
             {"role": "system", "content": (
                 "判断本轮提问是否承接最近对话。仅在承接时补全省略的指标、时间、分组或筛选，"
@@ -376,6 +416,8 @@ def rewrite_followup_question(
                 "紧邻上一轮的 rewritten_question 和查询清单是钻取、追加筛选和「只看某项」的承接依据，"
                 "不可跨轮取用更早问句的条件。紧邻上一轮标记 user_confirmed=true 的指标或时间口径，"
                 "本轮没有显式切换时，独立问句须保留其 confirmed_label 表述。"
+                "上一轮同时提供 checklist 与已交付的 sql 时，沿用实际 SQL 中使用的表、筛选、时间与分组条件，"
+                "并保留用户已点选的口径。"
                 "「改成按 X」「换成按 X」「改按 X 看」「按 X 拆开」表示替换分组，"
                 "独立问句只写本轮指定的新分组，不得把上一轮分组维度一起拼入。"
                 "仅在「再按 X 拆」「里面按 X 分」「每个里再按 X」「交叉看」等明确要求叠加下钻时，"
@@ -385,12 +427,12 @@ def rewrite_followup_question(
                 "只返回 JSON 对象，is_followup 为布尔值，standalone_question 为独立问句。"
             )},
             {"role": "user", "content": json.dumps({
-                "question": question, "history": [_turn_context(turn) for turn in turns[-3:]],
+                "question": question, "history": [_turn_context(turn, redact_sql=redact_sql) for turn in turns[-3:]],
             }, ensure_ascii=False)},
         ]
         response = call_before(
             deadline, llm_caller, "追问改写", question, messages,
-            config=load_config() if config is None else config,
+            config=config,
             thinking_mode="disabled", max_tokens=600, response_format={"type": "json_object"},
         )
         payload = response.get("content", response) if isinstance(response, dict) else response

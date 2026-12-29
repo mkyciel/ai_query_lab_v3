@@ -524,6 +524,10 @@
       data.data_cutoff_notice ? el("p", {class: "notice blue"}, data.data_cutoff_notice) : null,
       conditions,
       answer ? el("p", {class: "answer-text"}, answer) : null,
+      Array.isArray(data.advisory_hints) && data.advisory_hints.length
+        ? el("div", {class: "notice warn", role: "status"}, el("ul", {},
+          data.advisory_hints.map(hint => el("li", {}, typeof hint === "string" ? hint : hint.message))))
+        : null,
       options,
       data.attribution_report ? attributionView(data.attribution_report) : null,
       resultView(data),
