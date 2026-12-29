@@ -44,38 +44,47 @@
     <section id="panel-query" role="tabpanel" aria-labelledby="tab-query">
       <div class="page-heading">
         <div><h2>问数</h2><p>用业务语言发起查询，核对数据结果与口径出处。</p></div>
-        <span class="badge neutral" id="query-scope-summary" hidden></span>
+        <div class="actions">
+          <span class="badge neutral" id="query-scope-summary" hidden></span>
+          <button id="session-toggle" type="button" aria-controls="session-sidebar" aria-expanded="true">收起会话栏</button>
+        </div>
       </div>
-      <div class="card session-bar" role="group" aria-label="会话管理">
-        <button id="session-new" type="button">+ 新建对话</button>
-        <label for="session-recent">最近会话</label>
-        <select id="session-recent"><option value="">新对话</option></select>
-        <button id="session-clear" class="danger" type="button" disabled>清空会话</button>
-        <p id="session-message" class="feedback" role="status"></p>
+      <div class="query-workbench" id="query-workbench">
+        <aside class="card session-sidebar" id="session-sidebar" aria-label="历史会话">
+          <button id="session-new" class="primary" type="button">+ 新建对话</button>
+          <label for="session-search">搜索历史会话</label>
+          <input id="session-search" type="search" placeholder="输入会话标题" autocomplete="off">
+          <ul id="session-list" class="session-list" aria-label="历史会话列表"></ul>
+          <button id="session-clear" class="danger" type="button" disabled>清空全部会话</button>
+        </aside>
+        <div class="query-main">
+          <p id="session-message" class="feedback" role="status"></p>
+          <div id="query-result" class="stack" aria-label="对话记录" aria-live="polite" aria-busy="false"></div>
+          <section class="card compose" aria-labelledby="compose-title">
+            <form id="query-form">
+              <div class="compose-settings">
+                <label>观测日<input id="query-day" type="date" required></label>
+                <label>思考模式<select id="query-thinking"><option value="">跟随模型配置</option><option value="enabled">开启</option><option value="disabled">关闭</option></select></label>
+              </div>
+              <div class="compose-main">
+                <label id="compose-title" for="question">你想查什么？</label>
+                <textarea id="question" rows="3" required placeholder="输入问题，或从下方选择一个示例"></textarea>
+              </div>
+              <div class="compose-actions">
+                <span id="query-info" class="muted" role="status"></span>
+                <button class="primary" type="submit">开始问数 <span aria-hidden="true">↗</span></button>
+              </div>
+            </form>
+            <details class="examples" open>
+              <summary>示例提问</summary>
+              <div id="query-example-categories" class="chips example-categories" role="group" aria-label="示例分类" hidden></div>
+              <div id="query-examples" class="chips" aria-live="polite"><span class="muted">正在载入示例</span></div>
+            </details>
+            <p id="query-message" class="feedback" role="status"></p>
+          </section>
+          <div id="query-flow"></div>
+        </div>
       </div>
-      <div id="query-result" class="stack" aria-label="对话记录" aria-live="polite" aria-busy="false"></div>
-      <section class="card compose" aria-labelledby="compose-title">
-        <form id="query-form">
-          <div class="compose-settings">
-            <label>观测日<input id="query-day" type="date" required></label>
-            <label>思考模式<select id="query-thinking"><option value="">跟随模型配置</option><option value="enabled">开启</option><option value="disabled">关闭</option></select></label>
-          </div>
-          <div class="compose-main">
-            <label id="compose-title" for="question">你想查什么？</label>
-            <textarea id="question" rows="3" required placeholder="输入问题，或从下方选择一个示例"></textarea>
-          </div>
-          <div class="compose-actions">
-            <span id="query-info" class="muted" role="status"></span>
-            <button class="primary" type="submit">开始问数 <span aria-hidden="true">↗</span></button>
-          </div>
-        </form>
-        <details class="examples" open>
-          <summary>示例提问</summary>
-          <div id="query-examples" class="chips" aria-live="polite"><span class="muted">正在载入示例</span></div>
-        </details>
-        <p id="query-message" class="feedback" role="status"></p>
-      </section>
-      <div id="query-flow"></div>
     </section>
 
     <section id="panel-eval" role="tabpanel" aria-labelledby="tab-eval" hidden>

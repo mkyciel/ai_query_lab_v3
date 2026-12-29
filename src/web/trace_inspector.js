@@ -29,12 +29,55 @@ window.WorkbenchUI = (() => {
     return el("p", {class: "block-muted"}, text);
   }
 
-  function table(headers, rows, className = "") {
+  function table(headers, rows, className = "", numericColumns = []) {
     if (!rows.length) return empty("暂无记录");
-    return el("div", {class: `table-scroll ${className}`}, el("table", {},
-      el("thead", {}, el("tr", {}, headers.map(header => el("th", {scope: "col"}, header)))),
-      el("tbody", {}, rows.map(row => el("tr", {}, row.map(cell => el("td", {},
+    const alignment = index => numericColumns[index] ? {class: "numeric-cell"} : {};
+    const scrollAttributes = className === "data-table" ? {tabindex: 0, role: "region", "aria-label": "查询结果表格"} : {};
+    return el("div", {class: `table-scroll ${className}`, ...scrollAttributes}, el("table", {},
+      el("thead", {}, el("tr", {}, headers.map((header, index) => el("th", {scope: "col", ...alignment(index)}, header)))),
+      el("tbody", {}, rows.map(row => el("tr", {}, row.map((cell, index) => el("td", alignment(index),
         cell instanceof Node ? cell : show(cell))))))));
+  }
+
+  function codeBlock(value) {
+    const text = show(value);
+    const code = el("pre", {}, text);
+    const status = el("span", {class: "code-copy-status sr-only", role: "status"});
+    let timer;
+    const copy = el("button", {type: "button", onclick: async () => {
+      clearTimeout(timer);
+      try {
+        await navigator.clipboard.writeText(text);
+      } catch {
+        const area = el("textarea", {class: "code-copy-buffer", readonly: true});
+        area.value = text;
+        (copy.closest("dialog") || document.body).append(area);
+        area.select();
+        let copied = false;
+        try { copied = document.execCommand("copy"); } catch {}
+        area.remove();
+        copy.focus({preventScroll: true});
+        if (!copied) {
+          const selection = window.getSelection();
+          const range = document.createRange();
+          range.selectNodeContents(code);
+          selection?.removeAllRanges();
+          selection?.addRange(range);
+          copy.textContent = "复制";
+          status.classList.remove("sr-only");
+          status.textContent = selection ? "请手动复制已选中的内容" : "复制失败，请手动选择内容";
+          return;
+        }
+      }
+      status.classList.add("sr-only");
+      status.textContent = "已复制";
+      copy.textContent = "已复制";
+      timer = setTimeout(() => {
+        copy.textContent = "复制";
+        status.textContent = "";
+      }, 1500);
+    }}, "复制");
+    return el("div", {class: "code-block"}, el("div", {class: "code-copy"}, status, copy), code);
   }
 
   function fold(title, content, open = false) {
@@ -51,11 +94,11 @@ window.WorkbenchUI = (() => {
     return Number.isFinite(value) ? `${value.toLocaleString("zh-CN")} 毫秒` : "—";
   }
 
-  return {el, show, badge, empty, table, fold, pairs, ms};
+  return {el, show, badge, empty, table, fold, pairs, ms, codeBlock};
 })();
 
 window.TraceInspector = (() => {
-  const {el, show, badge, empty, table, fold, pairs, ms} = window.WorkbenchUI;
+  const {el, show, badge, empty, table, fold, pairs, ms, codeBlock} = window.WorkbenchUI;
   const routes = {
     direct_metric: "标准指标直算", tool_loop: "模型工具循环",
     policy_qa: "制度问答", attribution_loop: "波动归因分析", reject: "合规拒答", clarify: "澄清确认"
@@ -133,8 +176,8 @@ window.TraceInspector = (() => {
         el("h4", {}, title), checklist[key]?.length
           ? table(columns, checklist[key].map(row)) : el("p", {class: "muted"}, "无此要求"))),
       el("section", {}, el("h4", {}, "排序与条数"),
-        checklist.sort_limit ? el("pre", {}, show(checklist.sort_limit)) : el("p", {class: "muted"}, "无此要求")),
-      checklist.ambiguities?.length ? fold("歧义与候选口径", el("pre", {}, show(checklist.ambiguities))) : null);
+        checklist.sort_limit ? codeBlock(checklist.sort_limit) : el("p", {class: "muted"}, "无此要求")),
+      checklist.ambiguities?.length ? fold("歧义与候选口径", codeBlock(checklist.ambiguities)) : null);
   }
 
   function routeView(data) {
@@ -155,7 +198,7 @@ window.TraceInspector = (() => {
       return [
         step.tool_name || step.name,
         fold(argumentsText.length > 100 ? `${argumentsText.slice(0, 100)}…` : argumentsText,
-          el("div", {}, el("pre", {}, argumentsText), preview ? el("pre", {}, show(preview)) : null)),
+          el("div", {}, codeBlock(argumentsText), preview ? codeBlock(preview) : null)),
         step.ok == null ? badge("未记录") : badge(step.ok ? "成功" : "失败", step.ok ? "good" : "bad"),
         step.truncated, ms(step.elapsed_ms ?? step.latency_ms)
       ];
@@ -206,7 +249,12 @@ window.TraceInspector = (() => {
       return el("div", {class: "result-value"}, el("p", {class: "muted"}, columns[0]),
         el("div", {class: "big-value"}, show(rows[0][0])));
     }
-    return table(columns, rows, "data-table");
+    const rawRows = data.rows?.length ? data.rows : rows;
+    const numericColumns = columns.map((_, index) => {
+      const values = rawRows.map(row => row[index]).filter(value => value != null);
+      return values.length > 0 && values.every(Number.isFinite);
+    });
+    return table(columns, rows, "data-table", numericColumns);
   }
 
   function render(data, {showResults = true} = {}) {
@@ -222,27 +270,7 @@ window.TraceInspector = (() => {
       fold("模型工具调用轨迹", toolView(data.tool_trace)),
       fold("交付前核对闸门 · V1–V7", verificationView(data)),
       fold("最终只读 SQL 与消耗汇总", el("div", {class: "stack"}, outcome(data), summary,
-        data.sql ? el("pre", {}, data.sql) : empty("暂无最终 SQL"), showResults ? results(data) : null)));
-  }
-
-  function copyText(text, button, label) {
-    const done = () => {
-      const original = button.textContent;
-      button.textContent = "已复制 ✓";
-      setTimeout(() => { if (button.isConnected) button.textContent = label || original; }, 1400);
-    };
-    if (navigator.clipboard?.writeText) {
-      navigator.clipboard.writeText(text).then(done).catch(() => {});
-    } else {
-      const area = document.createElement("textarea");
-      area.value = text;
-      area.style.position = "fixed";
-      area.style.opacity = "0";
-      document.body.append(area);
-      area.select();
-      try { document.execCommand("copy"); done(); } catch {}
-      area.remove();
-    }
+        data.sql ? codeBlock(data.sql) : empty("暂无最终 SQL"), showResults ? results(data) : null)));
   }
 
   function draftSummaryView(legacy) {
@@ -280,8 +308,6 @@ window.TraceInspector = (() => {
       tool_trace: legacy?.tool_trace
     };
     const rawJsonText = JSON.stringify(rawDraft, null, 2);
-    const copySqlBtn = legacy?.sql ? el("button", {type: "button", onclick: e => copyText(legacy.sql, e.currentTarget, "复制 SQL")}, "复制 SQL") : null;
-    const copyJsonBtn = el("button", {type: "button", onclick: e => copyText(rawJsonText, e.currentTarget, "复制原始 JSON")}, "复制原始 JSON");
     return el("div", {class: "stack flow-draft-view"},
       el("section", {class: "flow-draft-summary"},
         el("div", {class: "section-head"},
@@ -299,24 +325,21 @@ window.TraceInspector = (() => {
           ].filter(Boolean).join(" · ")]
         ])),
       el("section", {class: "trace-block stack"},
-        el("div", {class: "section-head"}, el("h4", {}, "最终只读 SQL"), copySqlBtn),
-        legacy?.sql ? el("pre", {}, legacy.sql) : empty("本次未执行 SQL（如制度问答、澄清或拒答）")),
+        el("h4", {}, "最终只读 SQL"),
+        legacy?.sql ? codeBlock(legacy.sql) : empty("本次未执行 SQL（如制度问答、澄清或拒答）")),
       fold("结构化查询清单、工具轨迹与 V1–V7 核对明细", render(legacy || {}, {showResults: false}), false),
       el("details", {class: "trace-block"},
         el("summary", {}, "完整原始底稿 JSON（可展开查看或复制）"),
-        el("div", {class: "stack"},
-          el("div", {class: "actions end"}, copyJsonBtn),
-          el("pre", {}, rawJsonText))));
+        codeBlock(rawJsonText)));
   }
 
   return {render, draftSummaryView, outcome, results, routes};
 })();
 
 window.ExecutionFlow = (() => {
-  const {el, show, badge, empty, fold, pairs, ms} = window.WorkbenchUI;
+  const {el, show, badge, empty, fold, pairs, ms, codeBlock} = window.WorkbenchUI;
   const prefix = "/api/v3";
   const definitionCache = new WeakMap();
-  const detailCache = new Map();
   const stageLabels = ["接收与准备", "理解问题并选路", "分流执行", "整理结果与终点状态"];
   const branchOrder = ["direct", "loop", "attribution", "policy"];
   const endIcons = {
@@ -326,7 +349,11 @@ window.ExecutionFlow = (() => {
   const edgeLabels = {
     active: "本次走过", returned: "退回或兜底", refused: "安全拒答", idle: "登记路径"
   };
-  const failedStatus = /return|fail|error|block|reject|退回|未通过|不通过|失败|拒答|拦截/i;
+  const nodeStates = {
+    good: ["通过", "good"], retry: ["退回 / 重试", "warn"], fallback: ["兜底", "warn"],
+    blocked: ["拦截", "bad"], failed: ["失败", "bad"], skipped: ["跳过", "neutral"],
+    pending: ["未完成", "neutral"], unvisited: ["未走到", "neutral"]
+  };
   const list = value => value == null ? [] : Array.isArray(value) ? value : [value];
   let graphId = 0;
   let exitActiveFullscreen = null;
@@ -337,15 +364,6 @@ window.ExecutionFlow = (() => {
         .catch(error => { definitionCache.delete(api); throw error; }));
     }
     return definitionCache.get(api);
-  }
-
-  function getDetail(api, traceId, seq) {
-    const path = `${prefix}/flow-traces/${encodeURIComponent(traceId)}/steps/${encodeURIComponent(seq)}`;
-    if (!detailCache.has(path)) {
-      if (detailCache.size >= 200) detailCache.delete(detailCache.keys().next().value);
-      detailCache.set(path, api(path).catch(error => { detailCache.delete(path); throw error; }));
-    }
-    return detailCache.get(path);
   }
 
   function svgElement(name, attributes = {}) {
@@ -360,9 +378,16 @@ window.ExecutionFlow = (() => {
     return el("ul", {class: "trace-items"}, entries.map(item => el("li", {}, show(item))));
   }
 
-  function stepFailed(step, edgeIndex) {
-    return failedStatus.test(step.status) || list(step.exit_edge).some(id =>
-      ["return", "fallback", "reject"].includes(edgeIndex.get(id)?.style));
+  function stepState(step, edgeIndex) {
+    if (!step) return "unvisited";
+    const edges = stepEdges(step, edgeIndex);
+    const status = step.status;
+    if (edges.some(edge => edge.style === "reject") || /block|reject|拒答|拦截/i.test(status)) return "blocked";
+    if (edges.some(edge => edge.style === "fallback") || step.node_id === "fallback" || /fallback|兜底/i.test(status)) return "fallback";
+    if (edges.some(edge => edge.style === "return") || /return|retry|退回|重试/i.test(status)) return "retry";
+    if (edges.some(edge => edge.to === "error") || /fail|error|未通过|不通过|失败/i.test(status)) return "failed";
+    if (/skip|跳过/i.test(status)) return "skipped";
+    return status === "running" ? "pending" : "good";
   }
 
   function stepEdges(step, edgeIndex) {
@@ -447,6 +472,14 @@ window.ExecutionFlow = (() => {
     const nodes = new Map(definition.nodes.map(node => [node.id, node]));
     const ends = new Map(definition.end_states.map(end => [end.id, end]));
     const edgeIndex = new Map(definition.edges.map(edge => [edge.id, edge]));
+    const states = steps.map(step => stepState(step, edgeIndex));
+    const usedFallback = states.includes("fallback") || data?.status === "unverified_fallback";
+    const abnormal = steps.find((step, i) => ["retry", "fallback", "blocked", "failed"].includes(states[i])) ||
+      (usedFallback || ["rejected", "error"].includes(trace?.end) || data?.retry_passed ? steps.at(-1) : null);
+    const retries = states.filter(state => state === "retry").length;
+    const elapsed = data?.latency_ms ?? Math.max(0, ...steps.map(step => (step.started_ms || 0) + (step.elapsed_ms || 0)));
+    const calls = data?.llm_call_count ?? steps.reduce((total, step) => total + (step.llm_call_count || 0), 0);
+    const route = window.TraceInspector.routes[data?.route ?? data?.actual_route ?? data?.legacy?.route];
     const seen = new Map();
     for (const step of steps) {
       if (!seen.has(step.node_id)) seen.set(step.node_id, []);
@@ -454,6 +487,7 @@ window.ExecutionFlow = (() => {
     }
     const activeEdges = new Set(steps.flatMap(step => stepEdges(step, edgeIndex).map(edge => edge.id)));
     const traceId = data?.trace_id ?? trace?.trace_id;
+    const detailCache = new Map();
     const id = ++graphId;
     let mode = trace ? "run" : "all";
     let activeTab = "flow";
@@ -485,10 +519,11 @@ window.ExecutionFlow = (() => {
     const runButton = button("看本次执行", () => { mode = "run"; refresh(); }, {disabled: !trace});
     const previous = button("◀ 上一步", () => move(-1));
     const next = button("下一步 ▶", () => move(1));
-    const zoomLabel = button("100%", () => applyZoom(1, true), {class: "flow-zoom-readout", title: "恢复 100%"});
+    const zoomReset = button("100%", () => applyZoom(1, true), {title: "恢复原始大小"});
+    const zoomLabel = el("output", {class: "flow-zoom-readout", "aria-label": "当前缩放比例"}, "100%");
     const zoomOut = button("−", () => applyZoom(zoom - 0.1, true), {"aria-label": "缩小链路图", title: "缩小"});
     const zoomIn = button("+", () => applyZoom(zoom + 0.1, true), {"aria-label": "放大链路图", title: "放大"});
-    const zoomFit = button("适配一屏", () => fitCanvas(true), {title: "按画布宽度自动缩放"});
+    const zoomFit = button("适应画布", () => { userZoomed = false; fitCanvas(); }, {title: "按画布宽度自动缩放"});
     const full = button("⛶ 全屏展示", () => setFullscreen(!shell.classList.contains("is-fullscreen")),
       {"aria-pressed": "false"});
     const hasDraft = Boolean(data?.legacy);
@@ -501,7 +536,7 @@ window.ExecutionFlow = (() => {
     const flowControls = el("div", {class: "flow-toolbar flow-subbar"},
       el("div", {class: "flow-modes", role: "group", "aria-label": "链路查看模式"}, allButton, runButton),
       el("div", {class: "flow-stepper", role: "group", "aria-label": "执行步骤"}, previous, count, next),
-      el("div", {class: "flow-zoom-bar", role: "group", "aria-label": "缩放控制"}, zoomOut, zoomLabel, zoomIn, zoomFit));
+      el("div", {class: "flow-zoom-bar", role: "group", "aria-label": "缩放控制"}, zoomOut, zoomReset, zoomIn, zoomFit, zoomLabel));
     const workspace = el("div", {class: "flow-workspace"},
       el("div", {class: "flow-graph-pane stack"}, scrollBox, legend),
       detail);
@@ -514,6 +549,18 @@ window.ExecutionFlow = (() => {
         hasDraft ? el("div", {class: "flow-modes flow-top-tabs", role: "tablist", "aria-label": "视图切换"},
           tabFlowBtn, tabDraftBtn) : null,
         full),
+      trace ? el("div", {class: "flow-execution-summary", "aria-label": "执行摘要"},
+        badge(route || "路径未记录", route ? "blue" : "neutral"),
+        el("span", {}, "总耗时 ", steps.length || data.latency_ms != null ? ms(elapsed) : "—"),
+        el("span", {}, `模型调用 ${calls} 次`),
+        retries || data.retry_passed ? badge(retries ? `重试 / 退回 ${retries} 次` : "已重试", "warn") : null,
+        usedFallback ? badge("已兜底", "warn") : null,
+        abnormal ? button("跳至异常/重试步", () => {
+          if (activeTab !== "flow") switchTab("flow");
+          mode = "run";
+          choose(abnormal.node_id, abnormal, true);
+          requestAnimationFrame(() => cards.get(abnormal.node_id)?.scrollIntoView({block: "nearest", inline: "nearest"}));
+        }, {class: "flow-jump"}) : null) : null,
       trace?.incomplete ? el("p", {class: "notice warn", role: "status"},
         "本次链路记录不完整（相邻步骤存在未登记跳转，不自动补线）") : null,
       differentVersion ? el("p", {class: "notice warn"}, "该记录生成后程序链路已更新") : null,
@@ -530,7 +577,7 @@ window.ExecutionFlow = (() => {
       flowControls.hidden = !isFlow;
       workspace.hidden = !isFlow;
       if (draftPane) draftPane.hidden = isFlow;
-      if (isFlow) requestAnimationFrame(() => { syncZoomStage(); paintWires(); });
+      if (isFlow) requestAnimationFrame(() => { if (userZoomed) paintWires(); else fitCanvas(); });
     }
 
     function syncZoomStage() {
@@ -540,31 +587,23 @@ window.ExecutionFlow = (() => {
       zoomStage.style.width = `${Math.ceil(baseW * zoom)}px`;
       zoomStage.style.height = `${Math.ceil(baseH * zoom)}px`;
       zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
-      zoomOut.disabled = zoom <= 0.56;
-      zoomIn.disabled = zoom >= 1.29;
+      zoomOut.disabled = zoom <= 0.2;
+      zoomIn.disabled = zoom >= 1.5;
     }
 
     function applyZoom(nextZoom, manual = false) {
       if (manual) userZoomed = true;
-      zoom = Math.max(0.55, Math.min(1.3, Math.round(nextZoom * 100) / 100));
+      zoom = Math.max(0.2, Math.min(1.5, nextZoom));
       syncZoomStage();
       requestAnimationFrame(paintWires);
     }
 
-    function fitCanvas(manual = false) {
+    function fitCanvas() {
       if (!scrollBox.clientWidth || !canvas.offsetWidth) return;
-      const available = Math.max(320, scrollBox.clientWidth - 12);
-      const target = Math.max(0.58, Math.min(1, available / canvas.offsetWidth));
-      applyZoom(target, manual);
+      const available = scrollBox.clientWidth;
+      applyZoom(Math.min(1, available / canvas.offsetWidth));
       scrollBox.scrollLeft = 0;
     }
-
-    // 仅在按住 Ctrl/⌘（含触控板双指捏合）时缩放，普通滚轮/双指滑动留给画布自然滚动。
-    scrollBox.addEventListener("wheel", event => {
-      if (!event.ctrlKey && !event.metaKey) return;
-      event.preventDefault();
-      applyZoom(zoom + (event.deltaY < 0 ? 0.08 : -0.08), true);
-    }, {passive: false});
 
     function choose(nodeId, step, focus = false) {
       selected = nodeId;
@@ -583,22 +622,39 @@ window.ExecutionFlow = (() => {
       cards.get(step.node_id)?.scrollIntoView({block: "nearest", inline: "nearest"});
     }
 
-    function showTechnical(outlet, step) {
+    async function showTechnical(outlet, step) {
       const seq = step?.seq ?? step?.detail_ref;
-      if (!traceId || seq == null) {
-        outlet.replaceChildren(empty("这一步没有可读取的技术详情"));
-        return;
+      let result = data?.flow_step_details?.[String(seq)] ?? step?.details;
+      if (result == null && traceId && seq != null) {
+        outlet.replaceChildren(empty("正在读取技术详情…"));
+        if (!detailCache.has(seq)) {
+          const path = `${prefix}/flow-traces/${encodeURIComponent(traceId)}/steps/${encodeURIComponent(seq)}`;
+          detailCache.set(seq, api(path).then(response => response.details ?? response.detail ?? response)
+            .catch(error => {
+              if (error.status === 404) return null;
+              detailCache.delete(seq);
+              throw error;
+            }));
+        }
+        try {
+          result = await detailCache.get(seq);
+        } catch (error) {
+          if (outlet.isConnected && !outlet.hidden) {
+            outlet.replaceChildren(empty(error.message), button("重试", () => showTechnical(outlet, step)));
+          }
+          return;
+        }
       }
-      outlet.replaceChildren(empty("正在读取技术详情…"));
-      getDetail(api, traceId, seq).then(response => {
-        const result = response.details ?? response.detail ?? response;
-        const blocks = [["raw_input", "完整输入"], ["raw_output", "完整输出"],
-          ["prompt", "模型提示词"], ["model_reply", "模型原始回复"]]
-          .filter(([key]) => result[key] != null)
-          .map(([key, label]) => el("section", {}, el("h4", {}, label), el("pre", {}, show(result[key]))));
-        outlet.replaceChildren(...(blocks.length ? blocks : [empty("这一步未记录技术详情")]));
-      }).catch(error => outlet.replaceChildren(el("p", {class: "notice bad"}, error.message),
-        button("重试", () => showTechnical(outlet, step))));
+      if (!outlet.isConnected || outlet.hidden) return;
+      const blocks = [["raw_input", "完整输入"], ["raw_output", "完整输出"],
+        ["prompt", "模型提示词"], ["model_reply", "模型原始回复"]]
+        .filter(([key]) => result?.[key] != null)
+        .map(([key, label]) => el("section", {class: "flow-detail-tile"}, el("h4", {}, label), codeBlock(result[key])));
+      if (blocks.length) outlet.replaceChildren(...blocks);
+      else outlet.replaceChildren(el("div", {class: "stack"},
+        empty("这一步仅有摘要，可在上方查看输入、输出和检查项。"),
+        data?.legacy ? fold("查看本次查询清单、工具轨迹与最终 SQL",
+          window.TraceInspector.render(data.legacy, {showResults: false})) : null));
     }
 
     function notVisited(node) {
@@ -630,8 +686,7 @@ window.ExecutionFlow = (() => {
         return;
       }
       const actor = node.actor?.includes("模型") && !node.actor.startsWith("程序") ? "model" : "program";
-      const bad = step && stepFailed(step, edgeIndex);
-      const state = step ? bad ? ["本次退回或未过", "warn"] : ["本次已执行", "good"] : ["本次没走到", "neutral"];
+      const state = nodeStates[stepState(step, edgeIndex)];
       const outlet = el("div", {class: "flow-technical stack", hidden: !technical, "aria-live": "polite"});
       const tech = button("技术详情", () => {
         technical = !technical;
@@ -642,46 +697,38 @@ window.ExecutionFlow = (() => {
           outlet.scrollIntoView({block: "nearest"});
         }
         else outlet.replaceChildren();
-      }, {"aria-pressed": technical, disabled: step == null});
+      }, {"aria-pressed": String(technical && Boolean(step)), disabled: step == null});
       const checks = list(step?.checks);
       const exits = stepEdges(step, edgeIndex);
       const nextText = exits.length ? exits.map(edge => ends.has(edge.to) ?
         `结束并标记为“${ends.get(edge.to).name}”` :
         nodes.has(edge.to) ? `进入“${nodes.get(edge.to).name}”` : "去向未登记").join("；") :
         "未记录已登记的后续去向";
-      const section = (title, body, className = "") => el("section", {class: `flow-detail-tile ${className}`},
+      const section = (title, body) => el("section", {class: "flow-detail-tile"},
         el("h4", {}, title), body);
-      const hasInput = list(step?.input_summary).length > 0;
-      const hasOutput = list(step?.output_summary).length > 0;
-      const inputFallback = node.input ? `未单独记录输入摘要（本环节默认接收：${node.input}）` : "未记录输入摘要";
-      const outputFallback = node.output ? `未单独记录输出摘要（本环节默认产出：${node.output}）` : "未记录本次输出";
       const guideBlock = el("details", {class: "flow-module-guide"},
-        el("summary", {}, "本环节说明（模块职责与规则）"),
-        el("div", {class: "stack"},
-          el("p", {}, node.guide || node.purpose || "此节点暂无说明"),
-          pairs([
-            ["设计输入", node.input],
-            ["设计输出", node.output],
-            ["流转与预算规则", node.rule]
-          ])));
+        el("summary", {}, "查看流转与预算规则"),
+        pairs([["设计输入", node.input], ["设计输出", node.output], ["流转与预算规则", node.rule]]));
       detail.append(...[
         el("div", {class: "flow-toolbar flow-detail-head"},
           el("h3", {}, node.name),
           badge(`由${node.actor}完成`, `flow-actor ${actor}`),
-          run ? badge(...state) : null,
-          step?.elapsed_ms != null ? badge(ms(step.elapsed_ms), "neutral") : null),
+          run ? badge(...state) : null),
         run && visits.length > 1 ? el("div", {class: "flow-modes", role: "group", "aria-label": "访问次数"},
           visits.map((entry, i) => button(`第 ${entry.visit ?? i + 1} 次`, () => {
             choose(node.id, entry);
             detail.querySelector(".flow-modes [aria-pressed=true]")?.focus({preventScroll: true});
-          }, {"aria-pressed": entry === step}))) : null,
+          }, {"aria-pressed": String(entry === step)}))) : null,
         el("div", {class: "flow-detail-stack stack"},
-          run && !step ? section("为什么没走到", el("p", {}, notVisited(node))) : null,
-          (!run || step) ? section("本次输入", step ? (hasInput ? legibleLines(step.input_summary, inputFallback) : empty(inputFallback)) :
-            legibleLines(node.input, "此节点暂无输入说明")) : null,
-          (!run || step) ? section("本次输出", step ? (hasOutput ? legibleLines(step.output_summary, outputFallback) : empty(outputFallback)) :
-            legibleLines(node.output, "此节点暂无输出说明")) : null,
-          section("本次怎么判断的", step ? el("div", {class: "stack"},
+          section("模块作用", el("div", {class: "stack"},
+            el("p", {}, node.guide || node.purpose || "此节点暂无说明"), guideBlock)),
+          run && !step ? section("未走到的原因", el("p", {}, notVisited(node))) : null,
+          (!run || step) ? section(run ? "输入摘要" : "设计输入",
+            legibleLines(step ? step.input_summary : node.input, "未记录输入摘要")) : null,
+          (!run || step) ? section(run ? "输出摘要" : "设计输出",
+            legibleLines(step ? step.output_summary : node.output, "未记录输出摘要")) : null,
+          section("检查项与耗时", step ? el("div", {class: "stack"},
+            pairs([["步骤耗时", ms(step.elapsed_ms)]]),
             checks.length ? el("ul", {class: "flow-checks"}, checks.map(check => {
               const status = check?.passed === true ? ["✓", "通过", "good"] :
                 check?.passed === false ? ["✕", "未通过", "bad"] : ["·", "未记录结论", "neutral"];
@@ -691,7 +738,6 @@ window.ExecutionFlow = (() => {
             })) : empty("本环节未触发额外核对项"),
             el("p", {}, el("strong", {}, "接下来"), " · ", nextText)) :
             empty(run ? "这一步未执行" : "运行问数后可查看实际核对结果")),
-          guideBlock,
           el("div", {class: "actions"}, tech)),
         outlet
       ].filter(Boolean));
@@ -706,11 +752,11 @@ window.ExecutionFlow = (() => {
       const card = button(el("span", {class: "flow-node-content"},
         el("span", {class: "flow-node-title"}, node.name),
         el("span", {class: "flow-node-meta"}, badge(node.actor, `flow-actor ${actor}`),
+          el("span", {class: "flow-run-mark flow-node-status"}),
           visits.length ? el("span", {class: "flow-run-mark flow-time"}, ms(duration)) : null,
           visits.length > 1 ? el("span", {class: "flow-run-mark flow-repeats"}, `×${visits.length}`) : null)),
         () => choose(node.id, seen.get(node.id)?.[0]), {class: `flow-node ${actor}`, "data-node-id": node.id});
       if (visits.length) card.append(el("span", {class: "flow-run-mark flow-seq", "aria-label": `首次执行序号 ${visits[0].seq}`}, visits[0].seq));
-      if (visits.some(step => stepFailed(step, edgeIndex))) card.classList.add("flow-returned");
       cards.set(node.id, card);
       return card;
     }
@@ -784,6 +830,10 @@ window.ExecutionFlow = (() => {
         const path = arrows.get(edge.id);
         if (!path) continue;
         const active = mode === "run" && activeEdges.has(edge.id);
+        if (mode === "run" && !active) {
+          path.remove();
+          continue;
+        }
         const semantic = edge.style === "reject" || edge.to === "rejected" ? "refused" :
           ["return", "fallback"].includes(edge.style) ? "returned" : "idle";
         const style = active && semantic === "idle" ? "active" : active || mode === "all" ? semantic : "idle";
@@ -793,7 +843,7 @@ window.ExecutionFlow = (() => {
         else paths.append(path);
       }
       paths.append(...front);
-      legend.querySelector(".idle").parentElement.lastChild.textContent = mode === "run" ? "本次未走到" : edgeLabels.idle;
+      legend.querySelector(".idle").parentElement.hidden = mode === "run";
     }
 
     function refresh() {
@@ -811,11 +861,16 @@ window.ExecutionFlow = (() => {
         card.setAttribute("aria-pressed", selected === key);
         card.classList.toggle("flow-visited", run && visited);
         card.classList.toggle("flow-off", run && !visited);
-        if (!isEnd && seen.has(key)) {
-          const seq = card.querySelector(".flow-seq");
-          const visit = cursor?.node_id === key ? cursor : seen.get(key)[0];
-          seq.textContent = visit.seq;
-          seq.setAttribute("aria-label", `执行序号 ${visit.seq}`);
+        if (!isEnd) {
+          const visit = cursor?.node_id === key ? cursor : seen.get(key)?.[0];
+          const state = stepState(visit, edgeIndex);
+          card.dataset.state = run ? state : "";
+          card.querySelector(".flow-node-status").textContent = nodeStates[state][0];
+          if (visit) {
+            const seq = card.querySelector(".flow-seq");
+            seq.textContent = visit.seq;
+            seq.setAttribute("aria-label", `执行序号 ${visit.seq}`);
+          }
         }
       }
       refreshWires();
@@ -849,7 +904,7 @@ window.ExecutionFlow = (() => {
       full.setAttribute("aria-pressed", String(active));
       document.body.classList.toggle("flow-fullscreen-open", active);
       requestAnimationFrame(() => {
-        if (!userZoomed) fitCanvas(false);
+        if (!userZoomed) fitCanvas();
         else { syncZoomStage(); paintWires(); }
       });
     }
@@ -873,8 +928,8 @@ window.ExecutionFlow = (() => {
     // 容器替换或关闭画布时断开尺寸监听。
     const observer = new ResizeObserver(() => {
       if (activeTab !== "flow") return;
-      if (!userZoomed && scrollBox.clientWidth > 0 && canvas.offsetWidth > scrollBox.clientWidth) {
-        fitCanvas(false);
+      if (!userZoomed && scrollBox.clientWidth > 0) {
+        fitCanvas();
       } else {
         syncZoomStage();
         paintWires();
@@ -889,7 +944,7 @@ window.ExecutionFlow = (() => {
     };
     refresh();
     requestAnimationFrame(() => {
-      if (!userZoomed && scrollBox.clientWidth > 0 && canvas.offsetWidth > scrollBox.clientWidth) fitCanvas(false);
+      if (!userZoomed && scrollBox.clientWidth > 0) fitCanvas();
       else { syncZoomStage(); paintWires(); }
     });
     return shell;
@@ -911,11 +966,13 @@ window.ExecutionFlow = (() => {
         current.definition_version ?? current.version}, api));
     }).catch(error => {
       if (!loading.isConnected || loading.closest("dialog")?.open === false) return;
-      loading.replaceChildren(el("h3", {}, "执行链路图"),
+      loading.replaceChildren(...[
+        el("h3", {}, "执行链路图"),
         el("p", {class: "notice warn"}, `暂时无法读取链路定义。 ${error.message}`),
         el("div", {class: "actions"}, el("button", {type: "button", onclick: () => mount(container, api, data)}, "重试")),
         data?.legacy ? fold("完整清单 / 工具调用 / 最终 SQL 速览",
-          window.TraceInspector.render(data.legacy, {showResults: false})) : null);
+          window.TraceInspector.render(data.legacy, {showResults: false})) : null
+      ].filter(Boolean));
     });
   }
 

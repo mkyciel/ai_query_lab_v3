@@ -19,12 +19,14 @@ if __package__:
     from .catalog.editor import CatalogEditor
     from .eval_isolation import BENCHMARK_MODE_LABELS, blind_summary, export_blind_summary_excel
     from .eval_scoring import BLIND_FAILURE_LABELS, aggregate_eval_report, score_v3_item
+    from .flow_definition import keep_eval_trace_in_result
     from .llm_audit import cancel_chat_requests_on, suppress_audit_disk_logging
     from .project_paths import DEFAULT_AS_OF, EVAL_RUNS_DIR
 else:
     from catalog.editor import CatalogEditor
     from eval_isolation import BENCHMARK_MODE_LABELS, blind_summary, export_blind_summary_excel
     from eval_scoring import BLIND_FAILURE_LABELS, aggregate_eval_report, score_v3_item
+    from flow_definition import keep_eval_trace_in_result
     from llm_audit import cancel_chat_requests_on, suppress_audit_disk_logging
     from project_paths import DEFAULT_AS_OF, EVAL_RUNS_DIR
 
@@ -60,7 +62,8 @@ def _run_scored_attempt(question, runner, *, run, cancel_event=None, **query_opt
     if cancel_event is not None and cancel_event.is_set():
         return None
     cancellation = cancel_chat_requests_on(cancel_event) if cancel_event is not None else nullcontext()
-    with suppress_audit_disk_logging(), cancellation:
+    trace_scope = keep_eval_trace_in_result() if cancel_event is not None else nullcontext()
+    with suppress_audit_disk_logging(), cancellation, trace_scope:
         started = monotonic()
         try:
             result = dict(runner(question["question"], eval_mode=True, **query_options))
@@ -253,6 +256,7 @@ class BlindEvalManager:
         with self._lock:
             if cancel.is_set():
                 return False
+            # 逐题链路摘要和详情随 result 保留，由当前任务的内存持有。
             self._details.append(detail)
             job["completed_attempts"] += 1
             if job["benchmark_mode"] == "multi_turn":

@@ -7,7 +7,8 @@ import math
 import re
 import sqlite3
 from collections import Counter, OrderedDict
-from contextlib import closing
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
@@ -605,6 +606,19 @@ class FlowRecorder:
                                  **self.metadata}}
 
 
+_retain_eval_trace = ContextVar("retain_eval_trace", default=True)
+
+
+@contextmanager
+def keep_eval_trace_in_result():
+    """由本地盲测任务持有详情，跳过共享链路缓存。"""
+    token = _retain_eval_trace.set(False)
+    try:
+        yield
+    finally:
+        _retain_eval_trace.reset(token)
+
+
 class FlowTraceStore:
     """最近 200 次日常记录按原定义留存，评测记录仅保存在当前实例内存。"""
 
@@ -616,8 +630,10 @@ class FlowTraceStore:
     def save(self, recorder, *, eval_mode=False):
         """保存实时记录。磁盘出错时返回内存记录并标记不完整。"""
         trace_id = recorder.trace_id
+        isolated = bool(eval_mode or recorder.eval_mode or recorder.metadata.get("is_blind_or_eval"))
+        if isolated and not _retain_eval_trace.get():
+            return trace_id
         entry = recorder._archive()
-        isolated = bool(eval_mode or recorder.eval_mode or entry["metadata"].get("is_blind_or_eval"))
         entry["metadata"]["is_blind_or_eval"] = isolated
         with self._lock:
             if isolated:

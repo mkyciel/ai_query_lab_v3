@@ -5,6 +5,7 @@ import os
 import shutil
 import socket
 import unittest
+from functools import partial
 from http.client import HTTPResponse
 from io import BytesIO
 from pathlib import Path
@@ -394,14 +395,46 @@ class WebAppTests(unittest.TestCase):
         self.read("/api/v3/blind-eval/export", status=409)
         fixture = {"questions": [{"id": "隐藏题编号", "question": "仅保留在内存的测试题面",
                                    "ground_truth_sql": "SELECT 17", "expected_value": 17}]}
-        output = {"status": "answered", "sql": "SELECT 17", "rows": [[17]],
-                  "verification": {"status": "passed"}}
-        with patch.object(app.blind_eval_runner, "_load_query_runner", return_value=lambda *a, **kw: output):
+        question = fixture["questions"][0]["question"]
+        private_detail = "仅在步骤详情内保留的测试标记"
+        store = app.pipeline.flow.FlowTraceStore(self.directory / "runtime")
+        catalog = CatalogStore(self.catalog, self.editor.connector)
+        runner = partial(app.pipeline.run_query_v3, config={}, catalog=catalog)
+
+        def intake(*args, recorder, **options):
+            path = ("time", "guard", "split", "map", "recheck", "omit", "ambig", "route")
+            for source, target in zip(path, (*path[1:], "compile")):
+                recorder.record_step(source, exit_edge=f"{source}_to_{target}")
+            return {"checklist": {"intent": "data_query"}, "route": "direct_metric",
+                    "route_reason": "测试直算", "llm_calls": 0}
+
+        def data(*args, **options):
+            recorder = args[-1]
+            recorder.record_step("compile", exit_edge="compile_to_exec", raw_output={"note": private_detail})
+            recorder.record_step("exec", exit_edge="exec_to_dcheck")
+            recorder.record_step("dcheck")
+            return {"status": "answered", "sql": "SELECT 17", "rows": [[17]], "columns": ["value"],
+                    "verification": {"passed": True, "level": "passed"}}
+
+        with patch.object(app.blind_eval_runner, "_load_query_runner", return_value=runner), patch.object(
+            app.pipeline.intake_router, "analyze_and_route", side_effect=intake
+        ), patch.object(app.pipeline, "_run_data", side_effect=data), patch.object(
+            app.pipeline.flow, "FLOW_TRACE_STORE", store
+        ), patch.object(app, "FLOW_TRACE_STORE", store):
             start = self.read("/api/v3/blind-eval/start", {"benchmark": fixture, "concurrency": 1})
             self.assertTrue(start["job_id"])
             self.assertEqual(self.wait_for_blind("finished")["completed_attempts"], 1)
-        details = self.read("/api/v3/blind-eval/details")["details"]
-        self.assertEqual(details[0]["question"]["question"], fixture["questions"][0]["question"])
+            detail, = self.read("/api/v3/blind-eval/details")["details"]
+            result = detail["result"]
+            self.assertEqual(detail["question"]["question"], question)
+            self.assertFalse(result["flow_trace"]["incomplete"])
+            steps = result["flow_trace"]["steps"]
+            self.assertEqual(result["flow_step_details"]["1"]["raw_input"]["question"], question)
+            compile_step = next(step for step in steps if step["node_id"] == "compile")
+            seq = str(compile_step["seq"])
+            self.assertEqual(result["flow_step_details"][seq]["raw_output"], {"note": private_detail})
+            self.read(f"/api/v3/flow-traces/{result['trace_id']}/steps/{seq}", status=404)
+            self.assertFalse(store.path.exists())
         code, headers, body = self.request("/api/v3/blind-eval/export")
         self.assertEqual(code, 200)
         self.assertIn("attachment", headers["Content-Disposition"])
@@ -409,8 +442,9 @@ class WebAppTests(unittest.TestCase):
         self.addCleanup(book.close)
         self.assertEqual(book.active.title, "盲测评测汇总")
         exported = self.read("/api/v3/blind-eval/export?format=json")
-        self.assertNotIn("SELECT", json.dumps(exported))
-        self.assertNotIn("隐藏题编号", json.dumps(exported, ensure_ascii=False))
+        for text in (json.dumps(exported, ensure_ascii=False), str(list(book.active.values))):
+            for marker in ("SELECT 17", "隐藏题编号", question, private_detail, "flow_step_details", "flow_trace"):
+                self.assertNotIn(marker, text)
         self.assertEqual(list(self.runs.iterdir()), [])
         self.assertEqual(list(self.logs.iterdir()), [])
         self.assertEqual(self.read("/api/v3/blind-eval/clear", {})["status"], "idle")

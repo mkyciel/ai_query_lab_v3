@@ -574,4 +574,7 @@ def run_query_v3(
     turn_id = turn["turn_id"] if resumed else updated["turns"][-1]["turn_id"]
     response.update(session_id=updated["session_id"], turn_id=turn_id)
     flow.FLOW_TRACE_STORE.save(recorder, eval_mode=eval_mode)
-    return {**response, "trace_id": recorder.trace_id, "flow_trace": recorder.flow_trace}
+    response.update(trace_id=recorder.trace_id, flow_trace=recorder.flow_trace)
+    if eval_mode:
+        response["flow_step_details"] = recorder.step_details
+    return response

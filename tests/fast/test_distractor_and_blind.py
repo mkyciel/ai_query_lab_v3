@@ -119,6 +119,8 @@ class BlindEvalTests(unittest.TestCase):
             return {
                 "status": "answered", "sql": PRIVATE_SQL, "rows": [[1729]],
                 "verification": {"status": "passed"}, "trace_steps": [{"detail": PRIVATE_TRACE}],
+                "flow_trace": {"steps": [{"seq": 1, "node_id": "ask", "detail_ref": "1"}]},
+                "flow_step_details": {"1": {"raw_input": PRIVATE_TRACE}},
             }
 
         model_response = {"model": "mock", "tool_calls": [], "usage": {"total_tokens": 9}}
@@ -141,6 +143,7 @@ class BlindEvalTests(unittest.TestCase):
             details = manager.get_details()
             self.assertEqual(details[0]["question"]["question"], PRIVATE_QUESTION)
             self.assertEqual(details[0]["result"]["trace_steps"][0]["detail"], PRIVATE_TRACE)
+            self.assertEqual(details[0]["result"]["flow_step_details"]["1"]["raw_input"], PRIVATE_TRACE)
             details.clear()
             self.assertEqual(len(manager.get_details()), 3)
 
@@ -154,7 +157,8 @@ class BlindEvalTests(unittest.TestCase):
             self.assertIn("数值正确率", [row[1] for row in cells])
             archive = manager.export_proctor_archive()
             for text in (raw_json, json.dumps(cells, ensure_ascii=False), archive.decode("utf-8")):
-                for private in (PRIVATE_QUESTION, PRIVATE_SQL, PRIVATE_TRACE, "records", "mock_private"):
+                for private in (PRIVATE_QUESTION, PRIVATE_SQL, PRIVATE_TRACE, "records", "mock_private",
+                                "flow_trace", "flow_step_details"):
                     self.assertNotIn(private, text)
 
             with patch("blind_eval_runner.MAX_ARCHIVE_BYTES", len(archive) - 1):

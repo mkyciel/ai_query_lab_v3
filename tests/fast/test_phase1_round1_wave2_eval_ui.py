@@ -55,11 +55,14 @@ def _decoys(fields=None):
 class PublicReportTests(unittest.TestCase):
     def test_public_attempt_details_markdown_and_blind_gate(self):
         q = _question()
+        step = {"seq": 1, "node_id": "ask", "input_summary": "示例提问", "detail_ref": "1"}
         result = {
             "status": "unverified_fallback", "route": "tool_loop", "route_reason": "需要补充核对",
             "sql": q["ground_truth_sql"], "rows": [[1]], "checklist": {"metrics": []},
             "unverified_reason": "核对未通过", "query_conditions_summary": "本次查询条件：时间不限",
             "chosen_caliber_notice": "已采用指定口径。",
+            "flow_trace": {"trace_id": "public-trace", "steps": [{**step, "details": {"raw_input": object()}}]},
+            "flow_step_details": {"1": {"raw_input": object()}},
             "verification": {
                 "level": "failed", "passed": False, "is_fallback": True, "notes": ["附带说明"],
                 "extra": object(), "issues": [
@@ -78,6 +81,8 @@ class PublicReportTests(unittest.TestCase):
         ):
             report = run_phase1_eval.run_phase1_eval(runs=1, query_runner=lambda *args, **kw: result)
         row = json.loads(json.dumps(report, ensure_ascii=False))["records"][0]
+        self.assertEqual(row["flow_trace"], {"trace_id": "public-trace", "steps": [step]})
+        self.assertNotIn("flow_step_details", row)
         for key in ("sql", "checklist", "route_reason", "unverified_reason",
                     "query_conditions_summary", "chosen_caliber_notice"):
             self.assertEqual(row[key], result[key])

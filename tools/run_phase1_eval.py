@@ -340,6 +340,7 @@ def run_phase1_eval(*, scope="phase1", include_non_sql=True, runs=3, concurrency
 
             for detail in executor.map(attempt, questions):
                 result = detail["result"]
+                result.pop("flow_step_details", None)
                 question = detail["question"]
                 loss, review = _condition_diagnostic(question, result, detail["score"])
                 trace = result.get("flow_trace") or {}
@@ -353,6 +354,9 @@ def run_phase1_eval(*, scope="phase1", include_non_sql=True, runs=3, concurrency
                 }
                 records.append({
                     **detail["score"], "run": run, "flow_summary": flow_summary, "is_sql": bool(question.get("ground_truth_sql")),
+                    **({"flow_trace": {**trace, "steps": [
+                        {key: value for key, value in step.items() if key != "details"} for step in steps
+                    ]}} if trace else {}),
                     **{key: result.get(key) for key in _RESULT_DETAILS}, **_tool_counts(result),
                     "verification": _verification_details(result.get("verification")),
                     "route": result.get("route"), "condition_loss": loss, "condition_review": review,
