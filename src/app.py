@@ -6,7 +6,6 @@ import argparse
 import json
 import logging
 import math
-import os
 import re
 import socket
 import sqlite3
@@ -82,7 +81,10 @@ STRATEGIES = {
     "security-rules": "security_rules", "intent-examples": "intent_examples",
     "attribution-guidance": "attribution_guidance", "domains-and-period": "domains_and_period",
 }
-MODEL_FIELDS = {"provider", "base_url", "model", "api_key", "timeout_seconds", "thinking_mode"}
+MODEL_FIELDS = {
+    "profile_id", "provider", "base_url", "model", "api_key", "api_key_env", "timeout_seconds",
+    "thinking_mode", "embedding_model", "embedding_base_url", "embedding_api_key", "embedding_api_key_env",
+}
 # 早期公开报告没有来源字段。只识别仓库登记的五份对比报告。
 STAGE0_FILES = {
     "stage0_v2_baseline_20q.json": "v2_frozen_baseline",
@@ -355,7 +357,6 @@ class Workbench:
         self.runs_dir = Path(runs_dir)
         self.blind = blind_eval_runner.BlindEvalManager(runs_dir=runs_dir)
         self.distractor_e2e = distractor_eval.DistractorE2EManager()
-        self.config_lock = Lock()
         self.quick_regression = QuickRegression()
         self.audit_details = deque(maxlen=100)
         self.audit_lock = Lock()
@@ -513,6 +514,8 @@ class Workbench:
             return {"verified_qa": self.verified_qa.list_verified_qa(review_status=status)}
         if path == "/api/model-status":
             return model_config.config_status()
+        if path == "/api/model-ollama-models":
+            return model_config.discover_ollama_models(param("base_url", "http://127.0.0.1:11434"))
         if path == "/api/model-presets":
             return model_config.MODEL_PROVIDER_PRESETS
         if path == "/api/v3/examples":
@@ -611,15 +614,11 @@ class Workbench:
             payload = {key: value for key, value in payload.items() if key in MODEL_FIELDS}
             if path.endswith("/test"):
                 return model_config.test_model_connection(payload)
-            with self.config_lock:
-                status = model_config.save_model_config(payload)
-                secret = payload.get("api_key")
-                env_key = status["api_key_env"]
-                # 启动时注入的环境变量优先于配置文件。显式换密钥后同步本进程的值。
-                if isinstance(secret, str) and secret.strip() and secret.strip() != model_config.mask_api_key(True):
-                    if env_key in os.environ:
-                        os.environ[env_key] = secret.strip()
-                return status
+            return model_config.save_model_config(payload)
+        if path == "/api/model-profiles":
+            return model_config.save_model_profile(payload)
+        if path == "/api/model-profiles/switch":
+            return model_config.switch_model_profile(payload.get("profile_id"))
         if path == "/api/v3/query":
             question = payload.get("question")
             session_id = payload.get("session_id")
@@ -768,6 +767,8 @@ class Workbench:
         raise RequestError("接口不存在", 404)
 
     def delete(self, path):
+        if match := re.fullmatch(r"/api/model-profiles/([^/]+)", path):
+            return model_config.delete_model_profile(match[1])
         if path == "/api/v3/sessions":
             return {"deleted": self.sessions.clear_all_sessions()}
         if match := re.fullmatch(r"/api/v3/sessions/([^/]*)", path):
@@ -886,7 +887,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         except ValueError as error:
             message = str(error)
             if message.startswith(("找不到可恢复的目录版本", "未找到指定的盲测任务", "未找到该会话",
-                                   "未找到指定的端到端干扰测试", "目录中没有登记")):
+                                   "未找到指定的端到端干扰测试", "未找到指定的模型配置方案", "目录中没有登记")):
                 status = 404
             elif "冲突" in message or "被复合指标" in message or "已有默认指标" in message:
                 status = 409

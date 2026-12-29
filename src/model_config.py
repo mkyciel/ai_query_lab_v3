@@ -5,6 +5,8 @@ import math
 import os
 import re
 import tempfile
+from contextlib import closing
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from pathlib import Path
 from threading import RLock
 from urllib.parse import urlsplit
@@ -45,6 +47,12 @@ MODEL_PROVIDER_PRESETS = {
         "model": "gpt-4o-mini",
         "api_key_env": "OPENAI_API_KEY",
     },
+    "ollama": {
+        "base_url": "http://127.0.0.1:11434/v1",
+        "model": "qwen3.5-4b:latest",
+        "api_key_env": "",
+        "note": "本机 Ollama 服务（无需 API 密钥；关闭思考模式时自动下发 reasoning_effort=none）。",
+    },
     "custom": {"base_url": "", "model": "", "api_key_env": "AI_QUERY_LAB_API_KEY"},
 }
 
@@ -57,6 +65,8 @@ _DEFAULT_FIELDS = {
 }
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z_0-9]*\Z")
 _ENV_LINE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z_0-9]*)\s*=\s*(.*)$")
+_PROFILE_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _CONFIG_LOCK = RLock()
 
 
@@ -79,6 +89,22 @@ def _base_origin(value: str) -> tuple:
     return parts.scheme, parts.hostname, parts.port or default_port
 
 
+def is_api_key_optional(provider: str, base_url: str) -> bool:
+    if provider == "ollama":
+        return True
+    try:
+        return isinstance(base_url, str) and urlsplit(base_url).hostname in _LOOPBACK_HOSTS
+    except ValueError:
+        return False
+
+
+def is_ollama_endpoint(provider: str, base_url: str) -> bool:
+    if provider == "ollama":
+        return True
+    _, host, port = _base_origin(base_url)
+    return host in _LOOPBACK_HOSTS and port == 11434
+
+
 def _normalize_config(payload: dict, current: dict | None = None) -> dict:
     if not isinstance(payload, dict):
         raise ValueError("模型配置必须是一个 JSON 对象")
@@ -90,7 +116,7 @@ def _normalize_config(payload: dict, current: dict | None = None) -> dict:
     config = {"provider": provider, **_DEFAULT_FIELDS}
     config.update({key: preset[key] for key in ("base_url", "model", "api_key_env")})
     if provider == current.get("provider"):
-        config.update(current)
+        config.update({key: current[key] for key in config if key in current})
     config.update({key: payload[key] for key in config if key in payload})
     for key, value in config.items():
         if key == "timeout_seconds":
@@ -118,14 +144,64 @@ def _normalize_config(payload: dict, current: dict | None = None) -> dict:
     return config
 
 
-def load_config() -> dict:
+def _read_config_file() -> dict:
     try:
         payload = json.loads(MODEL_CONFIG_PATH.read_text(encoding="utf-8"))
     except FileNotFoundError:
         payload = {}
     except (OSError, ValueError):
         raise ValueError("无法读取模型配置，请检查配置文件是否为有效 JSON") from None
-    return _normalize_config(payload)
+    if not isinstance(payload, dict):
+        raise ValueError("模型配置必须是一个 JSON 对象")
+    return payload
+
+
+def load_config() -> dict:
+    with _CONFIG_LOCK:
+        return _normalize_config(_read_config_file())
+
+
+def _validate_profile_id(profile_id: str) -> str:
+    if not isinstance(profile_id, str) or not _PROFILE_ID.fullmatch(profile_id):
+        raise ValueError("模型方案编号须为 1 至 64 位英文字母、数字、下划线或连字符")
+    return profile_id
+
+
+def _profile_name(name, config: dict) -> str:
+    if not isinstance(name, str):
+        raise ValueError("模型方案名称必须是文本")
+    provider = {
+        "deepseek": "DeepSeek", "dashscope": "阿里云百炼", "zhipu": "智谱", "moonshot": "月之暗面",
+        "openai": "OpenAI", "ollama": "Ollama", "custom": "自定义",
+    }[config["provider"]]
+    return name.strip() or f'{provider} · {config["model"] or "未命名模型"}'
+
+
+def _load_profiles() -> tuple[str, dict[str, dict]]:
+    payload = _read_config_file()
+    if "profiles" not in payload:
+        config = _normalize_config(payload)
+        return "default", {"default": {"id": "default", "name": _profile_name("", config), **config}}
+
+    profiles = {}
+    entries = payload["profiles"]
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("模型配置文件至少需要一个模型方案")
+    for entry in entries:
+        config = _normalize_config(entry)
+        profile_id = _validate_profile_id(entry.get("id"))
+        if profile_id in profiles:
+            raise ValueError("模型配置文件中的方案编号不能重复")
+        profiles[profile_id] = {"id": profile_id, "name": _profile_name(entry.get("name", ""), config), **config}
+    active_id = payload.get("active_profile_id")
+    return (active_id if isinstance(active_id, str) and active_id in profiles else next(iter(profiles))), profiles
+
+
+def _find_profile(profiles: dict[str, dict], profile_id: str) -> dict:
+    profile = profiles.get(profile_id) if isinstance(profile_id, str) else None
+    if profile is None:
+        raise ValueError("未找到指定的模型配置方案")
+    return profile
 
 
 def _dotenv_value(raw: str) -> str:
@@ -165,18 +241,35 @@ def mask_api_key(secret) -> str:
     return "********" if secret else ""
 
 
-def config_status() -> dict:
-    config = load_config()
+def _config_status(config: dict) -> dict:
     api_key = read_api_key_env(config["api_key_env"])
     embedding_key = read_api_key_env(config["embedding_api_key_env"])
+    optional = is_api_key_optional(config["provider"], config["base_url"])
     return {
         **config,
-        "configured": bool(config["base_url"] and config["model"] and api_key),
+        "configured": bool(config["base_url"] and config["model"] and (optional or api_key)),
+        "api_key_optional": optional,
         "api_key_present": bool(api_key),
         "api_key_masked": mask_api_key(api_key),
         "embedding_api_key_present": bool(embedding_key),
         "embedding_api_key_masked": mask_api_key(embedding_key),
     }
+
+
+def config_status() -> dict:
+    with _CONFIG_LOCK:
+        active_id, profiles = _load_profiles()
+        statuses = [
+            {**_config_status(profile), "active": profile_id == active_id}
+            for profile_id, profile in profiles.items()
+        ]
+        active = next(profile for profile in statuses if profile["active"])
+        return {
+            **{key: value for key, value in active.items() if key not in {"id", "name", "active"}},
+            "active_profile_id": active_id,
+            "active_profile_name": active["name"],
+            "profiles": statuses,
+        }
 
 
 def _atomic_write(path: Path, text: str):
@@ -195,13 +288,8 @@ def _atomic_write(path: Path, text: str):
 def _secret_overrides(payload: dict, config: dict) -> dict[str, str]:
     overrides = {}
     for field in ("api_key", "embedding_api_key"):
-        value = payload.get(field)
-        if value is None:
-            continue
-        if not isinstance(value, str) or any(ord(character) < 32 for character in value):
-            raise ValueError("API 密钥必须是单行文本")
-        value = value.strip()
-        if not value or value == mask_api_key(True):
+        value = _provided_key(payload.get(field))
+        if not value:
             continue
         name = config[field + "_env"]
         if not name:
@@ -212,54 +300,200 @@ def _secret_overrides(payload: dict, config: dict) -> dict[str, str]:
     return overrides
 
 
-def save_model_config(payload) -> dict:
-    with _CONFIG_LOCK:
-        current = load_config()
-        config = _normalize_config(payload, current)
-        if not config["base_url"] or not config["model"]:
-            raise ValueError("请填写模型名称和接口地址")
-        overrides = _secret_overrides(payload, config)
-        key_env = config["api_key_env"]
-        origin = _base_origin(config["base_url"])
-        preset = MODEL_PROVIDER_PRESETS[config["provider"]]
-        known_origin = (preset["base_url"] and key_env == preset["api_key_env"]
-                        and origin == _base_origin(preset["base_url"]))
-        if (origin != _base_origin(current["base_url"]) and not known_origin
-                and key_env == current["api_key_env"]
-                and key_env not in _secret_overrides({"api_key": payload.get("api_key")}, config)
-                and read_api_key_env(key_env)):
-            raise ValueError("更改模型接口地址时，请填写对应的新 API Key 或改用该地址专用的密钥环境变量。")
-        serialized = json.dumps(config, ensure_ascii=False, indent=2) + "\n"
-        if any(
-            secret == value or (len(secret) >= 8 and secret in value)
-            for secret in overrides.values() for value in config.values() if isinstance(value, str)
-        ):
-            raise ValueError("模型配置字段不能包含 API 密钥")
-        try:
-            if overrides:
-                try:
-                    old_dotenv = DOTENV_PATH.read_text(encoding="utf-8")
-                except FileNotFoundError:
-                    old_dotenv = None
-                lines = []
-                for line in (old_dotenv or "").splitlines():
-                    match = _ENV_LINE.fullmatch(line)
-                    if not match or match[1] not in overrides:
-                        lines.append(line)
-                lines.extend(f"{name}={json.dumps(value, ensure_ascii=False)}" for name, value in overrides.items())
-                _atomic_write(DOTENV_PATH, "\n".join(lines) + "\n")
+def _provided_key(value) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str) or any(ord(character) < 32 for character in value):
+        raise ValueError("API 密钥必须是单行文本")
+    value = value.strip()
+    return "" if value == mask_api_key(True) else value
+
+
+def _write_profiles(active_id: str, profiles: dict[str, dict], overrides: dict[str, str] | None = None) -> dict:
+    config = {
+        **_normalize_config(profiles[active_id]),
+        "active_profile_id": active_id,
+        "profiles": list(profiles.values()),
+    }
+    serialized = json.dumps(config, ensure_ascii=False, indent=2) + "\n"
+    try:
+        if overrides:
             try:
-                _atomic_write(MODEL_CONFIG_PATH, serialized)
-            except (OSError, UnicodeError):
-                if overrides:
-                    if old_dotenv is None:
-                        DOTENV_PATH.unlink(missing_ok=True)
-                    else:
-                        _atomic_write(DOTENV_PATH, old_dotenv)
-                raise
+                old_dotenv = DOTENV_PATH.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                old_dotenv = None
+            lines = []
+            for line in (old_dotenv or "").splitlines():
+                match = _ENV_LINE.fullmatch(line)
+                if not match or match[1] not in overrides:
+                    lines.append(line)
+            lines.extend(f"{name}={json.dumps(value, ensure_ascii=False)}" for name, value in overrides.items())
+            _atomic_write(DOTENV_PATH, "\n".join(lines) + "\n")
+        try:
+            _atomic_write(MODEL_CONFIG_PATH, serialized)
         except (OSError, UnicodeError):
-            raise ValueError("无法保存模型配置，请检查本地目录权限") from None
-        return config_status()
+            if overrides:
+                if old_dotenv is None:
+                    DOTENV_PATH.unlink(missing_ok=True)
+                else:
+                    _atomic_write(DOTENV_PATH, old_dotenv)
+            raise
+    except (OSError, UnicodeError):
+        raise ValueError("无法保存模型配置，请检查本地目录权限") from None
+    # 启动时注入的环境变量优先于 .env，保存成功后同步本进程的值。
+    for name, value in (overrides or {}).items():
+        if name in os.environ:
+            os.environ[name] = value
+    return config_status()
+
+
+def _credential_origins(config: dict):
+    for prefix in ("", "embedding_"):
+        name, url = config[prefix + "api_key_env"], config[prefix + "base_url"]
+        if name and url:
+            yield name, _base_origin(url)
+
+
+def _key_used_at_other_origin(name: str, origin: tuple, profiles) -> bool:
+    return bool(name) and any(
+        name == other_name and origin != other_origin
+        for profile in profiles for other_name, other_origin in _credential_origins(profile)
+    )
+
+
+def _validate_profile_credentials(config: dict, current: dict | None, other_profiles: list[dict], payload: dict):
+    if any(_key_used_at_other_origin(name, origin, other_profiles) for name, origin in _credential_origins(config)):
+        raise ValueError("不同接口来源的模型方案，请使用各自专用的密钥环境变量。")
+    key_env = config["api_key_env"]
+    origin = _base_origin(config["base_url"])
+    preset = MODEL_PROVIDER_PRESETS[config["provider"]]
+    known_origin = key_env == preset["api_key_env"] and origin == _base_origin(preset["base_url"])
+    prior = preset if current is None or config["provider"] != current["provider"] else current
+    if current is not None and key_env == current["api_key_env"]:
+        prior = current
+    if (origin != _base_origin(prior["base_url"]) and not known_origin and key_env == prior["api_key_env"]
+            and not _provided_key(payload.get("api_key")) and read_api_key_env(key_env)):
+        raise ValueError("更改模型接口地址时，请填写对应的新 API Key 或改用该地址专用的密钥环境变量。")
+
+
+def _unique_profile_id(config: dict, profiles: dict[str, dict]) -> str:
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "-", f'{config["provider"]}-{config["model"]}').rstrip("-")
+    profile_id = slug[:64]
+    index = 2
+    while profile_id in profiles:
+        suffix = f"-{index}"
+        profile_id = slug[:64 - len(suffix)] + suffix
+        index += 1
+    return profile_id
+
+
+def _save_profile(payload: dict, active_id: str, profiles: dict[str, dict], profile_id: str | None, activate: bool) -> dict:
+    current = profiles.get(profile_id)
+    config = _normalize_config(payload, current)
+    if not config["base_url"] or not config["model"]:
+        raise ValueError("请填写模型名称和接口地址")
+    if (is_api_key_optional(config["provider"], config["base_url"]) and "api_key_env" not in payload
+            and not _provided_key(payload.get("api_key"))
+            and (current is None or _base_origin(config["base_url"]) != _base_origin(current["base_url"]))):
+        # 本机免密钥方案无需沿用其他接口的默认密钥变量。
+        config["api_key_env"] = ""
+    if profile_id is None:
+        profile_id = _unique_profile_id(config, profiles)
+    overrides = _secret_overrides(payload, config)
+    others = [profile for key, profile in profiles.items() if key != profile_id]
+    _validate_profile_credentials(config, current, others, payload)
+    name = current["name"] if current else ""
+    if current is not None and name == _profile_name("", current):
+        name = ""
+    name = _profile_name(payload.get("name", name), config)
+    profile = {"id": profile_id, "name": name, **config}
+    secrets = set(overrides.values())
+    for entry in [profile, *profiles.values()]:
+        secrets.update(read_api_key_env(entry[field]) for field in ("api_key_env", "embedding_api_key_env"))
+    if any(
+        secret and (secret == value or (len(secret) >= 8 and secret in value))
+        for secret in secrets for entry in [profile, *others]
+        for value in entry.values() if isinstance(value, str)
+    ):
+        raise ValueError("模型配置字段不能包含 API 密钥")
+    profiles[profile_id] = profile
+    return _write_profiles(profile_id if activate else active_id, profiles, overrides)
+
+
+def save_model_profile(payload: dict) -> dict:
+    if not isinstance(payload, dict):
+        raise ValueError("模型配置必须是一个 JSON 对象")
+    profile_id = _validate_profile_id(payload["id"]) if "id" in payload else None
+    activate = payload.get("activate", True)
+    if not isinstance(activate, bool):
+        raise ValueError("是否激活模型方案必须是布尔值")
+    with _CONFIG_LOCK:
+        active_id, profiles = _load_profiles()
+        return _save_profile(payload, active_id, profiles, profile_id, activate)
+
+
+def save_model_config(payload: dict) -> dict:
+    if not isinstance(payload, dict):
+        raise ValueError("模型配置必须是一个 JSON 对象")
+    with _CONFIG_LOCK:
+        active_id, profiles = _load_profiles()
+        profile_id = payload.get("profile_id", active_id)
+        _find_profile(profiles, profile_id)
+        return _save_profile(payload, active_id, profiles, profile_id, False)
+
+
+def switch_model_profile(profile_id: str) -> dict:
+    with _CONFIG_LOCK:
+        _, profiles = _load_profiles()
+        _find_profile(profiles, profile_id)
+        return _write_profiles(profile_id, profiles)
+
+
+def delete_model_profile(profile_id: str) -> dict:
+    with _CONFIG_LOCK:
+        active_id, profiles = _load_profiles()
+        _find_profile(profiles, profile_id)
+        if len(profiles) == 1:
+            raise ValueError("至少保留一个模型配置方案")
+        del profiles[profile_id]
+        if profile_id == active_id:
+            active_id = next(iter(profiles))
+        return _write_profiles(active_id, profiles)
+
+
+def discover_ollama_models(base_url: str = "http://127.0.0.1:11434") -> dict:
+    result = {"ok": False, "base_url": "", "models": []}
+    try:
+        if not isinstance(base_url, str):
+            raise ValueError
+        parts = urlsplit(_base_url(base_url))
+        if parts.hostname not in _LOOPBACK_HOSTS:
+            raise ValueError
+    except (TypeError, ValueError):
+        return {**result, "message": "Ollama 模型发现仅支持有效的本机回环地址"}
+
+    host = f"[{parts.hostname}]" if parts.hostname == "::1" else parts.hostname
+    authority = host if parts.port is None else f"{host}:{parts.port}"
+    result["base_url"] = f"{parts.scheme}://{authority}/v1"
+    connection = HTTPSConnection if parts.scheme == "https" else HTTPConnection
+    try:
+        # 直接请求本机服务，避免使用系统代理或跟随服务端重定向。
+        with closing(connection(parts.hostname, parts.port, timeout=2)) as client:
+            client.request("GET", "/api/tags")
+            with client.getresponse() as response:
+                if response.status != 200:
+                    return {**result, "message": "Ollama 服务未能返回模型列表，请检查本机服务地址"}
+                payload = json.loads(response.read())
+        models = payload.get("models") if isinstance(payload, dict) else None
+        if not isinstance(models, list):
+            raise ValueError
+    except (OSError, HTTPException, ValueError, RecursionError):
+        return {**result, "message": "无法获取 Ollama 模型列表，请确认本机 Ollama 服务正在运行"}
+    return {
+        **result, "ok": True,
+        "models": [item["name"] for item in models if isinstance(item, dict) and isinstance(item.get("name"), str)],
+        "message": "已获取 Ollama 模型列表",
+    }
 
 
 def test_model_connection(payload=None) -> dict:
@@ -270,17 +504,30 @@ def test_model_connection(payload=None) -> dict:
 
     try:
         payload = {} if payload is None else payload
-        saved = load_config()
-        config = _normalize_config(payload, saved)
-        key = _secret_overrides({"api_key": payload.get("api_key")}, config).get(config["api_key_env"])
-        if not key and _base_origin(config["base_url"]) != _base_origin(saved["base_url"]):
-            return {"ok": False, "message": "更改模型接口地址测试连通性时，请填写对应的新 API Key，系统不会将已保存的密钥发送到其他地址。"}
-        if key:
-            config["api_key"] = key
+        if not isinstance(payload, dict):
+            raise ValueError("模型配置必须是一个 JSON 对象")
+        with _CONFIG_LOCK:
+            active_id, profiles = _load_profiles()
+            profile_id = payload.get("profile_id", active_id)
+            saved = _find_profile(profiles, profile_id)
+            config = _normalize_config(payload, saved)
+            key = _provided_key(payload.get("api_key"))
+            origin = _base_origin(config["base_url"])
+            if not key and (origin != _base_origin(saved["base_url"]) or _key_used_at_other_origin(
+                config["api_key_env"], origin, profiles.values(),
+            )):
+                if not is_api_key_optional(config["provider"], config["base_url"]):
+                    return {"ok": False, "message": "更改模型接口地址测试连通性时，请填写对应的新 API Key，系统不会将已保存的密钥发送到其他地址。"}
+                config["api_key_env"] = ""
+            key = key or read_api_key_env(config["api_key_env"])
+            if key:
+                config["api_key"] = key
+            else:
+                config["api_key_env"] = ""
         request_chat_completion(
             [{"role": "user", "content": "请回复“连接成功”。"}],
             config=config,
-            max_tokens=16,
+            max_tokens=32,
         )
     except (RuntimeError, ValueError, OSError):
         return {"ok": False, "message": "模型连通测试失败，请检查接口地址、模型、密钥或网络"}

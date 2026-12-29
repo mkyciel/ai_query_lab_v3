@@ -244,7 +244,7 @@ class TestModelConfiguration(unittest.TestCase):
         self.assertEqual(config["model"], "deepseek-flash")
         self.assertEqual(config["thinking_mode"], "disabled")
         self.assertEqual(set(model_config.MODEL_PROVIDER_PRESETS), {
-            "deepseek", "dashscope", "zhipu", "moonshot", "openai", "custom",
+            "deepseek", "dashscope", "zhipu", "moonshot", "openai", "ollama", "custom",
         })
         self.dotenv.write_text("# 保留备注\nOTHER='原有配置'\n", encoding="utf-8")
         key, embedding_key = "test-secret-1234", "embedding-secret-9876"

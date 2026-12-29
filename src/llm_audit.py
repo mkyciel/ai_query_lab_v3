@@ -14,10 +14,10 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 if __package__:
-    from .model_config import _normalize_config, load_config, read_api_key_env
+    from .model_config import _normalize_config, is_api_key_optional, is_ollama_endpoint, load_config, read_api_key_env
     from .project_paths import LLM_LOGS_DIR
 else:
-    from model_config import _normalize_config, load_config, read_api_key_env
+    from model_config import _normalize_config, is_api_key_optional, is_ollama_endpoint, load_config, read_api_key_env
     from project_paths import LLM_LOGS_DIR
 
 
@@ -158,11 +158,15 @@ def _read_response(request, timeout, events):
         return data
 
 
-def _thinking_unsupported(detail: str) -> bool:
-    return "thinking" in detail and any(hint in detail for hint in (
+def _parameter_unsupported(detail: str, parameter: str) -> bool:
+    return parameter in detail and any(hint in detail for hint in (
         "not support", "unsupported", "unknown", "unrecognized", "not allowed",
         "unexpected", "extra inputs", "extra_forbidden", "not permitted", "不支持", "未知",
     ))
+
+
+def _thinking_unsupported(detail: str) -> bool:
+    return _parameter_unsupported(detail, "thinking")
 
 
 def _parse_completion(response: bytes, model: str) -> dict:
@@ -210,7 +214,9 @@ def request_chat_completion(
     key = supplied.get("api_key") or read_api_key_env(settings["api_key_env"])
     if not base_url or not model:
         raise _ChatCompletionError("请先配置模型名称和接口地址")
-    if not isinstance(key, str) or not key or not key.isascii() or any(ord(character) < 33 or ord(character) == 127 for character in key):
+    if (not isinstance(key, str) or not key.isascii()
+            or any(ord(character) < 33 or ord(character) == 127 for character in key)
+            or (not key and not is_api_key_optional(settings["provider"], base_url))):
         raise _ChatCompletionError("请先配置有效的模型 API 密钥")
     endpoint = base_url if base_url.endswith("/chat/completions") else base_url + "/chat/completions"
     mode = settings["thinking_mode"] if thinking_mode is None else thinking_mode
@@ -221,7 +227,10 @@ def request_chat_completion(
     ):
         if value is not None:
             body[name] = value
-    if mode in {"enabled", "disabled"}:
+    if is_ollama_endpoint(settings["provider"], base_url):
+        if mode == "disabled":
+            body["reasoning_effort"] = "none"
+    elif mode in {"enabled", "disabled"}:
         body["thinking"] = {"type": mode}
 
     retries = 0
@@ -232,7 +241,8 @@ def request_chat_completion(
         except (TypeError, ValueError):
             raise _ChatCompletionError("无法将模型请求编码为 JSON") from None
         request = Request(endpoint, data=data, headers={"Content-Type": "application/json"}, method="POST")
-        request.add_unredirected_header("Authorization", f"Bearer {key}")
+        if key:
+            request.add_unredirected_header("Authorization", f"Bearer {key}")
         try:
             response = _read_response(request, settings["timeout_seconds"], events)
             _raise_if_cancelled(events)
@@ -249,6 +259,9 @@ def request_chat_completion(
             _raise_if_cancelled(events)
             if "thinking" in body and _thinking_unsupported(detail):
                 del body["thinking"]
+                continue
+            if "reasoning_effort" in body and _parameter_unsupported(detail, "reasoning_effort"):
+                del body["reasoning_effort"]
                 continue
             if retries >= 2 or not (status == 429 or 500 <= status < 600):
                 raise _ChatCompletionError(f"模型接口请求失败（HTTP {status}）") from None
