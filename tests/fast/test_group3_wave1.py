@@ -7,9 +7,10 @@ from unittest.mock import Mock, patch
 from catalog.store import CatalogStore
 from db_connector import SQLiteConnector
 from engine.fallback import run_fallback
-from engine.tool_loop import run_tool_loop
+from engine.tool_loop import _initial_messages, run_tool_loop
 from intake_router import (
-    _candidate_digest, _intake_messages, _time_events, analyze_and_route, check_checklist_omissions, dump_json,
+    _candidate_digest, _intake_messages, _map_metrics, _time_events, analyze_and_route, check_checklist_omissions,
+    dump_json,
 )
 from pipeline import run_query_v3
 from time_resolver import extract_time_coverage
@@ -109,12 +110,66 @@ class Group3Wave1Tests(unittest.TestCase):
             {"raw_text": "外部记录统计", "metric_id": "risk_m1_amt_rate"},
         ])
         self.assertEqual(result["route"], "tool_loop")
-        self.assertEqual(result["checklist"]["metrics"][0]["match"], "inferred")
+        checklist = result["checklist"]
+        card = self.catalog.get_metric("risk_m1_amt_rate")
+        self.assertEqual(checklist["metrics"][0]["metric_id"], card["metric_id"])
+        self.assertEqual(checklist["metrics"][0]["match"], "inferred")
+        self.assertEqual(checklist["chosen_caliber_notes"], [f"清单推测可能对应目录指标「{card['name']}」，仅供参考。"])
         self.assertIsNone(result["clarification"])
         empty = self.route("请查询数据", intent="clarify_needed",
                            ambiguities=[{"ambiguity_type": "dimension_ambiguous", "candidates": []}])
         self.assertEqual(empty["route"], "tool_loop")
         self.assertIsNone(empty["clarification"])
+
+    def test_selected_metric_note_keeps_existing_wording_for_exact_and_alias(self):
+        card = self.catalog.get_metric("user_reg_cnt")
+        other = self.catalog.get_metric("loan_suc_order_cnt")
+        metrics = [card, other]
+        by_id = {metric["metric_id"]: metric for metric in metrics}
+        for raw, match in ((card["name"], "exact"), (card["aliases"][0], "alias")):
+            with self.subTest(match=match):
+                checklist = {"metrics": [{"raw_text": raw, "metric_id": card["metric_id"]}], "ambiguities": []}
+                # 模拟候选检索返回其他指标，覆盖仍需记录所选指标的分支。
+                with patch("intake_router._literal_metrics", return_value=[other]):
+                    _map_metrics(checklist, raw + "是多少？", metrics, by_id, self.catalog)
+                self.assertEqual(checklist["metrics"][0]["match"], match)
+                self.assertEqual(checklist["chosen_caliber_notes"], [f"清单保留所选目录指标「{card['name']}」。"])
+
+    def test_unstated_scope_clears_both_metric_note_wordings(self):
+        card = self.catalog.get_metric("credit_suc_order_cnt")
+        table = self.catalog.get_table(card["source_table"])
+        checklist = {
+            "intent": "data_query", "requested_source": None, "exists_conditions": [], "ambiguities": [],
+            "derived_calcs": [], "metrics": [{"id": "m1", "metric_id": card["metric_id"], "match": "inferred",
+                                            "unstated_scope": True}],
+            "time_conditions": [{"raw_text": "2026年5月", "time_mode": "range",
+                                 "start": "2026-05-01", "end_exclusive": "2026-06-01"}],
+            "chosen_caliber_notes": [f"清单保留所选目录指标「{card['name']}」。",
+                                     f"清单推测可能对应目录指标「{card['name']}」，仅供参考。",
+                                     "其他口径备注。"],
+        }
+        _time_events(checklist, "统计2026年5月数量", {card["metric_id"]: card}, [table], self.catalog)
+        self.assertIn("原文没有提到的限定", checklist["metrics"][0]["selection_conflict"])
+        self.assertEqual(checklist["chosen_caliber_notes"], ["其他口径备注。"])
+
+    def test_tool_loop_prompt_labels_reference_sql_and_distinguishes_time_fields(self):
+        entries = [
+            ("exact", self.catalog.get_metric("user_reg_cnt")),
+            ("alias", self.catalog.get_metric("loan_suc_order_cnt")),
+            ("inferred", self.catalog.get_metric("risk_m1_order_rate")),
+        ]
+        checklist = {"metrics": [{"metric_id": card["metric_id"], "match": match} for match, card in entries]}
+        system, user = _initial_messages("请查询数据", checklist, "2026-12-31", self.catalog)
+        self.assertEqual(json.loads(user["content"])["指标参考SQL"], [
+            {"metric_id": card["metric_id"], "match": match, "sql": card.get("custom_sql") or card["compiled_sql"]}
+            for match, card in entries
+        ])
+        self.assertIn(
+            "若查询清单中存在用户指定或已确认的时间字段（time_event_explicit 为 true 或 user_confirmed 为 true）与日期区间，"
+            "直接基于该时间字段过滤，不要在用户未要求时擅自用其他日期列改写或替换；"
+            "对于仅由推测指标带出的默认时间字段，请核对原问句后按业务原意选择正确时间字段。",
+            system["content"],
+        )
 
     def test_validity_only_table_is_excluded_from_time_options(self):
         table = self.catalog.get_table("dwd_user_risk_level_hist")

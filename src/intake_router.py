@@ -52,6 +52,8 @@ _OBJECT_LISTS = {
 }
 _INTENTS = ("attribution_analysis", "data_query", "hybrid_query", "policy_qa", "clarify_needed", "reject")
 _EXACT = {"exact", "alias"}
+_SELECTED_METRIC_NOTE = "清单保留所选目录指标「{name}」。"
+_INFERRED_METRIC_NOTE = "清单推测可能对应目录指标「{name}」，仅供参考。"
 _TIME_GRAINS = {"month", "quarter", "year"}
 _FULL_SCOPE_WORDS = frozenset({"全库", "全国", "整体", "总体", "全部", "所有", "不限"})
 _DIMENSION_PREFIX = re.compile(r"^(?:\s*(?:以及|换成按|再按|改按|和|与|及|并|按))+\s*")
@@ -1930,8 +1932,11 @@ def _time_events(checklist, question, metric_by_id, tables, catalog, *, scope=No
                     item.update(metric_id=None, match="unmapped", conflict_source=main, selection_conflict=(
                         f"所选指标「{card['name']}」带有原文没有提到的限定，请按原文范围统计。"
                     ), expression_hint=f"{aggregation}({main}.{column})")
-                    note = f"清单保留所选目录指标「{card['name']}」。"
-                    checklist["chosen_caliber_notes"] = [text for text in checklist.get("chosen_caliber_notes", ()) if text != note]
+                    notes = {template.format(name=card["name"]) for template in
+                             (_SELECTED_METRIC_NOTE, _INFERRED_METRIC_NOTE)}
+                    checklist["chosen_caliber_notes"] = [
+                        text for text in checklist.get("chosen_caliber_notes", ()) if text not in notes
+                    ]
             elif not snapshot and single_period and len(defaults) > 1 and not condition.get("applies_to_metrics"):
                 conditions.extend({**condition, "time_event": card.get("default_time_field"),
                                    "time_event_explicit": False,
@@ -2253,7 +2258,8 @@ def _map_metrics(checklist, question, metrics, metric_by_id, catalog):
             if hinted and match == "inferred" and _unstated_scope(hinted, search_raw, catalog):
                 item["unstated_scope"] = True
             if hinted and (match == "inferred" or literal and hinted not in literal):
-                checklist.setdefault("chosen_caliber_notes", []).append(f"清单保留所选目录指标「{hinted['name']}」。")
+                template = _INFERRED_METRIC_NOTE if match == "inferred" else _SELECTED_METRIC_NOTE
+                checklist.setdefault("chosen_caliber_notes", []).append(template.format(name=hinted["name"]))
         item.update(metric_id=chosen["metric_id"] if chosen else None, match=match)
 
 

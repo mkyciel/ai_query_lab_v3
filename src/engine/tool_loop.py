@@ -45,7 +45,9 @@ _QUERY_START = re.compile(
 
 SQL_GUIDANCE = (
     "所有日期区间使用含开始、不含结束的边界，按观测日区分实际事件与已登记计划。"
-    "若查询清单指定了明确的时间字段与日期区间，直接基于该时间字段过滤，不要在用户未要求时擅自用其他日期列改写或替换该时间字段。"
+    "若查询清单中存在用户指定或已确认的时间字段（time_event_explicit 为 true 或 user_confirmed 为 true）与日期区间，"
+    "直接基于该时间字段过滤，不要在用户未要求时擅自用其他日期列改写或替换；"
+    "对于仅由推测指标带出的默认时间字段，请核对原问句后按业务原意选择正确时间字段。"
     "同环比在 SQL 中输出对比列，向前扩充基期，最终只展示所问周期。"
     "结果仅返回问句明确要求的维度列和指标列，辅助计数或期数只用于中间计算。"
     "比率、占比和同环比在 SQL 结果中统一返回原始小数比例（如 0.1234），不要乘以 100。百分号由呈现层统一格式化。"
@@ -250,7 +252,7 @@ def _initial_messages(question, checklist, as_of, catalog=None, *, verified_qa_r
             metric = catalog.get_metric(item.get("metric_id")) or {}
             sql = metric.get("custom_sql") or metric.get("compiled_sql")
             if sql:
-                references.append({"metric_id": metric["metric_id"], "sql": sql})
+                references.append({"metric_id": metric["metric_id"], "match": item.get("match"), "sql": sql})
     return [
         {"role": "system", "content": (
             "你负责按查询清单完成取数。先查目录，再根据范围内的真实表和字段生成 SQLite SQL。"

@@ -282,7 +282,9 @@ class Stage2CoreTests(unittest.TestCase):
         self.assertEqual(trace["table_choice_reason"], reason)
         card = self.catalog.get_metric("risk_m1_order_rate")
         fallback = json.loads(_initial_messages("按地区分析", model_checklist(card), DEFAULT_AS_OF, self.catalog)[-1]["content"])
-        self.assertEqual(fallback["指标参考SQL"], [{"metric_id": card["metric_id"], "sql": card["custom_sql"]}])
+        self.assertEqual(fallback["指标参考SQL"], [
+            {"metric_id": card["metric_id"], "match": "exact", "sql": card["custom_sql"]},
+        ])
 
     def test_default_all_and_explicit_phase1(self):
         card = self.catalog.get_metric("mkt_coupon_grant_cnt")
