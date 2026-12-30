@@ -355,6 +355,34 @@ class WebAppTests(unittest.TestCase):
                         if row["source"] == "physical_fk")
         self.metadata("relations/delete", {"relation_id": physical["relation_id"]}, status=400)
 
+    def test_metadata_inspection_and_optional_period(self):
+        snapshot = self.metadata("snapshot")
+        dictionaries = snapshot["enums_and_cleaning"]["enum_dicts"]
+        self.assertEqual(snapshot["catalog_stats"]["enum_dicts"], len(dictionaries))
+        identifier = next(key for key, value in dictionaries.items() if value["used_by"])
+        conflict = self.metadata("enum-dicts/delete", {"dict_id": identifier}, status=409)
+        self.assertEqual(conflict["used_by"], dictionaries[identifier]["used_by"])
+        for relation in snapshot["relations"]["relations"]:
+            if relation["relation_kind"] == "temporal_scd2":
+                self.assertEqual(relation["target_validity_interval"],
+                                 snapshot["tables"][relation["to_table"]]["validity_interval"])
+
+        self.metadata("quality-rules", {"custom_rules": [{
+            "rule_id": "web_test_inspection", "name": "网页巡检样例",
+            "severity": "warn", "description": "验证异常数和样例行同时返回",
+            "enabled": True, "sql": "SELECT 1 AS example",
+        }]})
+        inspection = self.metadata("quality-rules/run", {})
+        result = next(row for row in inspection["results"] if row["rule_id"] == "web_test_inspection")
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["anomaly_count"], 1)
+        self.assertEqual(result["sample_rows"], [[1]])
+
+        self.metadata("domains-and-period", {"business_period": None})
+        settings = self.metadata("domains-and-period")
+        self.assertIsNone(settings["business_period"])
+        self.assertLessEqual(settings["effective_period"]["start_date"], settings["effective_period"]["end_date"])
+
     def test_public_reports_use_public_source_and_exclude_blind_and_symlinks(self):
         names = ("stage0_flash_nothink_20q.json", "stage0_experiment_report.md")
         for name in names:
