@@ -296,6 +296,15 @@ def extract_sql_from_text(text: str | None) -> str | None:
     return None
 
 
+def _grouped_expected_values(question):
+    expected = question.get("expected_value")
+    # 参考结果可以保留计算用的数值列，评分只要求题目应交付的列。
+    reference_only = set(question.get("reference_only_value_fields") or ()) & (question.get("value_units") or {}).keys()
+    if reference_only and isinstance(expected, list):
+        return [{key: value for key, value in row.items() if key not in reference_only} for row in expected]
+    return expected
+
+
 def evaluate_sql_value(question: dict, actual_rows: list[tuple], *, empty_result: bool) -> tuple[bool, str | None]:
     if question.get("expected_status") == "no_data":
         empty = empty_result or not actual_rows or (
@@ -311,6 +320,7 @@ def evaluate_sql_value(question: dict, actual_rows: list[tuple], *, empty_result
     units = question.get("value_units") or {}
     all_values = question.get("gold_values_all")
     if kind == "table_grouped":
+        expected = _grouped_expected_values(question)
         passed = isinstance(expected, list) and compare_grouped_rows(actual_rows, expected, tolerance, units)
     elif kind in {"scalar_number", "scalar_rate"}:
         if len(actual_rows) != 1 or not actual_rows[0]:
@@ -489,7 +499,7 @@ def _numeric_signature(question, rows, *, value_hit):
     units = question.get("value_units") or {}
     kind = question.get("expected_answer_type")
     if kind == "table_grouped":
-        expected = question.get("expected_value") or []
+        expected = _grouped_expected_values(question) or []
         if not expected:
             return None
         reference_row = expected[0]

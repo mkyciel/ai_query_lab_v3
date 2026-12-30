@@ -10,6 +10,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from itertools import combinations, product
+from unicodedata import normalize
 
 import sqlglot
 from sqlglot import exp
@@ -24,9 +25,9 @@ if __package__ == "src":
         _enum_code, _raw_enum_aliases, compile_direct_metric,
     )
     from .intake_router import (
-        _COUNT_QUESTION, _GENERIC_MEAN,
+        _COUNT_QUESTION, _GENERIC_MEAN, _QUANTITY,
         _explicit_temporal_relation, _field_term_matches, _is_query_framing, _main_table, _measure_columns,
-        _measure_requirement, _source_covers_term, _unfiltered_scope,
+        _measure_requirement, _names, _original_spans, _source_covers_term, _unfiltered_scope,
         checklist_verification_notices, has_checklist_requirements,
     )
     from .project_paths import DEFAULT_AS_OF
@@ -42,9 +43,9 @@ else:
         _enum_code, _raw_enum_aliases, compile_direct_metric,
     )
     from intake_router import (
-        _COUNT_QUESTION, _GENERIC_MEAN,
+        _COUNT_QUESTION, _GENERIC_MEAN, _QUANTITY,
         _explicit_temporal_relation, _field_term_matches, _is_query_framing, _main_table, _measure_columns,
-        _measure_requirement, _source_covers_term, _unfiltered_scope,
+        _measure_requirement, _names, _original_spans, _source_covers_term, _unfiltered_scope,
         checklist_verification_notices, has_checklist_requirements,
     )
     from project_paths import DEFAULT_AS_OF
@@ -73,6 +74,9 @@ class VerificationResult:
     ast_untraced_columns: list[str] = field(default_factory=list)
     checklist_notices: list[str] | None = None
     advisory_hints: list[dict] = field(default_factory=list)
+    # 仅供核对过程使用，不带类型标注，不进入返回结果。
+    base_period_end = None
+    observation_terms = ()
 
     def add(self, rule, message, severity="failed", user_message=None):
         issue = {
@@ -759,11 +763,12 @@ def _strict_metric(item, checklist):
     )
 
 
-def _names_time_field(catalog, condition):
+def _names_time_field(checklist, condition, catalog):
     """原文写出目录登记的时间名称才算指定了时间字段。"""
     table, _, column = str(condition.get("time_event") or "").rpartition(".")
     entry = (catalog.get_field(table, column) or {}) if table else {}
-    text = str(condition.get("evidence_text") or "") + str(condition.get("raw_text") or "")
+    # 入口没有留下原文片段时，回到整句问题里找。
+    text = str(condition.get("evidence_text") or checklist.get("question") or "") + str(condition.get("raw_text") or "")
     names = [name for name in (entry.get("business_name"), *(entry.get("short_aliases") or ()),
                                *(entry.get("time_aliases") or ())) if isinstance(name, str)]
     spoken = re.findall(r"(?:按照?|以)([\u4e00-\u9fff]{2,8}?(?:时间|日期|日))", text)
@@ -774,7 +779,7 @@ def _names_time_field(catalog, condition):
 def _strict_time(checklist, condition, catalog):
     return (condition.get("user_confirmed") is True
             or ("time_event_explicit" not in condition and bool(condition.get("time_event")))
-            or bool(condition.get("time_event_explicit")) and _names_time_field(catalog, condition)
+            or bool(condition.get("time_event_explicit")) and _names_time_field(checklist, condition, catalog)
             or any(_strict_metric(item, checklist) for item in _checklist_metrics(checklist, condition)))
 
 
@@ -825,7 +830,6 @@ def _check_time_ranges(checklist, analysis, result, as_of, *, scopes=None, aggre
         hinted_ref = _field_ref(analysis, condition.get("time_event"))
         date_table = source if find_time_column and hinted_ref and hinted_ref[0] == source else None
         single_day_snapshot = not strict and start_day is not None and end_day == start_day + timedelta(days=1)
-        range_hint = None if single_day_snapshot else hinted_ref
         windows = {"prev_1_month": -1, "prev_1_quarter": -3, "prev_1_year": -12}
         metrics = {item.get(key) for item in metric_items for key in ("id", "metric_id")} - {None}
         starts = {start_day}
@@ -844,17 +848,17 @@ def _check_time_ranges(checklist, analysis, result, as_of, *, scopes=None, aggre
             for terms in (base, *([*base, *branch] for branch in conditional)):
                 accepted_here, wrong_end_here = _ranges_in_terms(
                     analysis, scope, terms, ref, find_time_column, mode, start_day, end_day,
-                    {prior[0]} if prior else starts, date_table=date_table, hinted=range_hint,
+                    {prior[0]} if prior else starts, date_table=date_table, whole_validity=single_day_snapshot,
                 )
                 if prior:
                     combined_window |= accepted_here
                     current |= _ranges_in_terms(
                         analysis, scope, terms, ref, find_time_column, mode, start_day, end_day, {start_day},
-                        date_table=date_table, hinted=range_hint,
+                        date_table=date_table, whole_validity=single_day_snapshot,
                     )[0]
                     previous |= _ranges_in_terms(
                         analysis, scope, terms, ref, find_time_column, mode, prior[0], prior[1], {prior[0]},
-                        date_table=date_table, hinted=range_hint,
+                        date_table=date_table, whole_validity=single_day_snapshot,
                     )[0]
                 else:
                     current |= accepted_here
@@ -866,7 +870,9 @@ def _check_time_ranges(checklist, analysis, result, as_of, *, scopes=None, aggre
             for scope, (base, *conditional) in conditions_by_scope.items():
                 for terms in (base, *([*base, *branch] for branch in conditional)):
                     accepted |= _ranges_in_terms(analysis, scope, terms, ref, find_time_column, mode, start_day, end_day,
-                                                 starts, date_table=date_table, earlier_start=True, hinted=range_hint)[0]
+                                                 starts, date_table=date_table, earlier_start=True, whole_validity=single_day_snapshot)[0]
+            if accepted:
+                result.base_period_end = start_day
         if not accepted and single_day_snapshot:
             # 指定某一天、来源是有效期表时，核对这一天有效的版本。
             snapshot = {"time_conditions": [{**condition, "time_mode": "as_of_snapshot", "time_event": None,
@@ -886,7 +892,7 @@ def _check_time_ranges(checklist, analysis, result, as_of, *, scopes=None, aggre
 
 
 def _ranges_in_terms(analysis, scope, terms, ref, find_time_column, mode, start_day, end_day, starts, *, date_table=None,
-                     earlier_start=False, hinted=None):
+                     earlier_start=False, whole_validity=False):
     bounds_by_column = {}
     accepted, wrong_end = set(), False
     predicates = []
@@ -910,8 +916,9 @@ def _ranges_in_terms(analysis, scope, terms, ref, find_time_column, mode, start_
             if len(refs) != 1:
                 continue
             column = next(iter(refs))
-            interval = _validity_interval(analysis, column[0])
-            if interval and column != hinted and column[1] in (interval["valid_from"], interval["valid_to"]):
+            # 问某一天的状态须看整段有效期；问一段时间内的变更，按生效日统计是对的。
+            interval = _validity_interval(analysis, column[0]) if whole_validity else None
+            if interval and column[1] in (interval["valid_from"], interval["valid_to"]):
                 continue
             if date_table and column[0] != date_table:
                 continue
@@ -1321,6 +1328,46 @@ def _aligned_time_terms(checklist, analysis, groups, matched_events):
     return allowed
 
 
+_PERIOD_LABEL = re.compile(r"(19\d{2}|20\d{2})(?:[-年]?(?:Q|第)?([1-4])(?:季度)?|[-年](\d{2}|\d(?=月))月?(?:-?(\d{2})日?)?)?年?")
+
+
+def _period_label_start(value):
+    """识别结果里的周期标签，如 2025-Q4、2025年第4季度、2025-12。"""
+    match = _PERIOD_LABEL.fullmatch(value) if isinstance(value, str) else None
+    if not match:
+        return None
+    year, quarter, month, day = match.groups()
+    try:
+        return date(int(year), int(quarter) * 3 - 2 if quarter else int(month or 1), int(day or 1))
+    except ValueError:
+        return None
+
+
+def _check_base_period_rows(result, execution_result):
+    period_start = result.base_period_end
+    if period_start and any((start := _period_label_start(value)) and start < period_start
+                     for row in (execution_result or {}).get("rows") or () for value in row):
+        result.add("V3", f"结果里还有 {period_start.isoformat()} 之前的周期。基期只用于计算对比，请在最外层只保留所问周期。")
+
+
+def _check_observation_bounds(result, analysis, connector, execution_result):
+    """去掉“截至观测日”的上限后结果不变，才说明它没有改变统计范围。"""
+    if connector is None or not result.observation_terms:
+        return
+    fields = "、".join(sorted({_physical_field(ref) for _, ref in result.observation_terms}))
+    texts = {term.sql(dialect="sqlite") for term, _ in result.observation_terms}
+    tree = analysis.tree.transform(
+        lambda node: exp.true() if isinstance(node, exp.Predicate) and node.sql(dialect="sqlite") in texts else node
+    )
+    try:
+        unbounded = connector.execute_readonly(tree.sql(dialect="sqlite"))
+    except (SQLExecutionError, sqlite3.Error):
+        unbounded = None
+    rows = lambda value: sorted(repr(tuple(row)) for row in (value or {}).get("rows") or ())
+    if unbounded is None or rows(unbounded) != rows(execution_result):
+        result.add("V3", f"「{fields}」截至观测日的条件改变了结果，可能排除了该日期为空的记录，请移除这个条件。")
+
+
 def _observation_bound(analysis, scope, term, ref, as_of):
     """截至观测日（含当天），或取观测日当天的快照，不改变统计范围。"""
     spec = _predicate(term, lambda node: _literal_value(_sqlite_time_literals(analysis, scope, node)))
@@ -1483,6 +1530,7 @@ def _check_times(checklist, analysis, result, as_of):
         if len(unexpected) == 1:
             ref = next(iter(unexpected))
             if not strict_metrics and _observation_bound(analysis, scope, term, ref, as_of):
+                result.observation_terms = (*result.observation_terms, (term, ref))
                 continue
             from_clause = scope.expression.args.get("from_") or scope.expression.args.get("from")
             source = analysis.sources[scope].get(from_clause.this.alias_or_name.casefold()) if from_clause else None
@@ -5001,6 +5049,69 @@ def _incomplete_terms(checklist, analysis, question, as_of):
             yield term
 
 
+def _quantity_values(match):
+    number = Decimal(match["number"].replace(",", ""))
+    unit = match["unit"] or match["scaled_unit"]
+    if match["scale"]:
+        return {number, number * (10000 if match["scale"] == "万" else 1000)}
+    if unit in {"%", "‰"}:
+        return {number, number / (100 if unit == "%" else 1000)}
+    return {number}
+
+
+def _sql_numeric_literals(tree):
+    values = set()
+    for literal in tree.find_all(exp.Literal):
+        if literal.is_number:
+            number = Decimal(literal.this)
+            values.add(-number if isinstance(literal.parent, exp.Neg) else number)
+        else:
+            text = normalize("NFKC", literal.this).casefold()
+            # 日期字面量里的月、日分量不能充当独立的数值条件。
+            date_part = re.split(r"[ t]", text, maxsplit=1)[0]
+            if len(date_part) > 4 and (period := _period_label_start(date_part.upper())):
+                values.add(Decimal(period.year))
+                continue
+            for match in _QUANTITY.finditer(text):
+                values.update(_quantity_values(match))
+    return values
+
+
+def _check_numeric_omissions(checklist, analysis, result, as_of):
+    terms = checklist.get("checklist_incomplete_terms") or ()
+    quantities = [(term, list(_QUANTITY.finditer(normalize("NFKC", term).casefold()))) for term in terms]
+    if not any(matches for _, matches in quantities):
+        return terms
+
+    question = normalize("NFKC", checklist.get("question") or "、".join(terms))
+    time_items = [*(checklist.get("time_conditions") or ()), *(
+        item for condition in checklist.get("exists_conditions") or () for item in condition.get("time_conditions") or ()
+    )]
+    periods = {(item.get("start"), item.get("end_exclusive")) for item in time_items}
+    covered_spans = [item["span"] for item in extract_time_coverage(question, as_of)["resolved"]
+                     if (item.get("start"), item.get("end_exclusive")) in periods]
+    for item in checklist.get("metrics") or ():
+        if card := analysis.catalog.get_metric(item.get("metric_id")):
+            for name in _names(card):
+                covered_spans.extend(_original_spans(question, normalize("NFKC", name)))
+    literals = _sql_numeric_literals(analysis.tree)
+    advisories = []
+    unmapped = set(checklist.get("unmapped_terms") or ())
+    for term, matches in quantities:
+        # 入口明确标为未映射的词仍保留提示，字面量存在时也可能用错字段。
+        if not matches or term in unmapped:
+            advisories.append(term)
+        for match in matches:
+            if _quantity_values(match) & literals:
+                continue
+            positions = _original_spans(question, match.group())
+            if positions and all(any(start <= left and right <= end for start, end in covered_spans)
+                                 for left, right in positions):
+                continue
+            result.add("V4", f"问句包含明确的数值条件「{term}」，但 SQL 中未体现该数值筛选，请查阅表字段后补全条件。")
+    return advisories
+
+
 def _add_advisories(checklist, analysis, result):
     table_names = [(analysis.catalog.get_table(table) or {}).get("name") or "" for table in analysis.active_tables]
     sql_terms = [_text(analysis.tree.sql(dialect="sqlite")), *map(_text, table_names)]
@@ -5034,6 +5145,8 @@ def verify_before_delivery(
     返回各清单分组的候选映射或确认结果，索引对应未确认条件列表，
     仍须满足 AST 核对的实际分组、子查询关联键和筛选条件。
     """
+    if question:
+        checklist = {**checklist, "question": question}
     result = VerificationResult()
     catalog_dir = getattr(catalog, "catalog_dir", None)
     try:
@@ -5105,8 +5218,13 @@ def verify_before_delivery(
             result.add("V3", "查询清单中的时间条件缺少可核实的起止日期。")
         _check_direct(checklist, analysis, catalog, result, as_of)
     else:
-        _add_advisories(checklist, analysis, result)
         _check_times(checklist, analysis, result, as_of)
+        if path_type == "tool_loop":
+            terms = _check_numeric_omissions(checklist, analysis, result, as_of)
+            checklist = {**checklist, "checklist_incomplete_terms": terms}
+        _add_advisories(checklist, analysis, result)
+        _check_base_period_rows(result, execution_result)
+        _check_observation_bounds(result, analysis, connector, execution_result)
         required = {**checklist, "filters": [item for item in checklist.get("filters") or () if not _soft_binding(item)]}
         unresolved_groups = _check_groups(checklist, analysis, result, execution_result) if checklist.get("group_by") else []
         _check_metric_tables(checklist, analysis, result)

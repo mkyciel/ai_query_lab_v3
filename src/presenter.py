@@ -9,6 +9,7 @@ from datetime import date, datetime, timedelta
 import sqlglot
 from sqlglot import exp
 from sqlglot.errors import SqlglotError
+from sqlglot.optimizer.scope import walk_in_scope
 
 if __package__ == "src":
     from .attribution_engine import PARTIAL_EVIDENCE_BADGE
@@ -368,19 +369,33 @@ def _exists_label(analysis, term):
         return None
     select = _unwrap(exists.this)
     scope = analysis.scopes_by_expression.get(id(select))
-    seen = set()
+    seen = []
     while scope is not None and scope not in seen:
-        seen.add(scope)
+        seen.append(scope)
         source = scope.expression.args.get("from_") or scope.expression.args.get("from")
         source = analysis.sources[scope].get(source.this.alias_or_name.casefold()) if source else None
         if isinstance(source, exp.Table):
             table = analysis.catalog.get_table(source.name.casefold()) or {}
             name = table.get("name")
             if name and _HAN.search(name):
-                return f"{'不' if negated else ''}存在关联记录：{name}"
+                label = f"{'不' if negated else ''}存在关联记录：{name}"
+                inner, complete = _exists_conditions(analysis, seen)
+                return f"{label}（{'、'.join(inner)}）" if inner else label, complete
             break
         scope = source
     return None
+
+
+def _exists_conditions(analysis, scopes):
+    """子查询里除关联键以外的条件。"""
+    bounds, filters, complete = {}, [], True
+    for scope, clause in ((scope, scope.expression.args.get(name)) for scope in scopes for name in ("where", "having")):
+        for term in _conjuncts(clause.this) if clause else ():
+            sides = [_unwrap(side) for side in (term.args.get("this"), term.args.get("expression"))]
+            if isinstance(term, exp.EQ) and all(isinstance(side, exp.Column) for side in sides):
+                continue
+            complete &= _describe_predicate(analysis, scope, term, bounds, filters)
+    return [*_date_labels(bounds), *filters], complete
 
 
 def _filter_label(catalog, ref, label, op, values):
@@ -395,10 +410,34 @@ def _filter_label(catalog, ref, label, op, values):
     return f"{label}{operator}{'、'.join(dict.fromkeys(shown))}"
 
 
+def _aggregates_rows(expression):
+    """窗口函数不减少行数，子查询里的聚合不影响当前层。"""
+    return any(isinstance(node, exp.AggFunc) and not isinstance(node.find_ancestor(exp.Window, exp.Select), exp.Window)
+               for node in walk_in_scope(expression))
+
+
+def _result_group_scopes(analysis, outer):
+    """决定最终结果粒度的分组层。外层已经汇总成一行时，里层分组不算结果分组。"""
+    pending, seen, grouped = [outer], set(), []
+    while pending:
+        scope = pending.pop()
+        if scope in seen:
+            continue
+        seen.add(scope)
+        if scope.expression.args.get("group") is not None:
+            grouped.append(scope)
+        elif branches := _set_branches(scope):
+            pending.extend(reversed(branches))
+        elif not any(_aggregates_rows(item) for item in scope.expression.selects):
+            pending.extend(source for source in reversed(tuple(analysis.sources[scope].values()))
+                           if source in analysis.active_scopes)
+    return grouped
+
+
 def _describe_predicate(analysis, scope, term, bounds, filters):
-    if label := _exists_label(analysis, term):
-        filters.append(label)
-        return True
+    if exists := _exists_label(analysis, term):
+        filters.append(exists[0])
+        return exists[1]
     predicate = _predicate(term, literal=lambda node: _sql_literal(_sqlite_time_literals(analysis, scope, node)))
     if not predicate:
         return False
@@ -458,6 +497,8 @@ def _sql_query_clauses(sql, catalog):
                 for term in _conjuncts(clause.this):
                     if not _describe_predicate(analysis, scope, term, bounds, filters):
                         unlisted = True
+    grouped = _result_group_scopes(analysis, outer)
+    for scope in grouped:
         for item in analysis.group_expressions(scope):
             origin_scope, origin = _clean_origin(analysis, scope, item)
             refs = analysis.refs(origin_scope, origin)
@@ -475,9 +516,7 @@ def _sql_query_clauses(sql, catalog):
                 continue
             grain_label = _GRAIN_LABEL.get(grain)
             groups.append(f"{label}（按{grain_label}）" if grain_label else label)
-    if isinstance(outer.expression, exp.Select) and not any(
-        scope.expression.args.get("group") is not None for scope in scopes
-    ):
+    if isinstance(outer.expression, exp.Select) and not grouped:
         groups.append("无")
     return {"时间": _date_labels(bounds), "筛选": filters, "分组": groups}, has_date_filter, unlisted
 

@@ -433,6 +433,9 @@ def rewrite_followup_question(
         }
         history = [_turn_context(turn, redact_sql=redact_sql) for turn in turns[-3:]]
         identifiers = catalog.physical_identifiers() if catalog is not None else set()
+        # 用户自己说过的词可能恰好也是字段名，不算泄漏。
+        spoken = " ".join([question, *(str(turn.get("question") or "") for turn in turns[-3:])])
+        identifiers = identifiers - set(_IDENTIFIER.findall(spoken.casefold()))
         for include_sql in (True, False):
             if not include_sql:
                 history = [{key: value for key, value in turn.items() if key != "sql"} for turn in history]

@@ -66,6 +66,13 @@ _GENERIC_MEAN = re.compile(
 _CLAUSE_BREAK = re.compile(r"[，。；？！,;?!\n]")
 _SORT_WORDS = {"desc": r"最多|最高|最大|排前|前[0-9一二两三四五六七八九十百]+[名个]?",
                "asc": r"最少|最低|最小|后[0-9一二两三四五六七八九十百]+[名个]?"}
+_SPACED_RANK = re.compile(r"[前后]\s+[0-9]+(?:\s*[名个])?")
+_QUANTITY_UNIT = rf"个?[月周年]|季度|星期|工作日|小时|分钟|秒钟|天|日|元|角|分|名|%|‰|[{_COUNT_UNITS}]"
+_QUANTITY = re.compile(
+    r"(?<![a-z0-9_.])(?P<number>[+-]?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?)"
+    rf"(?:\s*(?:(?P<scale>[千万])(?:\s*(?P<scaled_unit>{_QUANTITY_UNIT}))?|(?P<unit>{_QUANTITY_UNIT})))?"
+    r"(?![a-z0-9_.])"
+)
 _ANALYSIS_TERMS = re.compile(
     r"每个?[月季年]|按[月季年](?:度)?|按[^，。；？！,;?!]{1,8}(?:月份|季度|年度)|"
     r"按[^，。；？！,;?!]{1,20}?(?:分组|分开|划分)|各|分别|哪些|"
@@ -1282,6 +1289,7 @@ def _check_omissions(question, checklist, catalog, scope, time_coverage):
     table_names = {table["name"] for table in tables.values() if table.get("name")}
     metric_ids = {item["metric_id"] for item in checklist.get("metrics") or () if isinstance(item.get("metric_id"), str)}
     cards = [card for identifier in metric_ids if (card := catalog.get_metric(identifier))]
+    metric_alias_spans = [span for card in cards for name in _names(card) for span in _original_spans(question, name)]
     operation_spans, subjects, metric_spans = {}, {}, []
     for item in checklist.get("metrics") or ():
         raw = item.get("raw_text") or ""
@@ -1356,8 +1364,9 @@ def _check_omissions(question, checklist, catalog, scope, time_coverage):
             return True
         if _unfiltered_scope(term, catalog) and not explicit_group:
             return True
-        if directional_words and re.fullmatch(directional_words, term):
-            return True
+        if directional_words and re.fullmatch(directional_words, term.replace(" ", "")):
+            number = _QUANTITY.search(term)
+            return not number or number["number"] == str(sort.get("limit"))
         related = {term}
         for group in synonyms:
             if term in group:
@@ -1384,7 +1393,10 @@ def _check_omissions(question, checklist, catalog, scope, time_coverage):
         characters = [normalize("NFKC", char).casefold() for char in original]
         fragment = "".join(characters)
         offsets = [index for index, chars in enumerate(characters) for _ in chars]
-        matches = [(match.start(), match.end(), match.group()) for match in _ANALYSIS_TERMS.finditer(fragment)]
+        matches = [(match.start(), match.end(), match.group()) for pattern in (_ANALYSIS_TERMS, _SPACED_RANK)
+                   for match in pattern.finditer(fragment)]
+        matches.extend((match.start(), match.end(), match.group()) for match in _QUANTITY.finditer(fragment)
+                       if match["unit"] or match["scale"])
         compact = re.sub(r"\s+", "", fragment)
         # 词表使用目录统一归一方式。保留原文位置供最长命中去重。
         positions = [index for index, value in enumerate(fragment) if not value.isspace()]
@@ -1398,6 +1410,8 @@ def _check_omissions(question, checklist, catalog, scope, time_coverage):
                 continue
             until = right
             start, end = offset + offsets[left], offset + offsets[right - 1] + 1
+            if _QUANTITY.search(term) and _within_spans(start, end, metric_alias_spans):
+                continue
             explicit_group = bool(re.search(r"(?:按|分|分别|各|每个?)\s*$", question[:start])
                                   and not re.match(r"\s*(?:去重|口径|计算)", question[end:]))
             if not explicit_group and term not in enum_terms:

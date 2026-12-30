@@ -12,9 +12,10 @@ from unittest.mock import Mock, patch
 from catalog.store import CatalogStore
 from chart_recommender import build_caliber_card
 from db_connector import SQLiteConnector
+from eval_scoring import evaluate_sql_value, score_v3_item
 from pipeline import run_query_v3
 from presenter import build_query_conditions_summary, present_result
-from project_paths import WEB_DIR
+from project_paths import EVAL_RUNS_DIR, WEB_DIR
 from session_store import SessionStore, _turn_context, rewrite_followup_question, update_session_snapshot
 from tools import run_phase1_eval
 from verifier import verify_before_delivery
@@ -93,6 +94,18 @@ class Group3Wave2Tests(unittest.TestCase):
                          f"不存在关联记录：{self.catalog.get_table('dwd_credit_application')['name']}"):
             self.assertIn(fragment, summary)
         self.assertNotIn("另有条件未列出", summary)
+
+    def test_exists_conditions_and_result_grain_are_not_silently_dropped(self):
+        name = self.catalog.get_table("dwd_repay_schedule")["name"]
+        summary = build_query_conditions_summary({}, self.catalog, sql="""
+            SELECT COUNT(*) FROM dwd_loan_application a WHERE EXISTS (
+                SELECT 1 FROM dwd_repay_schedule r WHERE r.loan_apply_id = a.loan_apply_id AND r.overdue_days > 0)
+        """)
+        self.assertIn(f"存在关联记录：{name}（逾期天数>0）", summary)
+        summary = build_query_conditions_summary({}, self.catalog, sql="""
+            SELECT AVG(n) FROM (SELECT user_id, COUNT(*) AS n FROM dwd_loan_application GROUP BY user_id) t
+        """)
+        self.assertIn("分组 无", summary)
 
     def test_conditions_follow_cte_chain_and_display_month_bounds(self):
         sql = """
@@ -331,6 +344,16 @@ class Group3Wave2Tests(unittest.TestCase):
         self.assertIn("fallback_notice", result)
         self.assertEqual(caller.call_count, 2)
 
+    def test_followup_keeps_context_when_the_user_said_the_field_name(self):
+        history = "2026年3月放款批次在 MOB 2 的剩余本金是多少？"
+        rewritten = "2026年4月放款批次在 MOB 2 的剩余本金是多少？"
+        result = rewrite_followup_question(
+            "4月的呢？", {"turns": [{"question": history, "rewritten_question": history}]},
+            llm_caller=lambda *args, **kwargs: {"is_followup": True, "standalone_question": rewritten},
+            config={}, catalog=self.catalog,
+        )
+        self.assertEqual(result, {"is_followup": True, "standalone_question": rewritten})
+
     def test_session_storage_compacts_and_redacts_sql_before_persisting(self):
         turn = {"status": "answered", "verification_badge": "已核实", "advisory_hints": _HINTS}
         long_sql = "SELECT " + ", ".join(str(value) for value in range(1000))
@@ -368,6 +391,32 @@ class Group3Wave2Tests(unittest.TestCase):
         turn = result["session"]["turns"][0]
         self.assertEqual(_turn_context(turn)["sql"], result["sql"])
         self.assertEqual(turn["advisory_hints"], _HINTS)
+
+    def test_d46_reference_and_recorded_model_sql_use_the_current_year_count(self):
+        benchmark = json.loads(run_phase1_eval.PUBLIC_BENCHMARK.read_text(encoding="utf-8"))
+        item = next(item for item in benchmark["questions"] if item["id"] == "D46")
+        connector = SQLiteConnector()
+        reference = connector.execute_readonly(item["ground_truth_sql"])
+        self.assertEqual(reference["columns"], ["ym", "cnt_2026", "cnt_2025", "yoy_rate"])
+        self.assertEqual(item["expected_value"], [
+            dict(zip(reference["columns"], (month, current, prior, round(rate, 4))))
+            for month, current, prior, rate in reference["rows"]
+        ])
+        self.assertEqual(item["expected_value"][0], {"ym": "2026-01", "cnt_2026": 633, "cnt_2025": 642, "yoy_rate": -0.014})
+        self.assertEqual(item["value_units"], {"cnt_2026": "number", "cnt_2025": "number", "yoy_rate": "rate"})
+
+        report = json.loads((EVAL_RUNS_DIR / "phase3_group3_round7_public48_20261230.json").read_text(encoding="utf-8"))
+        attempt = next(row for row in report["records"] if row["question_id"] == "D46")
+        actual = connector.execute_readonly(attempt["sql"])
+        month, current, rate = actual["rows"][0]
+        self.assertEqual((month, current, round(rate, 4)), ("2026-01", 633, -0.014))
+        score = score_v3_item(item, {**attempt, **actual}, connector=connector)
+        self.assertTrue(score["numeric_passed"], score)
+        self.assertTrue(score["process_compliant"], score)
+        self.assertTrue(score["numeric_signature"])
+        for wrong_row in ((month, 642, rate), (month, current, -rate)):
+            rows = [wrong_row, *actual["rows"][1:]]
+            self.assertEqual(evaluate_sql_value(item, rows, empty_result=False), (False, "wrong_value"))
 
     def test_public_report_splits_passes_and_counts_hint_attempts_with_wrong_values(self):
         base = {"expected_answer_type": "scalar_number", "expected_value": 2, "ground_truth_sql": "SELECT 2"}

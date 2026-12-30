@@ -253,15 +253,14 @@
     },
     {
       "metric_id": "mkt_coupon_redeem_cnt",
-      "name": "核销优惠券数（按发放时间）",
+      "name": "核销优惠券数",
       "unit": "张",
       "business_definition": "按发放时间归属，统计已核销的券数。",
       "default_time_field": "dwd_mkt_coupon_grant.grant_time",
       "metric_type": "atomic",
       "aliases": [
         "用券张数",
-        "发券批次核销量",
-        "核销优惠券数"
+        "发券批次核销量"
       ],
       "domain": "获客营销",
       "answer_type": "scalar_number",
@@ -591,15 +590,14 @@
     },
     {
       "metric_id": "credit_audit_order_cnt",
-      "name": "已审批授信笔数（按申请时间）",
+      "name": "已审批授信笔数",
       "unit": "笔",
       "business_definition": "按授信申请时间归属，统计已通过或拒绝的授信申请。",
       "default_time_field": "dwd_credit_application.apply_time",
       "metric_type": "atomic",
       "aliases": [
         "已审授信单量",
-        "授信审核笔数",
-        "已审批授信笔数"
+        "授信审核笔数"
       ],
       "domain": "授信准入",
       "answer_type": "scalar_number",
@@ -622,15 +620,14 @@
     },
     {
       "metric_id": "credit_suc_order_cnt",
-      "name": "获批授信笔数（按申请时间）",
+      "name": "获批授信笔数",
       "unit": "笔",
       "business_definition": "按授信申请时间归属，统计审批通过的授信申请。",
       "default_time_field": "dwd_credit_application.apply_time",
       "metric_type": "atomic",
       "aliases": [
         "授信获批单量",
-        "授信通过笔数",
-        "获批授信笔数"
+        "授信通过笔数"
       ],
       "domain": "授信准入",
       "answer_type": "scalar_number",
@@ -2355,15 +2352,14 @@
     },
     {
       "metric_id": "coll_recovered_principal_amt",
-      "name": "催回本金（按入催日）",
+      "name": "催回本金",
       "unit": "元",
       "business_definition": "按案件入催日归属，加总实际催回的本金。",
       "default_time_field": "dwd_coll_case.entry_date",
       "metric_type": "atomic",
       "aliases": [
         "催收实收本金",
-        "案件催回本金",
-        "催回本金"
+        "案件催回本金"
       ],
       "domain": "催收作业",
       "answer_type": "scalar_number",

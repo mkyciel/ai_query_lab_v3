@@ -1359,82 +1359,98 @@
       "pitfall_tag": "同比需对齐同月。",
       "question": "2026年每个月的授信申请量，和2025年同月比，同比增长多少？",
       "expected_behavior": "answer",
-      "business_rationale": "指标 metric_id=credit_apply_order_cnt。按 dwd_credit_application.apply_time 月份统计 2025-01 … 2026-12；同比 = (2026 某月 − 2025 同月) / 2025 同月。返回 12 行（月份、2026 申请量、2025 申请量、同比%）。",
+      "business_rationale": "指标 metric_id=credit_apply_order_cnt。按 dwd_credit_application.apply_time 月份统计 2025-01 … 2026-12；同比 = (2026 某月 − 2025 同月) / 2025 同月。返回 12 行（月份、2026 申请量、同比%），参考结果同时记录用于计算的 2025 申请量。",
       "variant_of": null,
       "expected_keywords": [],
       "tolerance": 0.001,
       "expected_answer_type": "table_grouped",
-      "ground_truth_sql": "WITH m AS (SELECT substr(apply_time, 1, 7) ym, COUNT(*) n FROM dwd_credit_application WHERE apply_time >= '2025-01-01' AND apply_time < '2027-01-01' GROUP BY 1)\nSELECT a.ym, a.n, b.n, 1.0 * (a.n - b.n) / b.n FROM m a JOIN m b ON b.ym = printf('%04d', CAST(substr(a.ym, 1, 4) AS INT) - 1) || substr(a.ym, 5) WHERE a.ym >= '2026-01' ORDER BY a.ym",
+      "ground_truth_sql": "WITH m AS (SELECT substr(apply_time, 1, 7) ym, COUNT(*) n FROM dwd_credit_application WHERE apply_time >= '2025-01-01' AND apply_time < '2027-01-01' GROUP BY 1)\nSELECT a.ym, a.n AS cnt_2026, b.n AS cnt_2025, 1.0 * (a.n - b.n) / b.n AS yoy_rate FROM m a JOIN m b ON b.ym = printf('%04d', CAST(substr(a.ym, 1, 4) AS INT) - 1) || substr(a.ym, 5) WHERE a.ym >= '2026-01' ORDER BY a.ym",
       "expected_value": [
         {
           "ym": "2026-01",
-          "n": 642,
-          "1.0 * (a.n - b.n) / b.n": -0.014
+          "cnt_2026": 633,
+          "cnt_2025": 642,
+          "yoy_rate": -0.014
         },
         {
           "ym": "2026-02",
-          "n": 501,
-          "1.0 * (a.n - b.n) / b.n": 0.1158
+          "cnt_2026": 559,
+          "cnt_2025": 501,
+          "yoy_rate": 0.1158
         },
         {
           "ym": "2026-03",
-          "n": 574,
-          "1.0 * (a.n - b.n) / b.n": 0.0348
+          "cnt_2026": 594,
+          "cnt_2025": 574,
+          "yoy_rate": 0.0348
         },
         {
           "ym": "2026-04",
-          "n": 541,
-          "1.0 * (a.n - b.n) / b.n": 0.2033
+          "cnt_2026": 651,
+          "cnt_2025": 541,
+          "yoy_rate": 0.2033
         },
         {
           "ym": "2026-05",
-          "n": 651,
-          "1.0 * (a.n - b.n) / b.n": -0.1843
+          "cnt_2026": 531,
+          "cnt_2025": 651,
+          "yoy_rate": -0.1843
         },
         {
           "ym": "2026-06",
-          "n": 557,
-          "1.0 * (a.n - b.n) / b.n": -0.0036
+          "cnt_2026": 555,
+          "cnt_2025": 557,
+          "yoy_rate": -0.0036
         },
         {
           "ym": "2026-07",
-          "n": 576,
-          "1.0 * (a.n - b.n) / b.n": 0.0712
+          "cnt_2026": 617,
+          "cnt_2025": 576,
+          "yoy_rate": 0.0712
         },
         {
           "ym": "2026-08",
-          "n": 513,
-          "1.0 * (a.n - b.n) / b.n": 0.269
+          "cnt_2026": 651,
+          "cnt_2025": 513,
+          "yoy_rate": 0.269
         },
         {
           "ym": "2026-09",
-          "n": 525,
-          "1.0 * (a.n - b.n) / b.n": 0.2438
+          "cnt_2026": 653,
+          "cnt_2025": 525,
+          "yoy_rate": 0.2438
         },
         {
           "ym": "2026-10",
-          "n": 529,
-          "1.0 * (a.n - b.n) / b.n": 0.1815
+          "cnt_2026": 625,
+          "cnt_2025": 529,
+          "yoy_rate": 0.1815
         },
         {
           "ym": "2026-11",
-          "n": 522,
-          "1.0 * (a.n - b.n) / b.n": 0.1897
+          "cnt_2026": 621,
+          "cnt_2025": 522,
+          "yoy_rate": 0.1897
         },
         {
           "ym": "2026-12",
-          "n": 672,
-          "1.0 * (a.n - b.n) / b.n": -0.1533
+          "cnt_2026": 569,
+          "cnt_2025": 672,
+          "yoy_rate": -0.1533
         }
       ],
       "expected_status": "answered",
       "value_units": {
-        "n": "number",
-        "1.0 * (a.n - b.n) / b.n": "rate"
+        "cnt_2026": "number",
+        "cnt_2025": "number",
+        "yoy_rate": "rate"
       },
       "expected_route": [
         "L1_guidance",
         "L2"
+      ],
+      "reference_only_value_fields": [
+        "cnt_2025"
       ]
     },
     {

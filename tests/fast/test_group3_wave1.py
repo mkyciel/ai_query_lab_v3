@@ -8,7 +8,9 @@ from catalog.store import CatalogStore
 from db_connector import SQLiteConnector
 from engine.fallback import run_fallback
 from engine.tool_loop import run_tool_loop
-from intake_router import _candidate_digest, _intake_messages, _time_events, analyze_and_route, dump_json
+from intake_router import (
+    _candidate_digest, _intake_messages, _time_events, analyze_and_route, check_checklist_omissions, dump_json,
+)
 from pipeline import run_query_v3
 from time_resolver import extract_time_coverage
 from verifier import verify_before_delivery
@@ -190,6 +192,9 @@ class Group3Wave1Tests(unittest.TestCase):
         self.assertFalse(self.verify(extra, time_conditions=[guessed])["passed"])
         named = dict(period, time_event_explicit=True, evidence_text="按申请时间算，2026年5月")
         self.assertFalse(self.verify(sql, time_conditions=[named])["passed"])
+        unquoted = dict(named, evidence_text=None)
+        self.assertFalse(self.verify(sql, question="按申请时间算，2026年5月授信多少笔", time_conditions=[unquoted])["passed"])
+        self.assertTrue(self.verify(sql, question="2026年5月授信多少笔", time_conditions=[unquoted])["passed"])
         self.assertFalse(self.verify(sql, time_conditions=[period],
                                      metrics=[{"metric_id": "credit_apply_order_cnt", "match": "alias"}])["passed"])
 
@@ -203,6 +208,31 @@ class Group3Wave1Tests(unittest.TestCase):
         self.assertTrue(self.verify(sql.format("2025-10-01", "2027-01-01"), **calls)["passed"])
         self.assertFalse(self.verify(sql.format("2025-10-01", "2026-10-01"), **calls)["passed"])
         self.assertFalse(self.verify(sql.format("2025-10-01", "2027-01-01"), time_conditions=[period])["passed"])
+
+    def test_changes_within_a_period_may_use_the_effective_date(self):
+        period = {"time_event_explicit": False, "start": "2026-01-01", "end_exclusive": "2026-07-01"}
+        sql = ("SELECT COUNT(DISTINCT user_id) AS n FROM dwd_user_risk_level_hist "
+               "WHERE valid_from >= '2026-01-01' AND valid_from < '2026-07-01'")
+        self.assertTrue(self.verify(sql, time_conditions=[period])["passed"])
+
+    def test_base_period_rows_must_not_reach_the_result(self):
+        sql = ("WITH q AS (SELECT substr(apply_time, 1, 7) AS ym, COUNT(*) AS n FROM dwd_credit_application "
+               "WHERE apply_time >= '2025-12-01' AND apply_time < '2026-04-01' GROUP BY 1), "
+               "w AS (SELECT ym, n, n - LAG(n) OVER (ORDER BY ym) AS d FROM q) SELECT ym, n, d FROM w {}")
+        checklist = {"time_conditions": [{"time_event": "dwd_credit_application.apply_time", "time_event_explicit": True,
+                                          "evidence_text": "申请时间", "start": "2026-01-01", "end_exclusive": "2026-04-01"}],
+                     "derived_calcs": [{"calc_type": "diff", "raw_text": "环比"}]}
+        self.assertTrue(self.verify(sql.format("WHERE ym >= '2026-01'"), **checklist)["passed"])
+        self.assertFalse(self.verify(sql.format(""), **checklist)["passed"])
+
+    def test_observation_bound_must_not_change_the_result(self):
+        sql = ("SELECT COUNT(*) AS n FROM dwd_loan_application l JOIN dwd_user_info u ON u.user_id = l.user_id "
+               "WHERE u.register_time >= '2026-01-01' AND u.register_time < '2026-07-01' "
+               "AND l.disbursement_time <= '2027-01-15 23:59:59'{}")
+        checklist = {"time_conditions": [{"time_event": "dwd_user_info.register_time", "time_event_explicit": True,
+                                          "evidence_text": "注册", "start": "2026-01-01", "end_exclusive": "2026-07-01"}]}
+        self.assertTrue(self.verify(sql.format(" AND l.loan_status = 'disbursed'"), **checklist)["passed"])
+        self.assertFalse(self.verify(sql.format(""), **checklist)["passed"])
 
     def test_single_day_on_history_table_requires_the_valid_version(self):
         sql = "SELECT COUNT(DISTINCT user_id) FROM dwd_user_risk_level_hist WHERE risk_level = 'A' AND {}"
@@ -297,6 +327,71 @@ class Group3Wave1Tests(unittest.TestCase):
             fixed = self.verify(query, metrics=metrics)
             self.assertFalse(fixed["passed"])
             self.assertTrue(self.verify(query + " WHERE loan_status = 'disbursed'", metrics=metrics)["passed"])
+
+    def test_intake_preserves_omitted_numeric_phrases_and_skips_covered_values(self):
+        question = "2026 年 12 期的放款本金总共多少？"
+        payload = {"intent": "data_query", "metrics": [{"raw_text": "放款本金", "metric_id": "loan_suc_amt"}]}
+        caller = Mock(return_value={"content": json.dumps(payload)})
+        intake = analyze_and_route(question, self.catalog, llm_caller=caller)
+        self.assertEqual(intake["checklist"]["checklist_incomplete_terms"], ["12 期"])
+        supplement = json.loads(caller.call_args.args[2][-1]["content"])
+        self.assertEqual(supplement["遗漏词"], ["12 期"])
+
+        cases = (
+            ("筛选 6 个月、30 天、5000 元、10%、２．５ 万元", {}, ["6 个月", "30 天", "5000 元", "10%", "２．５ 万元"]),
+            (question, {**payload, "filters": [{"raw_text": "12 期", "field": "dwd_loan_application.term_months",
+                                                "operator": "=", "value": 12}]}, []),
+            ("排名前 5", {"sort_limit": {"order": "desc", "limit": 5}}, []),
+            ("FPD30/M1+", {"metrics": [{"raw_text": "FPD30", "metric_id": "risk_fpd30_amt_rate"},
+                                       {"raw_text": "M1+", "metric_id": "risk_m1_amt_rate"}]}, []),
+        )
+        for wording, checklist, expected in cases:
+            with self.subTest(wording=wording):
+                omissions = check_checklist_omissions(wording, checklist, self.catalog)
+                self.assertEqual(omissions["omitted_terms"], expected)
+
+    def test_tool_loop_retries_when_an_explicit_numeric_phrase_is_missing(self):
+        question = "2026 年 12 期的放款本金总共多少？"
+        checklist = {"metrics": [{"raw_text": "放款本金", "metric_id": "loan_suc_amt", "match": "exact"}],
+                     "time_conditions": [{"start": "2026-01-01", "end_exclusive": "2027-01-01"}],
+                     "checklist_incomplete_terms": ["2026 年", "12 期", "特殊统计范围"]}
+        missing = ("SELECT SUM(disbursed_amount) FROM dwd_loan_application WHERE loan_status = 'disbursed' "
+                   "AND disbursement_time >= '2026-01-01' AND disbursement_time < '2027-01-01'")
+        complete = missing + " AND term_months = 12"
+        caller = Mock(side_effect=[_response(calls=[_tool("submit_answer", missing)]),
+                                   _response(calls=[_tool("submit_answer", complete)])])
+        result = run_tool_loop(question, checklist, self.catalog, self.connector, llm_caller=caller)
+        self.assertFalse(result["first_submit_passed"])
+        self.assertTrue(result["retry_passed"], result)
+        self.assertEqual(result["sql"], complete)
+        retry = "\n".join(message.get("content") or "" for message in caller.call_args.args[2])
+        self.assertIn("问句包含明确的数值条件「12 期」", retry)
+        self.assertNotIn("明确的数值条件「2026 年」", retry)
+        blocked = self.verify(missing, question=question, **checklist)
+        self.assertIn("V4", {issue["rule_id"] for issue in blocked["issues"] if issue["severity"] == "failed"})
+        passed = self.verify(complete, question=question, **checklist)
+        self.assertTrue(passed["passed"], passed["issues"])
+        self.assertEqual(passed["advisory_hints"][0]["terms"], ["特殊统计范围"])
+
+    def test_numeric_terms_accept_literals_scaling_and_metric_labels(self):
+        cases = (
+            ("排名前 5", "SELECT register_time FROM dwd_user_info ORDER BY register_time DESC LIMIT 5"),
+            ("MOB 2", "SELECT COUNT(*) FROM dws_risk_vintage_monthly WHERE mob = 2"),
+            ("2026 年", "SELECT COUNT(*) FROM dwd_user_info WHERE register_time >= '2026-01-01' "
+                       "AND register_time < '2027-01-01'"),
+            ("12 期", "SELECT COUNT(*) FROM dwd_loan_application WHERE term_months = '12'"),
+            ("2.5 万元", "SELECT COUNT(*) FROM dwd_loan_application WHERE disbursed_amount >= 25000"),
+            ("5 千元", "SELECT COUNT(*) FROM dwd_loan_application WHERE disbursed_amount >= 5000"),
+            ("10%", "SELECT COUNT(*) FROM dwd_loan_application WHERE disbursed_amount > 0.1"),
+            ("FPD30/M1+", "SELECT COUNT(*) FROM dwd_loan_application"),
+        )
+        for term, sql in cases:
+            with self.subTest(term=term):
+                result = self.verify(sql, question=term, checklist_incomplete_terms=[term])
+                self.assertTrue(result["passed"], result["issues"])
+        incorrect = ("SELECT COUNT(*) FROM dwd_loan_application WHERE term_months IN (120, '112') "
+                     "AND disbursement_time <= '2026-12-31 23:59:59'")
+        self.assertFalse(self.verify(incorrect, checklist_incomplete_terms=["12 期"])["passed"])
 
     def test_literal_equivalent_cleaning_accepts_case_and_rejects_raw_or_partial(self):
         case = ("CASE action_type WHEN '短信' THEN 'sms' WHEN 'PHONE' THEN 'phone' "
