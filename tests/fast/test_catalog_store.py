@@ -11,7 +11,8 @@ from unittest.mock import patch
 from catalog import CatalogStore
 from db_connector import SQLiteConnector
 from project_paths import CATALOG_DIR
-from tools.build_unified_catalog import build_catalog, write_json
+from tools.build_unified_catalog import write_json
+from tools.migrate_catalog_v2 import FILES, migrate
 
 
 class TestCatalogStore(unittest.TestCase):
@@ -26,6 +27,9 @@ class TestCatalogStore(unittest.TestCase):
         revisions = CATALOG_DIR / "revisions"
         initial = revisions / "rev_0000_init"
         shutil.copytree(initial, directory)
+        data = migrate({key: json.loads((directory / name).read_bytes()) for key, name in FILES.items()})
+        for key, name in FILES.items():
+            write_json(directory / name, data[key])
         shutil.copytree(initial, directory / "revisions" / initial.name)
         first = (revisions / "changelog.jsonl").read_bytes().splitlines(keepends=True)[0]
         (directory / "revisions" / "changelog.jsonl").write_bytes(first)
@@ -48,7 +52,8 @@ class TestCatalogStore(unittest.TestCase):
         self.assertEqual(len(self.store.list_metrics("all")), 98)
 
         product = self.store.get_field("dim_loan_product", "product_id")
-        self.assertEqual(product["rollup_parent"], "product_type")
+        self.assertIn("product_type", product["description"])
+        self.assertNotIn("rollup_parent", product)
         snapshot = CATALOG_DIR / "revisions/rev_0000_init"
         for name in ("entities.json", "relations.json", "metrics.json", "enums_and_cleaning.json",
                      "policies_and_rules.json", "handbook.md"):
@@ -65,14 +70,12 @@ class TestCatalogStore(unittest.TestCase):
         path = directory / "entities.json"
         entities = json.loads(path.read_text(encoding="utf-8"))
         field = entities["tables"]["dwd_user_info"]["fields"]["user_id"]
-        field.update(name_source="manual", business_name="人工业务名", short_aliases=["人工别名"],
-                     review_status="approved", review_priority=2.5)
+        field.update(business_name="人工业务名", aliases=["人工别名"], review_status="approved")
         write_json(path, entities)
         self.assertTrue(store.reload_if_changed())
         self.assertEqual(store.get_field("dwd_user_info", "user_id")["business_name"], "人工业务名")
-        build_catalog(directory)
-        result = store.get_field("dwd_user_info", "user_id")
-        self.assertEqual(result, field)
+        result = CatalogStore(directory).get_field("dwd_user_info", "user_id")
+        self.assertEqual(result, {**field, "sensitive": False, "exposed": True})
         self.assertEqual(snapshot.read_bytes(), initial)
 
     def test_invalid_catalog_reports_filename_and_recovers(self):

@@ -372,8 +372,7 @@ def run_attribution_loop(question, checklist, catalog, connector, *, as_of, cont
             "或用 dry_run_sql 试跑交叉客群的漏斗环节和两期表现，随后立即调用 submit_attribution_report。"
             "试跑证据只验证可执行性，引用后报告会标为部分证据未核实。"
         )},
-        {"role": "user", "content": dump_json({"问句": question, **prompt_base, "变化表": summaries, "分组行字段顺序": _ROW_COLUMNS,
-                                             "取数指导": catalog._data["policies"].get("attribution_guidance", [])})},
+        {"role": "user", "content": dump_json({"问句": question, **prompt_base, "变化表": summaries, "分组行字段顺序": _ROW_COLUMNS})},
     ]
     schemas = toolbox.openai_tool_schemas([
         "search_catalog", "get_table_detail", "get_metric_detail", "lookup_field_values", "find_join_paths",

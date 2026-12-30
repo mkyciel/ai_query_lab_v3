@@ -154,7 +154,10 @@ def _metric_terms():
 def _enum_terms():
     path = CATALOG_DIR / "enums_and_cleaning.json"
     if path.is_file():
-        enums = _read_json(path)["enums"].values()
+        values = _read_json(path)
+        enums = (entry["values"] for entry in values["enum_dicts"].values()) if "enum_dicts" in values else (
+            values["enums"].values()
+        )
     else:
         entities = _read_json(LEGACY_V2_PLATFORM_DIR / "ontology" / "obda_mappings_v2.json")
         enums = (field["enum"] for table in entities["classes"].values() for field in table["fields"].values())

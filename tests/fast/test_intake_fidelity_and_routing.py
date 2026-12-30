@@ -28,10 +28,10 @@ class IntakeFidelityAndRoutingTests(unittest.TestCase):
             name = f"mock_calendar_{index:03d}"
             distractors[name] = {
                 "name": f"外部月度维度{index}",
-                "search_aliases": ["优惠券", "用户", "营销活动", "产品类别"],
+                "aliases": ["优惠券", "用户", "营销活动", "产品类别"],
                 "fields": {
                     "month": {"business_name": "按月", "semantic_role": "time", "time_grain": "month",
-                              "short_aliases": ["按月", "每个月", "按入催月份"]},
+                              "aliases": ["按月", "每个月", "按入催月份"]},
                     "product_id": {"business_name": "产品", "semantic_role": "dimension"},
                 },
             }

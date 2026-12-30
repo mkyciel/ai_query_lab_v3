@@ -983,7 +983,7 @@ class GovernanceTests(unittest.TestCase):
         for name, content in self.original.items():
             self.assertEqual((self.catalog / name).read_bytes(), content, name)
 
-    def test_all_fourteen_classes_save_reload_and_rollback(self):
+    def test_governance_classes_save_reload_and_rollback(self):
         table, column = self.table, self.column
         field = {"table": table, "column": column}
         key = f"{table}.{column}"
@@ -994,8 +994,6 @@ class GovernanceTests(unittest.TestCase):
         self.assertEqual(len(self.metadata("snapshot")["tables"]), 20)
         security = deepcopy(data["security_rules"])
         security["rules"][0]["answer_text"] = "治理验证拒答话术"
-        example = deepcopy(data["intent_examples"]["examples"])
-        example["attribution_analysis"].append("治理波动示例")
         domains = deepcopy(data["domains_and_period"])
         domains["domains"].append({"id": "governance_validation", "name": "治理验证域"})
         domains.update(default_as_of="2027-01-14", confirmed_period_change=True)
@@ -1005,25 +1003,26 @@ class GovernanceTests(unittest.TestCase):
         operations = [
             ("fields/update", {**field, "patch": {"business_name": "治理验证字段"}, "mark_reviewed": True},
              lambda: self.store.get_field(table, column)["business_name"] == "治理验证字段"),
-            ("enums/upsert", {**field, "enum_map": {"TST": {"label": "治理验证取值"}}},
-             lambda: self.store.get_enum_and_cleaning(table, column)["enums"]["TST"]["label"] == "治理验证取值"),
-            ("cleaning/upsert", {"rule": {"rule_id": "governance_clean", "mode": "lower_trim", "table": table, "field": column}},
-             lambda: any(row["rule_id"] == "governance_clean" for row in self.store._data["values"]["cleaning_rules"])),
+            ("enum-dicts/upsert", {"dict_id": "governance_test", "name": "治理验证字典",
+                                   "values": {"TST": {"label": "治理验证取值"}}},
+             lambda: self.store._data["values"]["enum_dicts"]["governance_test"]["values"]["TST"]["label"] == "治理验证取值"),
+            ("cleaning/upsert", {"rule": {"mode": "expression", "expression": "lower(trim(col))",
+                                          "targets": [{"table": table, "field": column}], "note": "治理验证清洗"}},
+             lambda: any(row.get("note") == "治理验证清洗" for row in self.store._data["values"]["cleaning_rules"])),
             ("metrics/upsert", {"metric_payload": {"metric_id": "governance_count", "name": "治理测试计数",
                                                   "source_table": table, "primary_tables": [table],
                                                   "aggregation": "COUNT", "measure_expr": "*"}},
              lambda: self.store.get_metric("governance_count")["name"] == "治理测试计数"),
-            ("relations/upsert", {"relation_payload": {"relation_id": "governance_relation", "source": "custom",
+            ("relations/upsert", {"relation_payload": {"source": "custom",
                                                         "from_table": table, "to_table": table, "cardinality": "1:1",
                                                         "join_columns": [{"from_column": column, "to_column": self.other}],
-                                                        "label": "治理测试关联"}},
-             lambda: any(row["relation_id"] == "governance_relation" for row in self.store._data["relations"]["relations"])),
+                                                        "note": "治理测试关联"}},
+             lambda: any(row.get("note") == "治理测试关联" for row in self.store._data["relations"]["relations"])),
             (f"tables/{table}", {"patch": {"name": "治理验证表", "description": "治理测试表说明",
-                                           "notes": ["治理验证备注"], "usage_scope": "explicit_only",
-                                           "source_aliases": ["治理测试来源"], "search_aliases": ["治理测试检索"],
-                                           "field_relationships": [{"fields": [column], "description": "验证说明"}]}},
+                                           "notes": [{"text": "治理验证备注", "fields": [column]}], "usage_scope": "explicit_only",
+                                           "aliases": ["治理测试来源", "治理测试检索"]}},
              lambda: self.store.get_table(table)["name"] == "治理验证表" and
-             self.metadata(f"tables/{table}")["notes"] == ["治理验证备注"]),
+             self.metadata(f"tables/{table}")["notes"] == [{"text": "治理验证备注", "fields": [column]}]),
             ("quality-rules", {"system_rules": {"physical_schema_drift": False, "primary_key_uniqueness": False,
                                                "foreign_key_integrity": False},
                                "custom_rules": [{"rule_id": "check_sample", "name": "治理体检",
@@ -1036,12 +1035,6 @@ class GovernanceTests(unittest.TestCase):
             ("security-rules", security,
              lambda: self.store._data["policies"]["guardrail_rules"]["security_rules"][0]["answer_text"]
              == "治理验证拒答话术"),
-            ("intent-examples", {"examples": example},
-             lambda: "治理波动示例" in json.loads(intake_router._intake_messages(
-                 "治理波动示例", "2027-01-15", self.store, "all", {},
-             )[1]["content"])["意图例句"]["attribution_analysis"]),
-            ("attribution-guidance", {"attribution_guidance": ["按已登记口径核对变化。"]},
-             lambda: self.store._data["policies"]["attribution_guidance"] == ["按已登记口径核对变化。"]),
             ("domains-and-period", domains,
              lambda: self.store._data["policies"]["default_as_of"] == "2027-01-14"
              and self.store._data["policies"]["domains"][-1]["id"] == "governance_validation"),
@@ -1059,7 +1052,7 @@ class GovernanceTests(unittest.TestCase):
     def _excel_cycle(self):
         exported = self.metadata("export.xlsx?scope=all", binary=True)
         book = load_workbook(BytesIO(exported))
-        self.assertEqual(book.sheetnames, ["字段目录", "字段取值", "同义词组"])
+        self.assertEqual(book.sheetnames, ["字段目录", "枚举字典", "同义词组"])
         sheet = book["字段目录"]
         fields = [(row[0].value, row[1].value, row[3]) for row in sheet.iter_rows(min_row=2)
                   if row[0].value == self.table and row[1].value in {self.column, self.other}]
@@ -1103,7 +1096,7 @@ class GovernanceTests(unittest.TestCase):
         self.assertEqual(applied["revision"], before + 2)
         self.assertTrue(self.store.reload_if_changed())
         for index, (table, column, _) in enumerate(fields):
-            self.assertEqual(self.store.get_field(table, column)["short_aliases"], [f"治理批量字段名{index}"])
+            self.assertEqual(self.store.get_field(table, column)["aliases"], [f"治理批量字段名{index}"])
         self.assertEqual(self.store._data["policies"]["synonym_groups"][-1], ["治理导入词", "治理导入别名"])
         self.rollback()
         book.close()
@@ -1123,7 +1116,9 @@ class GovernanceTests(unittest.TestCase):
             self.metadata("security-rules", attack, status=400)
         self.metadata("quality-rules", {"custom_rules": [{"rule_id": "unsafe", "name": "写入规则", "sql": "DROP TABLE x",
                                                          "severity": "warning", "description": "应拒绝"}]}, status=400)
-        self.metadata("attribution-guidance", {"guidance": [f"查询 {next(iter(core_sensitive_columns()))}"]}, status=400)
+        for route in ("intent-examples", "attribution-guidance"):
+            self.metadata(route, {}, status=404)
+            self.metadata(route, status=404)
         self.metadata("domains-and-period", {"default_as_of": "2027-02-01"}, status=400)
         used_domain = self.initial["entities"]["tables"][self.table]["domain_id"]
         impact = self.metadata("impact", {"target_type": "domain", "target_id": used_domain})

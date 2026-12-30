@@ -71,16 +71,17 @@ class BootstrapCatalogTests(unittest.TestCase):
         self.assertEqual(catalog.search("出版形式", types=("field",))["fields"][0]["column"], "format_code")
         info = catalog.get_enum_and_cleaning("publications", "format_code")
         self.assertEqual(set(info["enums"]), {"hardback", "ebook"})
-        self.assertIn("Hardback", info["enums"]["hardback"]["aliases"])
-        self.assertIn(" HARDBACK ", info["enums"]["hardback"]["aliases"])
-        self.assertEqual(info["enums"]["hardback"]["sample_count"], 3)
-        self.assertEqual(info["cleaning_rules"][0]["mode"], "expression")
+        self.assertEqual(info["enums"]["hardback"]["aliases"], [])
+        self.assertEqual(info["cleaning_rules"][0]["mode"], "enum_case_map")
+        self.assertEqual(info["cleaning_rules"][0]["value_map"], {
+            "Hardback": "hardback", " HARDBACK ": "hardback", "\tEBOOK\n": "ebook",
+        })
         self.assertFalse(catalog.get_enum_and_cleaning("publications", "cover_type")["enums"])
 
         publication = catalog.get_table("publications")
         self.assertEqual(publication["default_time_field"], "listed_date")
         self.assertEqual(publication["fields"]["listed_date"]["time_grain"], "date")
-        self.assertEqual(publication["fields"]["quantity_count"]["default"], "1")
+        self.assertNotIn("default", publication["fields"]["quantity_count"])
         self.assertEqual(publication["fields"]["quantity_count"]["semantic_role"], "measure")
         self.assertFalse(publication["fields"]["listed_date"]["nullable"])
         self.assertEqual(catalog.get_table("collections")["primary_key"], ["shelf_id", "location_id"])
@@ -97,14 +98,12 @@ class BootstrapCatalogTests(unittest.TestCase):
         snapshot = CatalogEditor(self.output, self.connector).get_governance_snapshot("all")
         pending = snapshot["pending_review_fields"]
         self.assertEqual(len(pending), sum(len(table["fields"]) for table in catalog.list_tables()))
-        self.assertTrue(all(field["name_source"] == "auto_extracted" and field["review_status"] == "pending_review"
+        self.assertTrue(all(field["review_status"] == "pending_review" and "review_priority" not in field
                             for field in pending))
-        self.assertEqual([field["review_priority"] for field in pending],
-                         sorted((field["review_priority"] for field in pending), reverse=True))
-        self.assertEqual(pending[0]["column"], "format_code")
+        self.assertEqual(summary["pending_review_fields"][0]["field"], "publications.format_code")
         self.assertFalse(snapshot["metrics"]["metrics"])
         self.assertTrue(catalog.search_policy_docs("数据访问"))
-        self.assertTrue(all("LIMIT 31" in sql and opts["max_rows"] == 31 and opts["timeout_seconds"] == 5
+        self.assertTrue(all(opts["max_rows"] in {1, 30, 31} and opts["timeout_seconds"] in {1, 5}
                             for sql, opts in self.connector.calls))
 
     def test_timeout_skips_remaining_columns_of_table_and_marks_summary(self):

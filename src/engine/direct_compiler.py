@@ -12,13 +12,11 @@ from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.scope import traverse_scope, walk_in_scope
 
 if __package__ == "src.engine":
-    from ..catalog.store import CatalogStore, _FORMULA_REF
-    from ..project_paths import DEFAULT_AS_OF
+    from ..catalog.store import CatalogStore, _FORMULA_REF, cleaning_expression
     from ..security_policy import SQLExecutionError, _validate_readonly_sql, sql_identifier
     from ..time_resolver import extract_time_coverage, normalize_period_bounds
 else:
-    from catalog.store import CatalogStore, _FORMULA_REF
-    from project_paths import DEFAULT_AS_OF
+    from catalog.store import CatalogStore, _FORMULA_REF, cleaning_expression
     from security_policy import SQLExecutionError, _validate_readonly_sql, sql_identifier
     from time_resolver import extract_time_coverage, normalize_period_bounds
 
@@ -28,6 +26,8 @@ class DirectCompilationError(ValueError):
 
 
 _COMPARISONS = {"=", "!=", ">", ">=", "<", "<="}
+_SQLITE_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+_SQLITE_UPPER = str.maketrans("abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
 _AGGREGATIONS = {"COUNT", "COUNT_DISTINCT", "SUM", "AVG"}
 
 
@@ -61,55 +61,65 @@ def _conjunction(terms):
 
 
 def _enum_code(value, info):
-    if not isinstance(value, str):
+    if not isinstance(value, str) or value in info["enums"]:
         return value
     target = value.strip().lower()
-    matches = [
+    matches = {
         code for code, entry in info["enums"].items()
         if target in {str(term).strip().lower() for term in (code, entry.get("label"), *entry.get("aliases", ()))
                       if term is not None}
-    ]
-    if target in info["enums"]:
-        return target
-    return matches[0] if len(matches) == 1 else value
+    }
+    matches.update(code for rule in info["cleaning_rules"] for dirty, code in rule.get("value_map", {}).items()
+                   if dirty.strip().lower() == target)
+    return next(iter(matches)) if len(matches) == 1 else value
 
 
 def _cleaning_rules(info):
-    return [rule for rule in info["cleaning_rules"] if rule.get("mode") != "guidance"]
-
-
-def _raw_enum_aliases(entry, rule):
-    query_only = {alias.strip().casefold() for alias in rule.get("query_only_aliases", ())}
-    return [alias for alias in entry.get("aliases", ()) if alias.strip().casefold() not in query_only]
+    return info["cleaning_rules"]
 
 
 def _cleaned_column(column, info):
     for rule in _cleaning_rules(info):
         mode = rule.get("mode")
+        fallback = rule.get("fallback")
         if mode == "enum_case_map":
-            normalized = f"lower(trim({column}))"
-            branches = []
-            for code, entry in info["enums"].items():
-                terms = sorted({str(term).strip().lower() for term in
-                                (code, entry.get("label"), *_raw_enum_aliases(entry, rule)) if term is not None})
-                values = ", ".join(map(_literal, terms))
-                branches.append(f"WHEN {normalized} IN ({values}) THEN {_literal(code)}")
-            if not branches:
-                raise DirectCompilationError("枚举清洗规则未配置规范值")
-            fallback = rule.get("fallback")
-            fallback = normalized if fallback is None else _literal(fallback)
-            column = f"CASE WHEN {column} IS NULL THEN NULL {' '.join(branches)} ELSE {fallback} END"
-        elif mode == "lower_trim":
-            column = f"lower(trim({column}))"
+            normalized = f"lower(trim({column}, char(9, 10, 11, 12, 13, 32)))"
+            terms = {}
+            canonical = dict.fromkeys([*info["enums"], *rule["value_map"].values()])
+            for code in canonical:
+                terms.setdefault(code.strip(" \t\n\r\v\f").translate(_SQLITE_LOWER), code)
+            terms.update((dirty.strip(" \t\n\r\v\f").translate(_SQLITE_LOWER), code) for dirty, code in rule["value_map"].items())
+            branches = [f"WHEN {column} COLLATE BINARY = {_literal(code)} THEN {_literal(code)}" for code in canonical]
+            branches.extend(f"WHEN {normalized} = {_literal(dirty)} THEN {_literal(code)}" for dirty, code in terms.items())
+            otherwise = column if fallback is None else _literal(fallback)
+            column = f"CASE WHEN {column} IS NULL THEN NULL {' '.join(branches)} ELSE {otherwise} END"
         elif mode == "expression":
-            field = rule["field"].casefold()
-            template = _parse(rule["rule"])
-            column = template.transform(
-                lambda node: _parse(column) if isinstance(node, exp.Column) and node.name.casefold() == field else node
-            ).sql(dialect="sqlite")
+            column = cleaning_expression(rule, _parse(column)).sql(dialect="sqlite")
+            if fallback is not None:
+                column = f"COALESCE(({column}), {_literal(fallback)})"
         else:
             raise DirectCompilationError("目录配置了当前直算不支持的清洗规则")
     return column
+
+
+def _normalize_text_literal(value, rule):
+    node = cleaning_expression(rule, exp.column("_value"))
+    operations = []
+    while isinstance(node, (exp.Lower, exp.Upper, exp.Trim)):
+        if any(argument is not None for key, argument in node.args.items() if key != "this"):
+            return value
+        operations.append(type(node))
+        node = node.this
+    if not isinstance(node, exp.Column) or node.name != "_value":
+        return value
+    for operation in reversed(operations):
+        if operation is exp.Trim:
+            value = value.strip(" ")
+        elif operation is exp.Lower:
+            value = value.translate(_SQLITE_LOWER)
+        else:
+            value = value.translate(_SQLITE_UPPER)
+    return value
 
 
 def _filter_sql(column, condition, info):
@@ -117,9 +127,10 @@ def _filter_sql(column, condition, info):
 
     def normalized(item):
         item = _enum_code(item, info)
-        if isinstance(item, str) and any(rule.get("mode") in {"lower_trim", "expression"}
-                                         for rule in _cleaning_rules(info)):
-            item = item.strip().lower()
+        if isinstance(item, str):
+            for rule in _cleaning_rules(info):
+                if rule["mode"] == "expression":
+                    item = _normalize_text_literal(item, rule)
         return _literal(item)
 
     if operator in _COMPARISONS:
@@ -241,7 +252,7 @@ def _bind(tree, bindings):
 
 
 def _current_as_of(catalog):
-    return catalog._data["policies"].get("default_as_of") or DEFAULT_AS_OF
+    return catalog.effective_as_of()
 
 
 _STOCK_MODES = {"current_only", "point_in_time"}
@@ -300,7 +311,7 @@ def _scalar_custom(metric, catalog, conditions, observed):
     ranged = [item for item in conditions if item.get("time_mode") != "as_of_snapshot"]
     if len(ranged) > 1 or any(item.get("time_event") not in (None, "", default) for item in conditions):
         raise DirectCompilationError("自定义指标需要一个登记时间口径")
-    period = catalog._data["policies"].get("business_period") or catalog._data["metrics"]["business_period"]
+    period = catalog.effective_period()
     bindings = {"as_of": observed, "period_start": period["start_date"], "period_end": period["end_date"]}
     placeholders = {node.name for node in tree.find_all(exp.Placeholder)}
     if ranged:

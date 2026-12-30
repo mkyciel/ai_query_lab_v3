@@ -14,8 +14,10 @@ from inspect import signature
 from itertools import combinations, islice
 from time import monotonic
 
+from sqlglot import exp
+
 if __package__:
-    from .catalog.store import CatalogStore, _text
+    from .catalog.store import CatalogStore, _text, cleaning_expression
     from .db_connector import QueryContext, QueryTimeoutError, SQLiteConnector, _lookup_text
     from .project_paths import DEFAULT_AS_OF
     from .security_policy import (
@@ -24,7 +26,7 @@ if __package__:
     )
     from .time_resolver import normalize_period_bounds
 else:
-    from catalog.store import CatalogStore, _text
+    from catalog.store import CatalogStore, _text, cleaning_expression
     from db_connector import QueryContext, QueryTimeoutError, SQLiteConnector, _lookup_text
     from project_paths import DEFAULT_AS_OF
     from security_policy import (
@@ -96,8 +98,9 @@ def openai_tool_schemas(tool_names: list[str] | None = None) -> list[dict]:
     return schemas
 
 
-def _json(value):
-    return json.dumps(value, ensure_ascii=False, allow_nan=False, default=str)
+def _json(value, *, compact=False):
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, default=str,
+                      separators=(",", ":") if compact else None)
 
 
 def _error(code, message, **details):
@@ -108,14 +111,18 @@ def _preview(value, size):
     return value if len(value) <= size else value[:size - 1] + "…"
 
 
-def _clip(result, budget, *, drop=(), notice=_TRUNCATION):
+def _clip(result, budget, *, drop=(), notice=_TRUNCATION, count_bytes=True):
     """保留有效 JSON，优先按指定顺序移除完整条目。"""
-    if len(_json(result).encode("utf-8")) <= budget and not result.get("truncated"):
+    def size():
+        payload = _json(result, compact=not count_bytes)
+        return len(payload.encode("utf-8")) if count_bytes else len(payload)
+
+    if size() <= budget and not result.get("truncated"):
         return result
     result.update(truncated=True, truncation_notice=notice)
     for key in drop:
         entries = result.get(key)
-        while entries and len(_json(result).encode("utf-8")) > budget:
+        while entries and size() > budget:
             if isinstance(entries, dict):
                 entries.pop(next(reversed(entries)))
             else:
@@ -123,7 +130,7 @@ def _clip(result, budget, *, drop=(), notice=_TRUNCATION):
     if "rows" in result and result.get("total_fetched_truncated") is not None:
         result["total_fetched_truncated"] |= result["row_count"] > len(result["rows"])
         result["row_count"] = len(result["rows"])
-    while len(_json(result).encode("utf-8")) > budget:
+    while size() > budget:
         candidates = []
 
         def collect(value):
@@ -339,28 +346,31 @@ class UnifiedToolbox:
                         summary.update(default_time_field=None, latest_data_date=None)
                     table = self.catalog.get_table(summary["table"]) or {}
                     hidden = {column for column in table.get("fields", {}) if self._denied(summary["table"], column)}
-                    summary.update(_hide_identifiers({key: summary[key] for key in ("description", "notes")}, hidden))
-        notice = "检索结果已截断，请使用更具体的关键词"
-        if result["truncated"] or len(_json(result)) > 4000:
-            result.update(truncated=True, truncation_notice=notice)
-        while len(_json(result)) > 4000:
-            lowest = min((key for key in _CATALOG_LIMITS if result[key]),
-                         key=lambda key: result[key][-1].get("score", 0))
-            result[lowest].pop()
+                    summary.update(_hide_identifiers(_select(summary, ("description", "notes")), hidden))
         tables = {item["table"] for key in ("tables", "fields", "enums") for item in result[key]}
         tables.update(table for item in result["metrics"] for table in item.get("primary_tables", ()))
-        classes = {(self.catalog.get_table(table) or {}).get("class_id") for table in tables}
         policies = self.catalog._data["policies"]
         related = {
             "selection_notes": [note for note in policies.get("selection_notes", ())
                                 if tables.intersection(re.findall(r"\b(\w+)\.\w+\b", note))],
             "table_selection_policies": [item for item in policies.get("table_selection_policies", ())
-                                         if classes.intersection([*item.get("preferred_classes", ()),
-                                                                     item.get("override_class")])],
+                                         if tables.intersection([*item.get("preferred_tables", ()),
+                                                                     item.get("override_table")])],
         }
-        for key, items in related.items():
-            if items and len(_json({**result, key: items})) <= 4000:
-                result[key] = items
+        result.update({key: items for key, items in related.items() if items})
+        budget = 4000
+        notice = "检索结果已截断，请使用更具体的关键词"
+        if result["truncated"] or len(_json(result).encode("utf-8")) > budget:
+            result.update(truncated=True, truncation_notice=notice)
+        while len(_json(result).encode("utf-8")) > budget:
+            lowest = min(
+                ((key, index, item) for key in _CATALOG_LIMITS for index, item in enumerate(result[key])),
+                key=lambda candidate: (candidate[2].get("score", 0), -candidate[1]), default=None,
+            )
+            if lowest is None:
+                return _clip(result, budget, drop=("table_selection_policies", "selection_notes"), notice=notice)
+            key, index, _ = lowest
+            result[key].pop(index)
         return result
 
     @staticmethod
@@ -370,9 +380,12 @@ class UnifiedToolbox:
             summary = {key: entry.get(key) for key in ("table", "name", "description", "default_time_field",
                                                       "latest_data_date", "usage_scope", "score")}
             summary["usage_scope"] = summary["usage_scope"] or "default"
-            summary["notes"] = _preview("；".join(map(str, notes)) if isinstance(notes, list) else str(notes), 120)
+            if isinstance(notes, list):
+                notes = "；".join(note["text"] for note in notes if not note.get("fields") and note.get("text"))
+            if notes:
+                summary["notes"] = _preview(notes, 120)
         elif kind == "fields":
-            summary = _select(entry, ("table", "column", "business_name", "short_aliases",
+            summary = _select(entry, ("table", "column", "business_name", "aliases",
                                       "semantic_role", "description", "score"))
         elif kind == "metrics":
             summary = _select(entry, ("metric_id", "name", "default_time_field", "primary_tables", "score"))
@@ -403,19 +416,23 @@ class UnifiedToolbox:
         for column, field in table["fields"].items():
             if column not in allowed or field.get("status") != "active":
                 continue
-            item = _select(field, ("column", "business_name", "short_aliases", "type",
-                                   "semantic_role", "time_role", "description"))
+            item = _select(field, ("business_name", "type", "semantic_role"))
             item["column"] = column
-            if isinstance(item.get("description"), str):
-                shortened |= len(item["description"]) > 120
-                item["description"] = _preview(item["description"], 120)
+            for key in ("aliases", "time_grain"):
+                if field.get(key):
+                    item[key] = field[key]
+            if field.get("is_technical_time") is True:
+                item["is_technical_time"] = True
+            description = field.get("description")
+            if isinstance(description, str) and description and description != field.get("business_name"):
+                shortened |= len(description) > 120
+                item["description"] = _preview(description, 120)
             active.append(item)
         deprecated = [
-            {"column": item["column"], "replaced_by": item.get("replaced_by") if item.get("replaced_by") in allowed else None}
-            for item in table.get("deprecated_fields", []) if item["column"] in allowed
+            item for item in table.get("deprecated_fields", []) if item["column"] in allowed
         ]
         table_info = _select(table, ("table", "name", "description", "default_time_field",
-                                     "primary_key", "source_aliases", "usage_scope"))
+                                     "primary_key", "aliases", "usage_scope"))
         if table_info.get("default_time_field") not in allowed:
             table_info["default_time_field"] = None
         interval = table.get("validity_interval") or {}
@@ -430,28 +447,35 @@ class UnifiedToolbox:
         result = {
             "ok": True, "table": table_info, "latest_data_date": dates.get(table_name),
             "active_fields": active[:50], "deprecated_fields": deprecated,
-            "cleaning_rules": [], "field_relationships": [
-                rule for rule in table.get("field_relationships", []) if set(rule.get("fields", [])) <= allowed
-            ], "notes": table.get("notes") or [], "truncated": shortened or len(active) > 50,
+            "cleaning_rules": [], "notes": [
+                note for note in table.get("notes", []) if set(note.get("fields", [])) <= allowed
+            ], "truncated": shortened or len(active) > 50,
         }
-        if isinstance(result["notes"], str):
-            result["notes"] = [result["notes"]]
         if include_sample_enums:
             result["enum_mappings"] = {}
         for column in table["fields"]:
             if column not in allowed:
                 continue
             metadata = self.catalog.get_enum_and_cleaning(table_name, column)
-            result["cleaning_rules"].extend(metadata["cleaning_rules"])
+            for rule in metadata["cleaning_rules"]:
+                # 工具只展示所查字段，避免在宽表或跨表规则中展开其他目标。
+                item = dict(rule, targets=[{"table": table_name, "field": column}])
+                if rule["mode"] == "expression":
+                    item["expression"] = cleaning_expression(rule, exp.column(column, quoted=True)).sql(dialect="sqlite")
+                result["cleaning_rules"].append(item)
             if include_sample_enums and metadata["enums"]:
-                result["enum_mappings"][column] = metadata["enums"]
+                mappings = result["enum_mappings"]
+                mappings[column] = metadata["enums"]
+                if len(_json(mappings).encode("utf-8")) > 1000:
+                    del mappings[column]
+                    result["truncated"] = True
         # 说明和清洗文本可能含字段引用，和结构化字段使用同一隐藏规则。
-        for key in ("table", "active_fields", "cleaning_rules", "field_relationships", "notes", "enum_mappings"):
+        for key in ("table", "active_fields", "cleaning_rules", "notes", "enum_mappings"):
             if key in result:
                 result[key] = _hide_identifiers(result[key], hidden)
-        # 保留废弃列和清洗规则，优先去掉体积较大的枚举样本。
-        return _clip(result, 5000, drop=(
-            "enum_mappings", "notes", "field_relationships", "active_fields", "cleaning_rules", "deprecated_fields",
+        # 表详情按工具消息实际使用的紧凑 JSON 计算字符数，超限时先缩减枚举样本。
+        return _clip(result, 5000, count_bytes=False, drop=(
+            "enum_mappings", "active_fields", "notes", "cleaning_rules", "deprecated_fields",
         ))
 
     @_tracked
@@ -514,6 +538,10 @@ class UnifiedToolbox:
                     matched_aliases.extend(sorted(alias for alias in aliases
                                                   if "".join(_lookup_text(alias).split()) in terms))
                     variants.update(keys - {""})
+                    variants.update("".join(_lookup_text(dirty).split())
+                                    for rule in metadata["cleaning_rules"]
+                                    for dirty, standard in rule.get("value_map", {}).items() if standard == code)
+            variants.discard("")
             operand = f"lookup_text({column_sql})"
             if variants:
                 keys = {f"alias_{index}": value for index, value in enumerate(sorted(variants))}

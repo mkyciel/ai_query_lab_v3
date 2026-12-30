@@ -24,6 +24,7 @@ from catalog.store import CatalogStore
 from db_connector import SQLiteConnector
 from project_paths import CATALOG_DIR, DB_PATH, DEFAULT_AS_OF, EVAL_RUNS_DIR
 from security_policy import sql_identifier
+from tools.migrate_catalog_v2 import FILES, migrate
 
 
 class WebAppTests(unittest.TestCase):
@@ -43,6 +44,9 @@ class WebAppTests(unittest.TestCase):
         revisions = CATALOG_DIR / "revisions"
         initial = revisions / "rev_0000_init"
         shutil.copytree(initial, self.catalog)
+        data = migrate({key: json.loads((initial / name).read_bytes()) for key, name in FILES.items()})
+        for key, name in FILES.items():
+            (self.catalog / name).write_text(json.dumps(data[key], ensure_ascii=False, indent=2) + "\n")
         shutil.copytree(initial, self.catalog / "revisions" / initial.name)
         first = (revisions / "changelog.jsonl").read_bytes().splitlines(keepends=True)[0]
         (self.catalog / "revisions" / "changelog.jsonl").write_bytes(first)
@@ -280,9 +284,8 @@ class WebAppTests(unittest.TestCase):
         self.assertEqual(len(snapshot["pending_review_fields"]), 51)
         self.assertEqual(len(snapshot["core_sensitive_columns"]), 5)
         self.assertEqual(len(snapshot["tables"]), 7)
-        self.assertIn("enums", snapshot["enums_and_cleaning"])
-        priorities = [item["review_priority"] for item in snapshot["pending_review_fields"]]
-        self.assertEqual(priorities, sorted(priorities, reverse=True))
+        self.assertIn("enum_dicts", snapshot["enums_and_cleaning"])
+        self.assertTrue(all("review_priority" not in item for item in snapshot["pending_review_fields"]))
         row = next(item for item in snapshot["pending_review_fields"] if not item.get("is_core_sensitive"))
         table, column = row["table"], row["column"]
         identifier = f"{table}.{column}"
@@ -296,7 +299,7 @@ class WebAppTests(unittest.TestCase):
         self.assertTrue(saved["ok"])
         after = self.metadata("snapshot?scope=phase1")
         self.assertEqual(len(after["pending_review_fields"]), 50)
-        self.assertEqual(after["tables"][table]["fields"][column]["name_source"], "manual")
+        self.assertNotIn("name_source", after["tables"][table]["fields"][column])
         updates = [{"table": field["table"], "column": field["column"], "mark_reviewed": True}
                    for field in after["pending_review_fields"]]
         self.metadata("fields/batch", {"updates": updates})
@@ -309,26 +312,30 @@ class WebAppTests(unittest.TestCase):
         restored = self.metadata("revisions/rollback", {"revision_id": "rev_0000_init"})
         self.assertEqual(restored["revision"], 4)
         self.assertEqual(len(self.metadata("snapshot?scope=phase1")["pending_review_fields"]), 51)
-        for path in baseline.iterdir():
-            self.assertEqual((self.catalog / path.name).read_bytes(), path.read_bytes())
+        data = migrate({key: json.loads((baseline / name).read_bytes()) for key, name in FILES.items()})
+        for key, name in FILES.items():
+            self.assertEqual(json.loads((self.catalog / name).read_bytes()), data[key])
+        for name in ("metrics.json", "handbook.md"):
+            self.assertEqual((self.catalog / name).read_bytes(), (baseline / name).read_bytes())
 
     def test_metadata_enums_cleaning_metrics_and_relations(self):
         row = self.editable_field()
         table, column = row["table"], row["column"]
-        payload = {"table": table, "column": column, "enum_map": {"A": {"label": "测试项", "aliases": ["示例"]}}}
-        self.metadata("enums/upsert", payload)
-        self.metadata("enums/upsert", {**payload, "enum_map": {
-            **payload["enum_map"], "B": {"label": "测试项"},
+        payload = {"dict_id": "web_test_dictionary", "name": "接口测试字典",
+                   "values": {"A": {"label": "测试项", "aliases": ["示例"]}}}
+        self.metadata("enum-dicts/upsert", payload)
+        self.metadata("enum-dicts/upsert", {**payload, "values": {
+            **payload["values"], "B": {"label": "测试项"},
         }}, status=409)
 
-        rule = {"rule_id": "web_test_rule", "table": table, "field": column, "mode": "expression",
-                "rule": f"trim({sql_identifier(column)})"}
+        rule = {"targets": [{"table": table, "field": column}], "mode": "expression",
+                "expression": f"trim({sql_identifier(column)})"}
         self.assertTrue(self.metadata("cleaning/preview", {"rule": rule})["ok"])
         self.assertEqual(self.metadata("revisions")[0]["revision"], 1)
-        self.metadata("cleaning/preview", {"rule": {**rule, "rule": "trim("}}, status=400)
-        self.metadata("cleaning/upsert", {"rule": rule})
-        self.metadata("cleaning/delete", {"rule_id": rule["rule_id"]})
-        self.metadata("cleaning/delete", {"rule_id": rule["rule_id"]}, status=404)
+        self.metadata("cleaning/preview", {"rule": {**rule, "expression": "trim("}}, status=400)
+        identifier = self.metadata("cleaning/upsert", {"rule": rule})["target_id"]
+        self.metadata("cleaning/delete", {"rule_id": identifier})
+        self.metadata("cleaning/delete", {"rule_id": identifier}, status=404)
 
         metric = {"metric_id": "web_test_metric", "name": "网页接口试算指标", "source_table": table,
                   "aggregation": "COUNT", "is_default": True, "conflict_group": "web_test_group",
@@ -340,10 +347,10 @@ class WebAppTests(unittest.TestCase):
         self.metadata("metrics/upsert", {"metric_payload": metric})
         self.metadata("metrics/delete", {"metric_id": metric["metric_id"]})
 
-        relation = {"relation_id": "web_test_relation", "from_table": table, "to_table": table, "cardinality": "1:1",
-                    "join_columns": [{"from_column": column, "to_column": column}], "label": "接口测试关系"}
-        self.metadata("relations/upsert", {"relation_payload": relation})
-        self.metadata("relations/delete", {"relation_id": relation["relation_id"]})
+        relation = {"from_table": table, "to_table": table, "cardinality": "1:1",
+                    "join_columns": [{"from_column": column, "to_column": column}], "note": "接口测试关系"}
+        identifier = self.metadata("relations/upsert", {"relation_payload": relation})["target_id"]
+        self.metadata("relations/delete", {"relation_id": identifier})
         physical = next(row for row in self.metadata("snapshot")["relations"]["relations"]
                         if row["source"] == "physical_fk")
         self.metadata("relations/delete", {"relation_id": physical["relation_id"]}, status=400)
@@ -524,7 +531,7 @@ class WebAppTests(unittest.TestCase):
     def test_distractor_evaluates_only_in_memory(self):
         before = {path.name: path.read_bytes() for path in self.catalog.glob("*.json")}
         data = self.read("/api/v3/distractor-eval", {"tables": {"test_decoy": {
-            "name": "占位干扰表", "description": "网页测试临时目录", "search_aliases": [], "fields": {},
+            "name": "占位干扰表", "description": "网页测试临时目录", "aliases": [], "fields": {},
         }}, "scope": "phase1"})
         self.assertEqual(data["distractor_count"], 1)
         self.assertIn("baseline_table_recall", data)

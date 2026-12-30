@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 from src.catalog.store import CatalogStore
 from src.db_connector import QueryContext, QueryTimeoutError, SQLiteConnector
+from src.intake_router import dump_json
 from src.toolbox import STAGE0_TOOLS, UnifiedToolbox, openai_tool_schemas
 from tools import stage0_tool_experiment as experiment
 
@@ -49,9 +50,12 @@ class ToolboxTests(unittest.TestCase):
         with patch.object(self.catalog, "search", return_value=entries):
             result = self.toolbox.search_catalog("查询", top_k=100)
         self.assertTrue(result["truncated"])
-        self.assertEqual(len(result["tables"]), 8)
+        self.assertTrue(result["tables"])
+        self.assertEqual([item["table"] for item in result["tables"]],
+                         [entry["table"] for entry in entries["tables"][:len(result["tables"])]])
+        self.assertLessEqual(len(result["tables"]), 8)
         self.assertLess(len(result["metrics"]), 8)
-        self.assert_budget(result, 4000)
+        self.assertLessEqual(len(json.dumps(result, ensure_ascii=False).encode("utf-8")), 4000)
 
     def test_table_detail_keeps_deprecated_and_hides_sensitive_fields(self):
         result = self.toolbox.get_table_detail("dwd_user_info")
@@ -70,6 +74,59 @@ class ToolboxTests(unittest.TestCase):
         self.assertIn("dwd_user_info", missing["candidates"])
         scoped = UnifiedToolbox(CatalogStore(scope="phase1"), self.connector, scope="all")
         self.assertEqual(len(scoped.catalog.get_scope_tables()), 20)
+
+    def test_table_detail_keeps_all_active_fields_with_sparse_metadata(self):
+        table_name = "dwd_repay_schedule"
+        table = self.catalog.get_table(table_name)
+        fields = {name: field for name, field in table["fields"].items() if field["status"] == "active"}
+        result = self.toolbox.get_table_detail(table_name)
+        self.assertGreater(len(fields), 20)
+        self.assertFalse(result["truncated"])
+        self.assertEqual([item["column"] for item in result["active_fields"]], list(fields))
+        self.assertLessEqual(len(dump_json(result)), 5000)
+        self.assertTrue(any(note.get("fields") for note in result["notes"]))
+        for item in result["active_fields"]:
+            field = fields[item["column"]]
+            for key in ("is_technical_time", "time_grain", "aliases"):
+                self.assertEqual(key in item, bool(field.get(key)), item["column"])
+            description = field.get("description")
+            self.assertEqual("description" in item, bool(description and description != field["business_name"]))
+
+    def test_catalog_search_reserves_byte_budget_for_selection_guidance(self):
+        table = "observations"
+        policies = {
+            "selection_notes": [f"{table}.value " + "应采用登记的统计口径。" * 20],
+            "table_selection_policies": [
+                {"preferred_tables": [table], "override_table": "summary", "guidance": "采用明细口径。" * 20},
+            ],
+        }
+        entries = {
+            "tables": [
+                {"table": table, "score": 50, "notes": [
+                    {"text": "表级提示"},
+                    {"text": "字段级说明不进入检索摘要", "fields": ["value"]},
+                ]},
+                {"table": "summary", "score": 49, "notes": [{"text": "字段口径", "fields": ["value"]}]},
+            ],
+            "fields": [
+                {"table": table, "column": f"value_{index}", "score": 40 - index, "description": "说明" * 60}
+                for index in range(12)
+            ],
+            "metrics": [{"metric_id": "low_score", "primary_tables": [table], "score": 1}],
+            "enums": [],
+        }
+        with patch.object(self.catalog, "search", return_value=entries), patch.dict(
+            self.catalog._data, {"policies": policies},
+        ):
+            result = self.toolbox.search_catalog("观测", top_k=12)
+        self.assertTrue(result["truncated"])
+        self.assertEqual(result["tables"][0]["notes"], "表级提示")
+        self.assertNotIn("notes", result["tables"][1])
+        self.assertEqual(result["selection_notes"], policies["selection_notes"])
+        self.assertEqual(result["table_selection_policies"], policies["table_selection_policies"])
+        self.assertEqual(result["metrics"], [])
+        self.assertEqual(result["fields"][0]["column"], "value_0")
+        self.assertLessEqual(len(json.dumps(result, ensure_ascii=False).encode("utf-8")), 4000)
 
     def test_table_field_description_and_count_limits(self):
         table = {

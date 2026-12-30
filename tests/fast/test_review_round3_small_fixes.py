@@ -102,7 +102,7 @@ class ReviewRound3SmallFixesTests(unittest.TestCase):
             table = entities["tables"]["orders"]
             self.assertIsNone(table["default_time_field"])
             self.assertNotEqual(table["fields"]["paid_on"]["semantic_role"], "time")
-            self.assertEqual(table["fields"]["paid_on"]["review_priority"], 95)
+            self.assertNotIn("review_priority", table["fields"]["paid_on"])
             self.assertTrue(any("非 ISO" in item["notice"] for item in summary["samples"]))
 
     def test_duplicate_metric_conflict_group_is_deduplicated(self):

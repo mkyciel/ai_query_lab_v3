@@ -18,11 +18,12 @@ from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.scope import Scope, traverse_scope, walk_in_scope
 
 if __package__ == "src":
-    from .catalog.store import CatalogStore, _grams, _has_term, _metric_tables, _text, measure_kind, unit_kind
+    from .catalog.store import (CatalogStore, _grams, _has_term, _metric_tables, _text, cleaning_expression, explicit_table_aliases,
+                                is_business_time, is_validity_column, measure_kind, unit_kind)
     from .db_connector import SQLiteConnector
     from .engine.direct_compiler import (
         DirectCompilationError, _cleaning_rules, _covered_filter, _current_as_of, _current_stock_snapshot,
-        _enum_code, _raw_enum_aliases, compile_direct_metric,
+        _enum_code, compile_direct_metric,
     )
     from .intake_router import (
         _COUNT_QUESTION, _GENERIC_MEAN, _QUANTITY,
@@ -36,11 +37,12 @@ if __package__ == "src":
     )
     from .time_resolver import _event_window, _shift_month, extract_time_coverage
 else:
-    from catalog.store import CatalogStore, _grams, _has_term, _metric_tables, _text, measure_kind, unit_kind
+    from catalog.store import (CatalogStore, _grams, _has_term, _metric_tables, _text, cleaning_expression, explicit_table_aliases,
+                                is_business_time, is_validity_column, measure_kind, unit_kind)
     from db_connector import SQLiteConnector
     from engine.direct_compiler import (
         DirectCompilationError, _cleaning_rules, _covered_filter, _current_as_of, _current_stock_snapshot,
-        _enum_code, _raw_enum_aliases, compile_direct_metric,
+        _enum_code, compile_direct_metric,
     )
     from intake_router import (
         _COUNT_QUESTION, _GENERIC_MEAN, _QUANTITY,
@@ -769,8 +771,7 @@ def _names_time_field(checklist, condition, catalog):
     entry = (catalog.get_field(table, column) or {}) if table else {}
     # 入口没有留下原文片段时，回到整句问题里找。
     text = str(condition.get("evidence_text") or checklist.get("question") or "") + str(condition.get("raw_text") or "")
-    names = [name for name in (entry.get("business_name"), *(entry.get("short_aliases") or ()),
-                               *(entry.get("time_aliases") or ())) if isinstance(name, str)]
+    names = [name for name in (entry.get("business_name"), *(entry.get("aliases") or ())) if isinstance(name, str)]
     spoken = re.findall(r"(?:按照?|以)([\u4e00-\u9fff]{2,8}?(?:时间|日期|日))", text)
     return any(name in text for name in names if re.search(r"时间|日期|日$", name)) or any(
         phrase in name or name in phrase for phrase in spoken for name in names)
@@ -926,7 +927,7 @@ def _ranges_in_terms(analysis, scope, terms, ref, find_time_column, mode, start_
             continue
         metadata = analysis.catalog.get_field(*column) or {}
         native_grain = metadata.get("time_grain")
-        if find_time_column and (not native_grain or metadata.get("time_role") == "technical"
+        if find_time_column and (not is_business_time(metadata)
                                  or metadata.get("status") == "deprecated"):
             continue
         value = values[0]
@@ -1001,9 +1002,7 @@ def _time_filter_nodes(analysis, scope, root):
         if not isinstance(term, (*_OPERATORS, exp.Between, exp.In)):
             continue
         refs = {ref for ref in analysis.refs(scope, term)
-                if (metadata := analysis.catalog.get_field(*ref)) and (
-                    metadata.get("time_role") or metadata.get("semantic_role") == "time"
-                )}
+                if is_business_time(analysis.catalog.get_field(*ref))}
         if not refs:
             continue
         # 目录关联中的有效期两端通常与另一列比较，不构成用户日期窗口。
@@ -1377,7 +1376,10 @@ def _observation_bound(analysis, scope, term, ref, as_of):
     value = str(spec[2][0])
     op = spec[1]
     if op == "=":
-        return value == as_of and (analysis.catalog.get_field(*ref) or {}).get("time_role") == "snapshot"
+        table = analysis.catalog.get_table(ref[0]) or {}
+        metadata = analysis.catalog.get_field(*ref) or {}
+        return (value == as_of and not table.get("validity_interval") and not table.get("default_time_field")
+                and is_business_time(metadata) and metadata.get("time_grain") == "date")
     if op == "<":
         return _midnight_boundary(value) == observed + timedelta(days=1)
     if op != "<=":
@@ -1511,7 +1513,7 @@ def _check_times(checklist, analysis, result, as_of):
             continue
         for term, refs in _time_filter_nodes(analysis, scope, root):
             unexpected = {ref for ref in refs - requested_fields if ref[0] not in joined_children.get(scope, ())
-                          and (analysis.catalog.get_field(*ref) or {}).get("time_role") != "technical"}
+                          and is_business_time(analysis.catalog.get_field(*ref))}
             if (not unexpected or (scope, id(term)) in snapshot_terms or (scope, id(term)) in relative_terms
                     or _registered_interval_comparison(analysis, scope, term)
                     or _date_signature(analysis, scope, term) in allowed
@@ -1620,7 +1622,7 @@ def _semijoin_key_path(analysis, boundary, links, target, hint, *, foreign_keys_
 
 def _field_texts(catalog, ref):
     field = catalog.get_field(*ref) or {}
-    return (field.get("business_name"), *(field.get("short_aliases") or []), field.get("description"))
+    return (field.get("business_name"), *(field.get("aliases") or []), field.get("description"))
 
 
 def _shares_term(raw, terms):
@@ -1668,7 +1670,7 @@ def _fixed_event_enum(catalog, target, predicate):
     table = catalog.get_table(target) or {}
     raw = _text(predicate)
     variants = {raw, re.sub(r"(?<=[\u4e00-\u9fff])[过了](?=[\u4e00-\u9fff])", "", raw)}
-    subjects = {_text(name) for name in (table.get("name"), *table.get("search_aliases", ()))
+    subjects = {_text(name) for name in (table.get("name"), *table.get("aliases", ()))
                 if name and len(_text(name)) >= 2}
     actions = {phrase.replace(subject, "", 1).strip("的") for phrase in variants for subject in subjects
                if _has_term(subject, phrase)}
@@ -1856,7 +1858,7 @@ def _exists_point_condition(analysis, target, item, interval_evidence):
     if coverage["resolved"] or coverage["unrecognized"]:
         return False
     metadata = analysis.catalog.get_field(*point) or {}
-    labels = (point[1], metadata.get("name"), *_field_texts(analysis.catalog, point), *metadata.get("time_aliases", ()))
+    labels = (point[1], metadata.get("name"), *_field_texts(analysis.catalog, point))
     return not match[1] or any(label and _has_term(_text(label), match[1]) for label in labels)
 
 
@@ -1934,18 +1936,19 @@ def _exists_event_refs(analysis, checklist, condition, target, times, relation):
     if relation in {"after_main", "before_main"}:
         raw = _text(condition.get("raw_text") or "")
         table_refs = {(name, column) for name in {table for table, _ in main_refs}
-                      for column, field in (analysis.catalog.get_table(name) or {}).get("fields", {}).items()
-                      if field.get("time_grain") and field.get("status") == "active"
-                      and field.get("time_role") not in {"technical", "effective", "expiry"}}
+                      if (source := analysis.catalog.get_table(name))
+                      for column, field in source["fields"].items()
+                      if is_business_time(field) and field.get("status") == "active"
+                      and not is_validity_column(source, column)}
         named = {ref for ref in table_refs if any(
             term and _has_term(_text(term), raw)
-            for term in ((analysis.catalog.get_field(*ref) or {}).get("time_aliases") or ())
+            for term in ((analysis.catalog.get_field(*ref) or {}).get("aliases") or ())
         )}
         main_refs = named or table_refs or main_refs
     inner_refs = {_field_ref(analysis, item.get("time_event")) for item in times}
     if not inner_refs:
         inner_refs = {(target, name) for name, field in table.get("fields", {}).items()
-                      if field.get("time_grain") and field.get("time_role") not in {"technical", "effective", "expiry"}
+                      if is_business_time(field) and not is_validity_column(table, name)
                       and field.get("status") != "deprecated"}
     return main_refs, inner_refs
 
@@ -2357,7 +2360,7 @@ def _explicit_filter_sources(catalog, raw, question):
     raw, question = _text(raw), _text(question)
     return {table["table"] for table in catalog.list_tables() if any(
         _has_term(name, raw) or re.search(rf"{re.escape(name)}(?:的|里|中)?{re.escape(raw)}", question)
-        for term in (table["table"], table.get("name"), *table.get("source_aliases", ()))
+        for term in (table.get("name"), *explicit_table_aliases(table))
         if term and (name := _text(term))
     )}
 
@@ -2420,8 +2423,8 @@ def _equivalent_filter_predicate(catalog, original, ref, condition, op, actual):
     field = catalog.get_field(*ref)
     if not field or field.get("status") != "active" or not field.get("exposed", True) or field.get("sensitive"):
         return False
-    names = (field.get("business_name"), *field.get("short_aliases", ()))
-    unit = field.get("unit_or_enum")
+    names = (field.get("business_name"), *field.get("aliases", ()))
+    unit = field.get("unit")
     # 短问句有时只保留数值和单位。用目录单位或计数字段名称核对量词。
     units = {match[1] for name in names if name
              and (match := re.fullmatch(r"([\u3400-\u9fff]{1,3})(?:数量|数)", _text(name)))}
@@ -2726,8 +2729,8 @@ def _missing_group(analysis, result, dimension, ref):
     label = dimension.get("field") or "未映射字段"
     raw = dimension.get("raw_text") or label
     metadata = analysis.catalog.get_field(*ref) if ref else {}
-    parent = (metadata or {}).get("rollup_parent")
-    suffix = f"目录中的上卷字段「{parent}」粒度更粗。" if parent else ""
+    description = (metadata or {}).get("description")
+    suffix = f"字段说明：{description}" if description else ""
     result.add("V5", f"SQL 的分组维度与要求不符：清单要求按「{raw}」（{label}）分组，"
                f"当前 SQL 缺少该分组或粒度不匹配，请修正。{suffix}")
 
@@ -2751,7 +2754,7 @@ def _check_group_interval(analysis, result, dimension, ref, group_sources):
             if event[0] not in analysis.tables:
                 continue
             names = (event[1], *_field_texts(analysis.catalog, event),
-                     *(analysis.catalog.get_field(*event).get("time_aliases") or ()))
+                     *(analysis.catalog.get_field(*event).get("aliases") or ()))
             if not any(name and _has_term(_text(name), _text(point)) for name in names) and not re.fullmatch(
                 r"当时|时点|当日|当期|该时点|该日", point,
             ):
@@ -2952,7 +2955,7 @@ def _check_groups(checklist, analysis, result, execution_result=None):
             match = next((field for field in candidates if _shares_term(raw, _field_texts(analysis.catalog, field))), None)
             if match is None and grain in _GROUP_FORMATS and len(candidates) == 1:
                 metadata = analysis.catalog.get_field(*candidates[0]) or {}
-                if metadata.get("time_grain") and metadata.get("time_role") != "technical":
+                if is_business_time(metadata):
                     match = candidates[0]
             if match:
                 _check_group_interval(analysis, result, dimension, match, group_sources[match])
@@ -3583,19 +3586,18 @@ def _normalizer(node):
 
 def _enum_variants(info, value, rule):
     code = _enum_code(value, info)
-    matches = {example for example in rule.get("dirty_examples", ()) if _enum_code(example, info) == code}
-    return matches | {code}
+    return {code, *(dirty for dirty, target in rule.get("value_map", {}).items() if target == code)}
 
 
 _CLEANING_FUNCTIONS = frozenset({
-    "abs", "coalesce", "glob", "ifnull", "iif", "instr", "length", "like", "lower", "ltrim", "nullif",
+    "abs", "char", "coalesce", "glob", "ifnull", "iif", "instr", "length", "like", "lower", "ltrim", "nullif",
     "replace", "round", "rtrim", "substr", "substring", "trim", "upper",
 })
 
 
 def _equivalent_cleaning(origin, info, rule, values, operator):
     """在隔离的内存连接中验证规范码的含义及其变体。"""
-    if not info["enums"]:
+    if origin is None:
         return False
     nodes = list(origin.walk())
     columns = {node.name.casefold() for node in nodes if isinstance(node, exp.Column)}
@@ -3621,9 +3623,9 @@ def _equivalent_cleaning(origin, info, rule, values, operator):
     statement = "SELECT " + scalar.sql(dialect="sqlite")
     if len(statement) > 4096:
         return False
-    enums = info["enums"]
-    selected = {_enum_code(value, info) for value in values} & enums.keys()
-    codes = {str(code).strip().casefold() for code in enums}
+    codes = set(info["enums"]) | set(rule["value_map"].values())
+    selected = {_enum_code(value, info) for value in values}
+    fallback = rule.get("fallback")
     try:
         with closing(sqlite3.connect(":memory:")) as db:
             if hasattr(db, "setlimit"):
@@ -3631,22 +3633,41 @@ def _equivalent_cleaning(origin, info, rule, values, operator):
             db.set_authorizer(lambda action, _argument, name, *_context: sqlite3.SQLITE_OK if (
                 action == sqlite3.SQLITE_SELECT or action == sqlite3.SQLITE_FUNCTION and name in _CLEANING_FUNCTIONS
             ) else sqlite3.SQLITE_DENY)
-            for code, entry in enums.items():
-                variants = _enum_variants(info, code, rule) | set(_raw_enum_aliases(entry, rule))
-                canonical = db.execute(normalized_sql, {"sample": code}).fetchone()[0]
-                output = str(canonical).strip().casefold() if canonical is not None else None
-                label = str(entry["label"]).strip().casefold() if entry.get("label") is not None else None
-                same_code = output == str(code).strip().casefold() or output not in codes and output == label
-                if canonical is None or not same_code:
+
+            def evaluate(sql, sample):
+                return db.execute(sql, {"sample": sample}).fetchone()[0]
+
+            for code in codes:
+                variants = _enum_variants(info, code, rule)
+                canonical = evaluate(normalized_sql, code)
+                # 无显式筛选时，保留可与字典规范码对应的稳定分组值。
+                label = info["enums"].get(code, {}).get("label")
+                normalized = str(canonical).strip().casefold()
+                if canonical is None or normalized not in {term.strip().casefold() for term in (code, label)
+                                                           if term is not None}:
                     return False
-                # 分组比较清洗后的值，筛选比较实际谓词结果，允许 IN 并列同一码的不同写法。
-                canonical_match = db.execute(statement, {"sample": code}).fetchone()[0] if operator else canonical
-                if canonical_match is None or any(db.execute(statement, {"sample": value}).fetchone()[0] != canonical_match
-                                                  for value in variants - {code}):
+                if operator:
+                    canonical_match = evaluate(statement, code)
+                    if canonical_match is None or any(evaluate(statement, value) != canonical_match
+                                                      for value in variants - {code}):
+                        return False
+                    if operator in {"=", "in", "!=", "not_in"}:
+                        expected = (code in selected) != (operator in {"!=", "not_in"})
+                        if bool(canonical_match) != expected:
+                            return False
+                elif any(evaluate(normalized_sql, value) != canonical for value in variants - {code}):
                     return False
-                if operator in {"=", "in", "!=", "not_in"} and selected:
-                    expected = (code in selected) != (operator in {"!=", "not_in"})
-                    if bool(canonical_match) != expected:
+            if fallback is not None:
+                unknown = "\x01"
+                while unknown in codes or unknown in rule["value_map"]:
+                    unknown += "\x01"
+                # 对分组核对兜底值，对筛选核对兜底值是否进入结果。
+                if not operator:
+                    if evaluate(normalized_sql, unknown) != evaluate(normalized_sql, fallback):
+                        return False
+                elif operator in {"=", "in", "!=", "not_in"}:
+                    expected = (fallback in selected) != (operator in {"!=", "not_in"})
+                    if bool(evaluate(statement, unknown)) != expected:
                         return False
     except (sqlite3.Error, SqlglotError, ValueError, OverflowError):
         return False
@@ -3656,26 +3677,25 @@ def _equivalent_cleaning(origin, info, rule, values, operator):
 def _cleaned(analysis, scope, expression, info, rule, values, operator=None):
     _, origin = analysis.origin(scope, expression)
     mode = rule.get("mode")
-    raw_variants = (isinstance(origin, exp.Column) and bool(values) and bool(info["enums"])
-                    and all(_enum_variants(info, value, rule) <= set(values) for value in values))
+    if origin is None:
+        return False
     if mode == "enum_case_map":
-        if raw_variants and operator in {"=", "in"} and all(
-            set(_raw_enum_aliases(info["enums"].get(_enum_code(value, info), {}), rule)) <= set(values) for value in values
-        ):
-            return True
+        if isinstance(origin, exp.Column) and values and operator in {"=", "in"} and not (
+                rule.get("fallback") in {_enum_code(value, info) for value in values}):
+            if all(_enum_variants(info, value, rule) <= set(values) for value in values):
+                return True
         return _equivalent_cleaning(origin, info, rule, values, operator)
-    if mode == "lower_trim":
-        return (_normalizer(origin) or raw_variants or bool(rule.get("dirty_examples"))
-                and _equivalent_cleaning(origin, info, rule, values, operator))
     if mode == "expression":
         try:
-            template = sqlglot.parse_one(rule["rule"], read="sqlite")
+            template = cleaning_expression(rule, exp.column("_value"))
+            if rule.get("fallback") is not None:
+                template = exp.Coalesce(this=template, expressions=[exp.convert(rule["fallback"])])
         except SqlglotError:
             return False
-        normalize = lambda tree: tree.transform(lambda node: exp.column(node.name.casefold())
-                                                 if isinstance(node, exp.Column) else node)
-        return (normalize(origin) == normalize(template) or raw_variants or bool(rule.get("dirty_examples"))
-                and _equivalent_cleaning(origin, info, rule, values, operator))
+        refs = analysis.refs(scope, expression)
+        normalize = lambda tree: _unwrap(tree).transform(
+            lambda node: exp.column("_value") if isinstance(node, exp.Column) else _unwrap(node))
+        return len(refs) == 1 and normalize(origin) == normalize(template)
     return False
 
 
@@ -4213,9 +4233,34 @@ def _grouped_entity(analysis, scope, entity_key):
         return True
     expected = _field_ref(analysis, entity_key)
     refs = {ref for expression in expressions for ref in analysis.refs(scope, expression)}
-    return len(refs) == 1 and all(_key_expression(analysis, scope, expression) for expression in expressions) and (
-        refs == {expected} if expected else "." not in entity_key and next(iter(refs))[1] == entity_key.casefold()
-    )
+    if len(refs) != 1 or not all(_key_expression(analysis, scope, expression) for expression in expressions):
+        return False
+    if expected:
+        return refs == {expected}
+    table_name, column = next(iter(refs))
+    if not isinstance(entity_key, str):
+        return False
+    if re.fullmatch(r"[A-Za-z0-9_]+", entity_key):
+        return column == entity_key.casefold()
+
+    catalog = analysis.catalog
+    table = catalog.get_table(table_name) or {}
+    field = table.get("fields", {}).get(column, {})
+    names = [field.get("name"), field.get("business_name"), *(field.get("aliases") or ())]
+    # 表名描述的是实体。用实体主键或指向它的单列外键分组时，表名才是粒度证据。
+    owners = [table] if tuple(table.get("primary_key") or ()) == (column,) else []
+    owners.extend(catalog.get_table(target) or {} for key, target in _foreign_key_fields(
+        catalog, {table_name: table}, single_column=True,
+    ) if key["column"] == column)
+    for owner in owners:
+        names.extend((owner.get("name"), *(owner.get("aliases") or ())))
+    requested = _text(entity_key)
+    terms = {requested}
+    for group in catalog._data["policies"].get("synonym_groups", ()):
+        synonyms = set(map(_text, group))
+        if requested in synonyms:
+            terms.update(synonyms)
+    return any(_has_term(term, _text(name)) for name in names if name for term in terms)
 
 
 def _check_aggregate_conditions(checklist, analysis, result):
@@ -4379,7 +4424,7 @@ def _check_measure_kind(checklist, analysis, result, question):
                 elif isinstance(node, exp.AggFunc):
                     fields = set(_measure_refs(analysis, scope, node.this))
                     kinds.update(kind and ("amount" if kind == "amount" else "count") for ref in fields
-                                 for kind in [unit_kind((analysis.catalog.get_field(*ref) or {}).get("unit_or_enum"))])
+                                 for kind in [unit_kind((analysis.catalog.get_field(*ref) or {}).get("unit"))])
                     if not fields:
                         kinds.add("count")
             if kinds:
@@ -4797,7 +4842,7 @@ def _check_fixed_metric_conditions(checklist, analysis, result, as_of):
     source_name = requested.get("table")
     selected_source = analysis.catalog.get_table(source_name) if isinstance(source_name, str) else None
     alternate_source = (selected_source and requested.get("match") in {"exact", "alias"}
-                        and requested.get("raw_text") in selected_source.get("source_aliases", ())
+                        and requested.get("raw_text") in selected_source.get("aliases", ())
                         and selected_source.get("usage_scope") == "explicit_only"
                         and analysis.active_tables == {source_name.casefold()})
     alternate_measures = [analysis.catalog.get_field(table, field) or {}
@@ -4807,9 +4852,9 @@ def _check_fixed_metric_conditions(checklist, analysis, result, as_of):
         identifier = card["metric_id"]
         names = [_text(name) for name in (card["name"], items[index].get("raw_text"), *(card.get("aliases") or ())) if name]
         if alternate_source and source_name not in _metric_tables(card, include_source=True) and any(
-            field.get("semantic_role") == "measure" and field.get("unit_or_enum") == card.get("unit")
+            field.get("semantic_role") == "measure" and field.get("unit") == card.get("unit")
             and any(len(alias) > 2 and any(_has_term(alias, name) for name in names)
-                    for alias in map(_text, field.get("short_aliases") or ()))
+                    for alias in map(_text, field.get("aliases") or ()))
             for field in alternate_measures
         ):
             result.add("V4", f"本次按明确指定的来源「{selected_source['name']}」核对其独立统计口径。", "note")
@@ -4921,10 +4966,9 @@ def _metadata_field_matches(catalog, field, term):
 def _compound_field_matches(catalog, table, field, term):
     if field.get("status") != "active" or not field.get("exposed", True) or field.get("sensitive"):
         return False
-    names = (table.get("table"), table.get("name"), *table.get("source_aliases", ()),
-             *table.get("search_aliases", ()), table.get("description"))
+    names = (table.get("table"), table.get("name"), *table.get("aliases", ()), table.get("description"))
     column_names = (field.get("column"), field.get("business_name"), field.get("name"),
-                    *field.get("short_aliases", ()), field.get("description"))
+                    *field.get("aliases", ()), field.get("description"))
     for index in range(1, len(term)):
         source, remainder = term[:index], term[index:].removeprefix("的")
         if any(_has_term(source, _text(name)) for name in names if name) and (
@@ -4935,9 +4979,10 @@ def _compound_field_matches(catalog, table, field, term):
     return False
 
 
-def _foreign_key_fields(catalog, tables):
+def _foreign_key_fields(catalog, tables, *, single_column=False):
     for relation in catalog._data["relations"]["relations"]:
-        if not relation.get("relation_kind", "").startswith("foreign_key"):
+        if (not relation.get("relation_kind", "").startswith("foreign_key")
+                or single_column and len(relation["join_columns"]) != 1):
             continue
         side = "to" if relation.get("cardinality") == "1:N" else "from"
         table = relation[f"{side}_table"]
@@ -5003,8 +5048,9 @@ def _incomplete_terms(checklist, analysis, question, as_of):
         normalized = _text(term)
         if not normalized or _unfiltered_scope(term, catalog) or _is_query_framing(term, question):
             continue
-        if any(normalized in map(_text, (_validity_interval(analysis, table) or {}).get("active_terms") or ())
-               for table in sources) and _validity_snapshot_terms(checklist, analysis, as_of):
+        active_terms = catalog._data["policies"].get("validity_active_terms", ())
+        if (normalized in map(_text, active_terms) and any(_validity_interval(analysis, table) for table in sources)
+                and _validity_snapshot_terms(checklist, analysis, as_of)):
             continue
         pattern = re.escape(normalized)
         roles = []
@@ -5189,8 +5235,8 @@ def verify_before_delivery(
     for table, column in sorted(analysis.fields):
         metadata = catalog.get_field(table, column) or {}
         if metadata.get("status") == "deprecated":
-            replacement = metadata.get("replaced_by")
-            action = f"请改用现行替代字段「{replacement}」后重试。" if replacement else "请查阅目录选择现行字段后重试。"
+            description = metadata.get("description")
+            action = f"字段说明：{description}" if description else "请查阅目录选择现行字段后重试。"
             result.add("V2", f"SQL 使用了已废弃字段「{table}.{column}」，{action}")
     if violations and not result.issues:
         if analysis.untraced:

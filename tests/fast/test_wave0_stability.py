@@ -235,7 +235,7 @@ class Wave0StabilityTests(unittest.TestCase):
         self.assertEqual(snapshot["catalog_stats"]["cross_table_alias_inconsistencies"], len(groups))
         dialects = next(item["fields"] for item in groups
                         if (item["column"], item["semantic_role"]) == ("product_id", "dimension"))
-        aliases = {row["table"]: row["short_aliases"] for row in dialects}
+        aliases = {row["table"]: row["aliases"] for row in dialects}
         self.assertIn("产品", aliases[CREDIT])
         self.assertNotIn("产品", aliases[LOAN])
 

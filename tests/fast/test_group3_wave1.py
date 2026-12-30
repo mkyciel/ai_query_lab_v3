@@ -173,8 +173,8 @@ class Group3Wave1Tests(unittest.TestCase):
 
     def test_validity_only_table_is_excluded_from_time_options(self):
         table = self.catalog.get_table("dwd_user_risk_level_hist")
-        table["fields"]["valid_from"].update(time_role="business", time_grain="day", clarify_candidate=True)
-        table["fields"]["valid_to"].update(time_role="business", time_grain="day", clarify_candidate=True)
+        table["fields"]["valid_from"].update(time_grain="day", clarify_on_ambiguity=True)
+        table["fields"]["valid_to"].update(time_grain="day", clarify_on_ambiguity=True)
         for interval in (None, table["validity_interval"]):
             with self.subTest(has_interval=bool(interval)):
                 checklist = {"intent": "data_query", "metrics": [], "requested_source": None, "exists_conditions": [],
@@ -207,8 +207,8 @@ class Group3Wave1Tests(unittest.TestCase):
     def test_unmapped_measure_on_named_table_clarifies_time_event(self):
         table = self.catalog.get_table("dwd_coll_ptp")
         expected = {f"{table['table']}.{name}" for name, field in table["fields"].items()
-                    if field.get("clarify_candidate")}
-        for name in (table["table"], table["name"], table["source_aliases"][0], table["search_aliases"][0]):
+                    if field.get("clarify_on_ambiguity")}
+        for name in (table["table"], table["name"], table["aliases"][0], table["aliases"][-3]):
             with self.subTest(name=name):
                 result = self.route(f"2026年9月一共有多少笔{name}？", metrics=[{"raw_text": f"{name}笔数"}],
                                     time_conditions=[{"raw_text": "2026年9月", "time_event": next(iter(sorted(expected))),

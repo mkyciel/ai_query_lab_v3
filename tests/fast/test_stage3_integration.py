@@ -733,7 +733,7 @@ class Stage3GenericArchitectureTests(unittest.TestCase):
     def test_time_choice_labels_and_inheritance_keep_the_new_window(self):
         fields = self.catalog._data["tables"]["observations"]["fields"]
         aliases = ["开启日期", "启用日", "开档日", "启用日"]
-        field_patch = patch.dict(fields["opened_on"], {"time_aliases": aliases})
+        field_patch = patch.dict(fields["opened_on"], {"aliases": aliases})
         field_patch.start()
         self.addCleanup(field_patch.stop)
 

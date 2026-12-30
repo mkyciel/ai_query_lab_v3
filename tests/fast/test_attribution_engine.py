@@ -43,22 +43,25 @@ def _seed_catalog(path, connector):
         for column in columns:
             fields[column["name"]] = {
                 "type": column["type"], "nullable": not column["notnull"],
-                "primary_key": column["pk"], "default": column["dflt_value"],
+                "primary_key": column["pk"],
                 "semantic_role": "measure" if column["name"].endswith("_count") else "dimension",
                 "time_grain": "date" if column["type"] == "DATE" else None,
             }
         tables[name] = {
-            "fields": fields, "default_time_field": "event_date" if name == "observations" else None,
+            "fields": fields, "primary_key": [key for key in fields if fields[key]["primary_key"]],
+            "default_time_field": "event_date" if name == "observations" else None,
         }
     relations = []
     for index, key in enumerate(connector.get_foreign_keys()):
         relations.append({
-            **key, "relation_id": f"fk_{index}", "cardinality": "N:1", "fanout_risk": False,
-            "fanout_note": "一条主记录可能匹配多条明细",
-            "join_columns": [{side: key[side] for side in ("from_column", "to_column")}],
+            "from_table": key["to_table"], "to_table": key["from_table"],
+            "relation_id": f"fk_{index}", "cardinality": "1:N", "relation_kind": "foreign_key_1n",
+            "note": "一条主记录可能匹配多条明细",
+            "join_columns": [{"from_column": key["to_column"], "to_column": key["from_column"]}],
         })
-    cleaning = [{"table": table, "field": field, "mode": "lower_trim"}
-                for table, field in [("segments", "category"), ("observations", "cohort_code")]]
+    cleaning = [{"rule_id": "normalize_text", "targets": [
+        {"table": "segments", "field": "category"}, {"table": "observations", "field": "cohort_code"},
+    ], "mode": "expression", "expression": "lower(trim(col))"}]
     for filename, data in {
         "entities.json": {"tables": tables, "scopes": {"all": list(tables)}},
         "relations.json": {"relations": relations},
@@ -112,16 +115,20 @@ class AttributionTests(unittest.TestCase):
         def entities(data):
             fields = data["tables"]["segments"]["fields"]
             fields["obsolete_label"]["status"] = "deprecated"
-            fields["private_label"]["sensitive"] = True
-            fields["concealed_label"]["exposed"] = False
+            fields["private_label"]["status"] = "sensitive"
+            fields["concealed_label"]["status"] = "hidden"
+            data["tables"]["versions"]["validity_interval"] = {
+                "valid_from": "valid_from", "valid_to": "valid_to", "from_inclusive": True,
+                "to_inclusive": False, "open_end_null": False,
+            }
             data["scopes"]["facts"] = ["observations"]
 
         def relations(data):
             data["relations"].append({
                 "relation_id": "versions_by_subject", "from_table": "observations", "to_table": "versions",
-                "from_column": "record_id", "to_column": "record_id", "cardinality": "N:1", "fanout_risk": False,
+                "cardinality": "N:1", "relation_kind": "temporal_scd2",
                 "join_columns": [{"from_column": "record_id", "to_column": "record_id"}],
-                "time_field": "event_date", "valid_interval": {"valid_from": "valid_from", "valid_to": "valid_to"},
+                "time_field": "event_date",
             })
 
         def metrics(data):

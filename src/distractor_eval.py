@@ -104,10 +104,10 @@ def _validate_tables(tables):
                 raise ValueError(f"干扰字段的列名或所属表与目录标识不一致（{name}.{column}）")
             if "type" in field and not isinstance(field["type"], str):
                 raise ValueError(f"干扰字段的物理类型必须为文本（{name}.{column}）")
-            for key in ("business_name", "description", "status", "semantic_role", "time_role", "time_grain"):
+            for key in ("business_name", "description", "status", "semantic_role", "time_grain"):
                 if key in field and field[key] is not None and not isinstance(field[key], str):
                     raise ValueError(f"干扰字段的 {key} 必须为文本（{name}.{column}）")
-            for key in ("exposed", "sensitive", "nullable"):
+            for key in ("exposed", "sensitive", "nullable", "is_technical_time", "clarify_on_ambiguity"):
                 if field.get(key) is not None and type(field[key]) is not bool:
                     raise ValueError(f"干扰字段的 {key} 必须为布尔值（{name}.{column}）")
         primary = entry.get("primary_key")
@@ -120,26 +120,36 @@ def _validate_tables(tables):
         default_time = entry.get("default_time_field")
         if default_time is not None and not isinstance(default_time, str):
             raise ValueError(f"干扰表的默认时间字段必须为文本（{name}）")
-        for metadata, keys in [
-            (entry, ("source_aliases", "search_aliases")),
-            *((field, ("short_aliases", "time_aliases")) for field in fields.values()),
-        ]:
-            for key in keys:
+        def aliases(metadata, *legacy_keys):
+            result = []
+            for key in ("aliases", *legacy_keys):
                 values = metadata.get(key)
                 if values is not None and (
                     not isinstance(values, list) or any(not isinstance(item, str) for item in values)
                 ):
                     raise ValueError(f"干扰目录的 {key} 必须为文本列表（{name}）")
+                result.extend(values or [])
+            return list(dict.fromkeys(result))
+
         # 只接收检索使用的元数据，避免外部目录携带其他目录配置。
+        primary = [key for key in primary if key in fields]
+        positions = {key: index for index, key in enumerate(primary, 1)}
         validated[name] = {
-            **{key: entry[key] for key in ("name", "description", "search_aliases", "source_aliases", "usage_scope", "notes", "latest_data_date") if key in entry},
-            "primary_key": [key for key in primary if key in fields],
+            **{key: entry[key] for key in ("name", "description", "usage_scope", "latest_data_date") if key in entry},
+            "aliases": aliases(entry, "source_aliases", "search_aliases"),
+            "primary_key": primary,
             "default_time_field": default_time if default_time and default_time in fields else None,
             "fields": {
-                column: {key: field[key] for key in (
-                    "business_name", "description", "short_aliases", "time_aliases", "status",
-                    "exposed", "sensitive", "type", "semantic_role", "time_role", "time_grain", "nullable",
-                ) if key in field and field[key] is not None}
+                column: {
+                    **{key: field[key] for key in (
+                        "business_name", "description", "type", "semantic_role", "time_grain", "nullable",
+                        "is_technical_time", "clarify_on_ambiguity",
+                    ) if key in field and field[key] is not None},
+                    "aliases": aliases(field, "short_aliases", "time_aliases"),
+                    "status": ("sensitive" if field.get("sensitive") else
+                               "hidden" if field.get("exposed") is False else field.get("status") or "active"),
+                    "primary_key": positions.get(column, 0),
+                }
                 for column, field in fields.items()
             },
         }

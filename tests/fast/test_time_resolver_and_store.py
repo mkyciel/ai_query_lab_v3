@@ -233,7 +233,7 @@ class TestCatalogCoverage(unittest.TestCase):
         tables = store.list_tables()
         excluded = {
             table["table"] for table in tables if not table["default_time_field"]
-            and any(field["time_role"] == "effective" for field in table["fields"].values())
+            and table.get("validity_interval")
         }
         self.assertEqual(excluded, {
             "dim_loan_pricing_tier", "dim_loan_product", "dwd_user_city_level_hist", "dwd_user_risk_level_hist",
@@ -260,9 +260,9 @@ class TestCatalogCoverage(unittest.TestCase):
         table = store.get_table("dwd_user_info")
         terms = vocabulary["table_and_time_terms"]
         self.assertIsInstance(terms, set)
-        self.assertTrue({table["name"], *table["source_aliases"], "register_time",
+        self.assertTrue({table["name"], *table["aliases"], "register_time",
                          table["fields"]["register_time"]["business_name"],
-                         *table["fields"]["register_time"]["time_aliases"]} <= terms)
+                         *table["fields"]["register_time"]["aliases"]} <= terms)
         self.assertIn("reg_dt_legacy", terms)
         self.assertIn({"term": "消费分期", "table": "dim_loan_product",
                        "column": "product_type", "code": "installment"}, vocabulary["enum_terms"])
@@ -283,7 +283,7 @@ class TestCatalogCoverage(unittest.TestCase):
             for column, field in entry["fields"].items()
             if field["status"] == "active" and field["semantic_role"] == "dimension" and field["exposed"]
             and field["review_status"] != "inactive"
-            for term in (field["business_name"], *field["short_aliases"]) if term
+            for term in (field["business_name"], *field["aliases"]) if term
         }
         self.assertEqual(actual_dims, expected_dims)
         self.assertEqual({row["semantic_role"] for row in vocabulary["dimension_terms"]}, {"dimension"})

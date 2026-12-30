@@ -251,9 +251,9 @@ class TemporaryCatalogTests(unittest.TestCase):
             "long_alias": ("截至观测日的设备编号", ["截至观测日的设备编号"], "auto_direct"),
         }
         fields = {column: {
-            "type": "TEXT", "nullable": True, "primary_key": 0, "default": None,
+            "type": "TEXT", "nullable": True, "primary_key": 0,
             "table": "qa_source", "column": column,
-            "business_name": label, "short_aliases": aliases, "name_source": source,
+            "business_name": label, "aliases": aliases,
             "semantic_role": "dimension", "review_status": "approved", "status": "active",
         } for column, (label, aliases, source) in names.items()}
         entities = {"tables": {"qa_source": {
@@ -276,19 +276,19 @@ class TemporaryCatalogTests(unittest.TestCase):
         aliases = {"qa_isolated": ["特别观察标记", "独立探针"], peers[2]: ["远端观察标记"],
                    peers[3]: ["远端观察标记明细"]}
         tables = {
-            name: {"name": "质量记录", "search_aliases": ["独立质量记录"] if name == "qa_isolated" else [],
+            name: {"name": "质量记录", "aliases": ["独立质量记录"] if name == "qa_isolated" else [],
                    "fields": {"marker": {
-                       "type": "TEXT", "nullable": True, "primary_key": 0, "default": None,
+                       "type": "TEXT", "nullable": True, "primary_key": 0,
                        "business_name": "样本的观察标记" if name == peers[0] else "设备的观察标记",
-                       "short_aliases": ["观察标记", *aliases.get(name, ())], "semantic_role": "dimension",
+                       "aliases": ["观察标记", *aliases.get(name, ())], "semantic_role": "dimension",
                    }}}
             for name in names
         }
         _write(self.catalog / "entities.json", {"tables": tables, "scopes": {"all": names}})
         links = zip(peers, ["qa_primary", peers[0], peers[1], peers[2], peers[0], peers[0]])
         _write(self.catalog / "relations.json", {"relations": [
-            {"relation_id": child, "from_table": child, "to_table": parent,
-             "join_columns": [{"from_column": "marker", "to_column": "marker"}]}
+            {"relation_id": child, "from_table": parent, "to_table": child,
+             "cardinality": "1:N", "relation_kind": "foreign_key_1n", "join_columns": [{"from_column": "marker", "to_column": "marker"}]}
             for child, parent in links
         ]})
         _write(self.catalog / "metrics.json", {"metrics": [
@@ -459,7 +459,8 @@ class TemporaryCatalogTests(unittest.TestCase):
     def test_distractor_metadata_defaults_and_optional_properties(self):
         expected_field = {
             "column": "probe", "table": "qa_decoy", "status": "active", "exposed": True, "sensitive": False,
-            "business_name": "probe", "description": "", "short_aliases": [], "time_aliases": [],
+            "business_name": "probe", "description": "", "aliases": [], "primary_key": 0,
+            "is_technical_time": False, "clarify_on_ambiguity": False,
         }
         raw = {"qa_decoy": {"name": "示例目录", "description": "", "fields": {"probe": {}}}}
         direct_catalog = CatalogStore(self.catalog, scope="phase1", distractor_tables=raw)
@@ -467,18 +468,17 @@ class TemporaryCatalogTests(unittest.TestCase):
             self.assertEqual(table["table"], "qa_decoy")
             self.assertEqual(table["primary_key"], [])
             self.assertIsNone(table["default_time_field"])
-            self.assertEqual(table["source_aliases"], [])
-            self.assertEqual(table["search_aliases"], [])
+            self.assertEqual(table["aliases"], [])
             self.assertEqual(table["fields"]["probe"], expected_field)
         self.assertEqual(raw["qa_decoy"]["fields"]["probe"], {})
         self.assertEqual(direct_catalog.get_field("qa_decoy", "probe"), expected_field)
 
         optional = {"column": "probe", "table": "qa_decoy", "semantic_role": "time",
-                    "time_role": "business", "time_grain": "date", "type": "DATE"}
+                    "time_grain": "date", "type": "DATE"}
         uploaded = _decoys({"probe": optional})
         uploaded["qa_decoy"].update(primary_key=["probe"], default_time_field="probe")
         validated = distractor_eval._validate_tables(uploaded)["qa_decoy"]
-        self.assertEqual(validated["fields"]["probe"], {**expected_field, **optional})
+        self.assertEqual(validated["fields"]["probe"], {**expected_field, **optional, "primary_key": 1})
         self.assertEqual(validated["primary_key"], ["probe"])
         self.assertEqual(validated["default_time_field"], "probe")
         with self.assertRaisesRegex(ValueError, "与目录标识不一致"):
@@ -514,22 +514,23 @@ class TemporaryCatalogTests(unittest.TestCase):
     def test_catalog_replaces_null_defaults_and_preserves_explicit_false(self):
         field = dict.fromkeys((
             "column", "table", "status", "business_name", "description",
-            "exposed", "sensitive", "short_aliases", "time_aliases",
+            "aliases", "is_technical_time", "clarify_on_ambiguity",
         ))
-        raw = _decoys({"probe": field, "other": {"exposed": False, "business_name": ""}})
-        raw["qa_decoy"].update(table=None, primary_key=None, source_aliases=None, search_aliases=None)
+        raw = _decoys({"probe": field, "other": {"status": "hidden", "business_name": ""}})
+        raw["qa_decoy"].update(table=None, primary_key=None, aliases=None)
         expected_field = {
             "column": "probe", "table": "qa_decoy", "status": "active", "business_name": "probe",
-            "description": "", "exposed": True, "sensitive": False, "short_aliases": [], "time_aliases": [],
+            "description": "", "exposed": True, "sensitive": False, "aliases": [], "primary_key": 0,
+            "is_technical_time": False, "clarify_on_ambiguity": False,
         }
         direct_catalog = CatalogStore(self.catalog, scope="phase1", distractor_tables=raw)
         for table in (direct_catalog.get_table("qa_decoy"), distractor_eval._validate_tables(raw)["qa_decoy"]):
             self.assertEqual(table["fields"]["probe"], expected_field)
             self.assertEqual(table["table"], "qa_decoy")
-            for key in ("primary_key", "source_aliases", "search_aliases"):
+            for key in ("primary_key", "aliases"):
                 self.assertEqual(table[key], [])
-            self.assertIs(table["fields"]["other"]["exposed"], False)
-            self.assertEqual(table["fields"]["other"]["business_name"], "")
+        self.assertIsNone(direct_catalog.get_field("qa_decoy", "other"))
+        self.assertIs(distractor_eval._validate_tables(raw)["qa_decoy"]["fields"]["other"]["exposed"], False)
 
     def test_distractor_runtime_error_is_counted_without_exposing_exception_text(self):
         failed = _question("失败", "模拟异常")
@@ -751,42 +752,30 @@ class TemporaryCatalogTests(unittest.TestCase):
                     self.assertEqual(start.call_args.kwargs["baseline_accuracy"], accuracy)
 
     def test_revision_history_flags_missing_local_snapshot(self):
-        saved = self.editor.update_field("qa_source", "probe", {"short_aliases": ["设备巡检结果"]})
+        saved = self.editor.update_field("qa_source", "probe", {"aliases": ["设备巡检结果"]})
         latest = self.editor.revisions_dir / saved["revision_id"]
         latest.rename(self.root / "moved_snapshot")
         history = app.Workbench(self.editor, self.root).read("/api/v3/metadata/revisions", lambda key: None)
         self.assertEqual([(row["revision_id"], row["restorable"]) for row in history],
                          [(saved["revision_id"], False), ("rev_0000_init", True)])
 
-    def test_alias_preview_and_atomic_apply_preserve_manual_fields(self):
-        live_path = CATALOG_DIR / "entities.json"
-        before_live = _digest(live_path)
+    def test_alias_batch_uses_revision_and_preserves_other_fields(self):
         path = self.catalog / "entities.json"
-        before = path.read_bytes()
-        args = ["--scope", "phase1", "--catalog-dir", str(self.catalog), "--db-path", str(self.db)]
-        output = io.StringIO()
-        with redirect_stdout(output):
-            self.assertEqual(clean_short_aliases.main(args), 0)
-        self.assertIn("本次仅预览", output.getvalue())
-        self.assertEqual(path.read_bytes(), before)
-        with redirect_stdout(io.StringIO()):
-            self.assertEqual(clean_short_aliases.main([*args, "--apply"]), 0)
+        original = json.loads(path.read_bytes())["tables"]["qa_source"]["fields"]
         snapshot = self.editor.get_governance_snapshot("phase1")
-        fields = snapshot["entities"]["tables"]["qa_source"]["fields"]
-        stored = json.loads(path.read_bytes())["tables"]["qa_source"]["fields"]
-        original = json.loads(before)["tables"]["qa_source"]["fields"]
-        self.assertEqual(stored["protected_alias"], original["protected_alias"])
-        self.assertEqual(stored["owner_alias"], original["owner_alias"])
-        self.assertTrue(fields["probe"]["short_aliases"])
-        self.assertFalse(set(fields["probe"]["short_aliases"]) & {"状态", "日期", "设备运行状态"})
-        self.assertEqual(fields["long_alias"]["short_aliases"], ["设备编号"])
-        for name in ("probe", "long_alias"):
-            self.assertEqual(fields[name]["name_source"], "auto_extracted")
-            self.assertEqual(fields[name]["review_status"], "pending_review")
-        self.assertEqual({row["column"] for row in snapshot["pending_review_fields"]}, {"probe", "long_alias"})
-        self.assertEqual(snapshot["revision"], 1)
-        self.assertFalse(clean_short_aliases.plan_alias_changes(snapshot))
-        self.assertEqual(_digest(live_path), before_live)
+        updates = [
+            {"table": "qa_source", "column": "probe", "patch": {"aliases": []}},
+            {"table": "qa_source", "column": "long_alias", "patch": {"aliases": ["设备编号"]}},
+        ]
+        self.editor.batch_update_fields(updates, preserve_auto_source=True, expected_revision=snapshot["revision_id"])
+        with self.assertRaisesRegex(ValueError, "目录版本已变化"):
+            self.editor.batch_update_fields(updates, expected_revision=snapshot["revision_id"])
+        after = self.editor.get_governance_snapshot("phase1")
+        fields = after["entities"]["tables"]["qa_source"]["fields"]
+        self.assertEqual(fields["protected_alias"], {**original["protected_alias"], "is_core_sensitive": False})
+        self.assertEqual(fields["owner_alias"], {**original["owner_alias"], "is_core_sensitive": False})
+        self.assertEqual(fields["long_alias"]["aliases"], ["设备编号"])
+        self.assertEqual({row["column"] for row in after["pending_review_fields"]}, {"probe", "long_alias"})
 
     def test_alias_cleanup_without_suggestions_for_identifier_and_technical_fields(self):
         default_field = {
@@ -830,7 +819,7 @@ class TemporaryCatalogTests(unittest.TestCase):
             self.assertEqual(self.editor.list_revisions()[0]["revision"], 0)
             self.assertEqual(self.editor.preview_impact("field", "qa_source.probe")["target_id"], "qa_source.probe")
             with self.assertRaises(OSError):
-                self.editor.update_field("qa_source", "probe", {"short_aliases": ["质量检测"]})
+                self.editor.update_field("qa_source", "probe", {"aliases": ["质量检测"]})
 
 
 class SafetyAndFrontendTests(unittest.TestCase):

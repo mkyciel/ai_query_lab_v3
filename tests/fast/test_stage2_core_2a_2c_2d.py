@@ -75,13 +75,13 @@ class Stage2CoreTests(unittest.TestCase):
         for change in changes:
             field = tables[change["table"]]["fields"][change["column"]]
             self.assertEqual(field["review_status"], "approved")
-            self.assertNotEqual(field["name_source"], "manual")
+            self.assertNotIn("name_source", field)
             for other, entry in tables[change["table"]]["fields"].items():
                 if other != change["column"]:
-                    self.assertFalse(set(field["short_aliases"]) & set(entry["short_aliases"]))
+                    self.assertFalse(set(change["after"]) & set(entry["aliases"]))
         for field, aliases in APPROVED_ALIASES.items():
             table, column = field.split(".")
-            self.assertEqual(tables[table]["fields"][column]["short_aliases"], aliases)
+            self.assertTrue(set(aliases) <= set(tables[table]["fields"][column]["aliases"]))
         cards = {card["metric_id"]: card for card in self.catalog.list_metrics()}
         total = cards["rev_repay_charge_amt"]
         rate = cards["rev_all_in_charge_rate"]
@@ -111,7 +111,7 @@ class Stage2CoreTests(unittest.TestCase):
             self.assertIn(table, doc["content"])
         enum_codes = {code for entry in self.catalog._data["values"]["enums"].values() for code in entry}
         for table in tables.values():
-            self.assertFalse(set(table.get("source_aliases", ())) & enum_codes)
+            self.assertFalse(set(table.get("aliases", ())) & enum_codes)
 
     def test_alias_planner_protects_manual_fields_and_duplicate_candidates(self):
         self.assertEqual(list(_alias_candidates("是否有复借")), [])
@@ -260,7 +260,7 @@ class Stage2CoreTests(unittest.TestCase):
         toolbox = UnifiedToolbox(self.catalog, self.connector)
         summary, = toolbox.search_catalog("经营日报口径", ["table"], 1)["tables"]
         self.assertEqual(set(summary), {"table", "name", "description", "default_time_field",
-                                        "latest_data_date", "usage_scope", "notes", "score"})
+                                        "latest_data_date", "usage_scope", "score"})
         self.assertEqual(summary["usage_scope"], "explicit_only")
         self.assertTrue(summary["latest_data_date"])
 
@@ -333,7 +333,7 @@ class Stage2CoreTests(unittest.TestCase):
                         load_distractor_catalog(file)
         ambiguous = [*edges, relation("another_join", main, "sample_other", "loan_apply_id", "loan_key")]
         options = {"metrics": [{"metric_id": "loan_suc_order_cnt"}], "group_by": [{"field": "sample_other.label"}]}
-        for relations in (ambiguous, [dict(edge, fanout_risk=True) for edge in edges]):
+        for relations in (ambiguous, [dict(edge, cardinality="N:N") for edge in edges]):
             catalog = CatalogStore(distractor_tables=tables, distractor_relations=relations)
             with self.assertRaisesRegex(DirectCompilationError, "唯一安全关联路径"):
                 compile_direct_metric(options, catalog)
@@ -356,7 +356,7 @@ class Stage2CoreTests(unittest.TestCase):
 
     def test_220_table_search_under_30ms_and_direct_population_unchanged(self):
         main = self.catalog.get_table("dwd_loan_application")
-        fields = {key: {name: deepcopy(field[name]) for name in ("type", "business_name", "short_aliases", "description")}
+        fields = {key: {name: deepcopy(field[name]) for name in ("type", "business_name", "aliases", "description")}
                   for key, field in main["fields"].items()}
         tables = {f"sample_summary_{index}": {
             "name": f"贷款信息汇总样本 {index}", "description": "按月核对贷款汇总金额、状态、发生日期和产品",

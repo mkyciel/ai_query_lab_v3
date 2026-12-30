@@ -81,10 +81,10 @@ def _filter(raw, field, value, operator="="):
 
 
 def _business_times(table):
-    # 部分业务时间同时是联合主键的一列，目录以 time_role 标注其时间语义。
+    # 部分业务时间同时是联合主键的一列，目录以 time_grain 标注其时间语义。
     for column, field in table["fields"].items():
-        if (field["exposed"] and field.get("status") != "deprecated" and field.get("time_role") != "technical"
-                and (field.get("semantic_role") == "time" or field.get("time_role"))):
+        if (field["exposed"] and field.get("status") != "deprecated" and not field.get("is_technical_time")
+                and (field.get("semantic_role") == "time" or field.get("time_grain"))):
             yield column, field["business_name"]
 
 
@@ -178,21 +178,21 @@ def _distractors():
             "name": f"日期月度维表{index}",
             "default_time_field": "month",
             "fields": {
-                "month": {"business_name": "月份", "semantic_role": "time", "time_role": "business", "time_grain": "month",
-                          "time_aliases": ["按月", "放款月", "入催月"]},
-                "stat_date": {"business_name": "统计日期", "semantic_role": "time", "time_role": "business",
-                              "time_grain": "day", "time_aliases": ["日期", "统计日", "投放日期"]},
+                "month": {"business_name": "月份", "semantic_role": "time", "time_grain": "month",
+                          "aliases": ["按月", "放款月", "入催月"]},
+                "stat_date": {"business_name": "统计日期", "semantic_role": "time",
+                              "time_grain": "day", "aliases": ["日期", "统计日", "投放日期"]},
             },
         }
         tables[f"mock_business_{index:03d}"] = {
             "name": f"产品渠道大区统计表{index}",
-            "search_aliases": ["借款", "优惠券", "投放", "用户", "注册人数"],
+            "aliases": ["借款", "优惠券", "投放", "用户", "注册人数"],
             "fields": {
-                "product_id": {"business_name": "产品类型", "semantic_role": "dimension", "short_aliases": ["产品"]},
-                "channel": {"business_name": "渠道", "semantic_role": "dimension", "short_aliases": ["投放渠道", "注册渠道"]},
-                "region": {"business_name": "大区", "semantic_role": "dimension", "short_aliases": ["业务大区"]},
-                "grant_date": {"business_name": "发放日期", "semantic_role": "time", "time_role": "business",
-                               "time_grain": "day", "time_aliases": ["发的券", "发放时间"]},
+                "product_id": {"business_name": "产品类型", "semantic_role": "dimension", "aliases": ["产品"]},
+                "channel": {"business_name": "渠道", "semantic_role": "dimension", "aliases": ["投放渠道", "注册渠道"]},
+                "region": {"business_name": "大区", "semantic_role": "dimension", "aliases": ["业务大区"]},
+                "grant_date": {"business_name": "发放日期", "semantic_role": "time",
+                               "time_grain": "day", "aliases": ["发的券", "发放时间"]},
             },
         }
     return tables

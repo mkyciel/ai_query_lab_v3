@@ -13,15 +13,15 @@ from xml.etree.ElementTree import ParseError
 from openpyxl import Workbook, load_workbook
 from openpyxl.utils.exceptions import InvalidFileException
 
-from .editor import (_FIELD_EDITABLE, _field, _field_view, _nonempty, _object, _patch_keys, _strings,
+from .editor import (_FIELD_EDITABLE, _field, _nonempty, _object, _patch_keys, _strings,
                      _terms, _text, _validate_synonyms, core_sensitive_columns)
 
 _FIELDS = "字段目录"
-_ENUMS = "字段取值"
+_ENUMS = "枚举字典"
 _SYNONYMS = "同义词组"
 _HEADERS = {
-    _FIELDS: ("表名", "字段名", "业务名", "短别名", "状态", "说明", "其他可编辑属性"),
-    _ENUMS: ("表名", "字段名", "标准码", "显示名", "别名"),
+    _FIELDS: ("表名", "字段名", "业务名", "常用别名", "状态", "说明", "其他可编辑属性"),
+    _ENUMS: ("字典编号", "字典名称", "标准码", "显示名", "别名"),
     _SYNONYMS: ("组号", "同义词"),
 }
 
@@ -48,12 +48,14 @@ def export_workbook(editor, scope):
     for table, entry in snapshot["entities"]["tables"].items():
         for column, field in entry["fields"].items():
             other = {key: field[key] for key in _FIELD_EDITABLE & field.keys()
-                     if key not in {"business_name", "short_aliases", "status", "description"}}
-            append(book[_FIELDS], [table, column, field.get("business_name"), _json(field.get("short_aliases", [])),
+                     if key not in {"business_name", "aliases", "status", "description", "primary_key"}}
+            if entry["primary_key_editable"]:
+                other["primary_key"] = field["primary_key"]
+            append(book[_FIELDS], [table, column, field.get("business_name"), _json(field.get("aliases", [])),
                                    field.get("status"), field.get("description"), _json(other)])
-    for reference, entries in snapshot["values"]["enums"].items():
-        for code, entry in entries.items():
-            append(book[_ENUMS], [*reference.split(".", 1), code, entry["label"], _json(entry.get("aliases", []))])
+    for identifier, dictionary in snapshot["values"]["enum_dicts"].items():
+        for code, entry in dictionary["values"].items():
+            append(book[_ENUMS], [identifier, dictionary["name"], code, entry["label"], _json(entry.get("aliases", []))])
     for index, group in enumerate(snapshot["synonyms"], 1):
         append(book[_SYNONYMS], [index, _json(group)])
     stream = BytesIO()
@@ -88,35 +90,41 @@ def _list_cell(value):
     return _strings(json.loads(value) if value.lstrip().startswith("[") else value.split("、"), "词语列表")
 
 
-def _field_row(data, row, editor):
+def _field_row(data, row, editor, physical):
     table, column, label, aliases, status, description, other = row
     field = _field(data, table, column)
-    before = _field_view(field)
+    before = dict(field)
     patch = _object(json.loads(other), "其他可编辑属性") if other else {}
     _patch_keys(patch, _FIELD_EDITABLE, "字段属性")
     patch.update({key: value for key, value in (
-        ("business_name", label), ("short_aliases", _list_cell(aliases)), ("status", status),
+        ("business_name", label), ("aliases", _list_cell(aliases)), ("status", status),
         ("description", description),
     ) if value is not None})
     patch = {key: value for key, value in patch.items() if before.get(key) != value}
     if patch:
         if column.casefold() in core_sensitive_columns():
             raise ValueError("禁止通过工作簿修改核心敏感列")
-        editor._apply_field_patch(data, table, column, field, patch, False)
-    return f"{table}.{column}", before, _field_view(field)
+        editor._apply_field_patch(data, table, column, field, patch, False, physical=physical.get(table, ()))
+    return f"{table}.{column}", before, dict(field)
 
 
-def _enum_row(data, row):
-    table, column, code, label, aliases = row
-    _field(data, table, column)
+def _enum_row(data, row, names):
+    identifier, name, code, label, aliases = row
+    identifier = _nonempty(identifier, "枚举字典编号")
+    if "/" in identifier or "\\" in identifier:
+        raise ValueError("枚举字典编号不可包含斜杠")
+    name = _nonempty(name, "枚举字典名称")
+    if names.setdefault(identifier, name) != name:
+        raise ValueError("同一枚举字典的名称须一致")
     code = _nonempty(code, "标准码")
+    dictionaries = data["values"].setdefault("enum_dicts", {})
+    dictionary = dictionaries.setdefault(identifier, {"dict_id": identifier, "name": name, "values": {}})
+    previous_name = dictionary["name"]
+    before = dictionary["values"].get(code)
     after = {"label": _nonempty(label, "取值显示名"), "aliases": _list_cell(aliases)}
-    entries = data["values"]["enums"].setdefault(f"{table}.{column}", {})
-    before = entries.get(code)
-    if column.casefold() in core_sensitive_columns() and before != after:
-        raise ValueError("禁止通过工作簿修改核心敏感列取值")
-    entries[code] = after
-    return f"{table}.{column}/{code}", before, after
+    dictionary["name"] = name
+    dictionary["values"][code] = after
+    return f"{identifier}/{code}", ({**before, "name": previous_name} if before else None), {**after, "name": name}
 
 
 def _synonym_row(data, row):
@@ -139,9 +147,9 @@ def _conflicts(data, change):
     sheet, target, before, after = (change[key] for key in ("sheet", "target", "before", "after"))
     if sheet == _FIELDS:
         table, column = target.split(".", 1)
-        introduced = _terms(after, "business_name", "short_aliases") - _terms(before, "business_name", "short_aliases")
+        introduced = _terms(after, "business_name", "aliases") - _terms(before, "business_name", "aliases")
         for other, entry in data["entities"]["tables"][table]["fields"].items():
-            overlap = introduced & _terms(entry, "business_name", "short_aliases")
+            overlap = introduced & _terms(entry, "business_name", "aliases")
             if column != other and overlap:
                 return f"与字段 {table}.{other} 的业务名或短别名重复：{'、'.join(sorted(overlap))}"
     elif sheet == _ENUMS:
@@ -149,9 +157,9 @@ def _conflicts(data, change):
         introduced = _terms(after, "label", "aliases") - _terms(before or {}, "label", "aliases")
         if before is None:
             introduced.add(_text(code))
-        for other, entry in data["values"]["enums"][ref].items():
+        for other, entry in data["values"]["enum_dicts"][ref]["values"].items():
             if other != code and introduced & (_terms(entry, "label", "aliases") | {_text(other)}):
-                return f"取值文本与同字段标准码 {other} 冲突"
+                return f"取值文本与同字典标准码 {other} 冲突"
     else:
         key = frozenset(map(_text, after))
         if sum(frozenset(map(_text, group)) == key for group in data["policies"]["synonym_groups"]) > 1:
@@ -161,7 +169,8 @@ def _conflicts(data, change):
 
 def inspect_workbook(editor, data, raw):
     book = _load_workbook(raw)
-    changes, errors, seen = [], [], set()
+    changes, errors, seen, names = [], [], set(), {}
+    physical = editor.connector.get_physical_schema()
     counts = Counter(added=0, modified=0, skipped=0, errors=0)
 
     def error(sheet, row, reason):
@@ -169,7 +178,8 @@ def inspect_workbook(editor, data, raw):
         counts["errors"] += 1
 
     try:
-        for name in book.sheetnames:
+        # 先处理字典，允许同一工作簿新增字典和字段引用。
+        for name in sorted(book.sheetnames, key=lambda name: name != _ENUMS):
             if name not in _HEADERS:
                 error(name, 1, "工作表未登记，请使用导出的模板")
                 continue
@@ -189,14 +199,15 @@ def inspect_workbook(editor, data, raw):
                 try:
                     if any(cell.data_type == "f" for cell in cells):
                         raise ValueError("工作簿目录项须使用文本或数值，不能包含公式")
-                    key = (name, *row[:{_FIELDS: 2, _ENUMS: 3, _SYNONYMS: 1}[name]])
+                    key = (name, row[0], row[2]) if name == _ENUMS else (
+                        name, *row[:{_FIELDS: 2, _SYNONYMS: 1}[name]])
                     if key in seen:
                         raise ValueError("同一目录项在工作表中重复出现")
                     seen.add(key)
                     if name == _FIELDS:
-                        target, before, after = _field_row(data, row, editor)
+                        target, before, after = _field_row(data, row, editor, physical)
                     elif name == _ENUMS:
-                        target, before, after = _enum_row(data, row)
+                        target, before, after = _enum_row(data, row, names)
                     else:
                         target, before, after = _synonym_row(data, row)
                     action = "skipped" if before == after else "added" if before is None else "modified"

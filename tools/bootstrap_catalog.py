@@ -17,11 +17,11 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 if find_spec("db_connector") is not None:
-    from catalog.store import CatalogStore
+    from catalog.store import CatalogStore, infer_time_grain, is_business_time, is_time_field
     from db_connector import QueryTimeoutError, SQLiteConnector
     from security_policy import SQLExecutionError, SecurityViolationError, is_sensitive_column, load_security_baseline, sql_identifier
 else:
-    from src.catalog.store import CatalogStore
+    from src.catalog.store import CatalogStore, infer_time_grain, is_business_time, is_time_field
     from src.db_connector import QueryTimeoutError, SQLiteConnector
     from src.security_policy import SQLExecutionError, SecurityViolationError, is_sensitive_column, load_security_baseline, sql_identifier
 
@@ -76,27 +76,26 @@ def _naming(comment, name):
     return comment.get("business_name") or comment.get("name") or name, comment.get("description") or comment.get("comment") or ""
 
 
-def _time_role(name):
-    return "technical" if name.casefold().startswith(("created_", "updated_", "deleted_")) else "event"
+def _technical_time(name):
+    return name.casefold().startswith(("etl_", "created_", "updated_", "deleted_"))
 
 
 def _field_roles(name, declared, pk):
     name = name.casefold()
     declared = declared.upper()
     temporal = re.match(r"^(?:DATE|DATETIME|TIMESTAMP|TIME)\b", declared)
-    if temporal or re.search(r"(?:^|_)(date|time|timestamp|at|month|year)$", name):
+    if temporal or re.search(r"(?:^|_)(date|time|timestamp|at|month)$", name):
         grain = ("month" if name == "month" or name.endswith("_month") else
-                 "year" if name == "year" or name.endswith("_year") else
                  "date" if (temporal and temporal[0] == "DATE") or name == "date" or name.endswith("_date")
                  else "timestamp")
-        return "time", _time_role(name), grain, 65
+        return "primary_key" if pk else "time", grain, 65
     if pk:
-        return "primary_key", None, None, 20
+        return "primary_key", None, 20
     if name in {"id", "code"} or name.endswith(("_id", "_code")):
-        return "dimension", None, None, 55
+        return "dimension", None, 55
     if re.search(r"(?:^|_)(amt|amount|cnt|count|rate|total|qty|quantity)$", name):
-        return "measure", None, None, 70
-    return "dimension", None, None, 85
+        return "measure", None, 70
+    return "dimension", None, 85
 
 
 def _parse_time_value(raw):
@@ -170,24 +169,15 @@ def _relations(foreign_keys, tables):
         source_columns = {pair["from_column"] for pair in pairs}
         source_pk = set(tables[source]["primary_key"])
         unique_source = bool(source_pk and source_pk <= source_columns)
-        nullable = any(tables[source]["fields"][column]["nullable"] for column in source_columns)
-        for left, right, columns, card in (
-            (source, target, pairs, "1:1" if unique_source else "N:1"),
-            (target, source, [{"from_column": pair["to_column"], "to_column": pair["from_column"]}
-                              for pair in pairs], "1:1" if unique_source else "1:N"),
-        ):
-            if source == target and columns is not pairs and columns == pairs:
-                continue
-            relation_id = f"fk_{len(relations) + 1}"
-            risk = card == "1:N"
-            relations.append({
-                "relation_id": relation_id, "from_table": left, "to_table": right,
-                **columns[0], "join_columns": columns, "cardinality": card,
-                "relation_kind": "foreign_key_1n" if not unique_source else "foreign_key_11",
-                "fanout_risk": risk, "fanout_note": "一条记录可能匹配多条记录，请检查聚合粒度。" if risk else "",
-                "label": f"{left} 关联 {right}", "source": "physical_fk",
-                "time_field": None, "valid_interval": None, "nullable": nullable,
-            })
+        if not unique_source:
+            source, target = target, source
+            pairs = [{"from_column": pair["to_column"], "to_column": pair["from_column"]} for pair in pairs]
+        relations.append({
+            "relation_id": f"fk_{len(relations) + 1}", "from_table": source, "to_table": target,
+            "join_columns": pairs, "cardinality": "1:1" if unique_source else "1:N",
+            "relation_kind": "foreign_key_11" if unique_source else "foreign_key_1n",
+            "source": "physical_fk", "time_field": None,
+        })
     return relations, notices
 
 
@@ -220,24 +210,23 @@ def _enum_candidates(rows, table, column, dialect):
         re.search(r"[a-z]", raw) for raw, _ in rows
     )
     normalize_codes = has_padding or mixed_case
-    values, dirty = {}, []
-    for raw, count in rows:
+    values, mapping = {}, {}
+    for raw, _ in rows:
         code = raw.strip(_WHITESPACE).translate(_ASCII_LOWER) if normalize_codes else raw
-        entry = values.setdefault(code, {"label": code or "空白文本", "aliases": [], "sample_count": 0})
-        entry["aliases"].append(raw)
-        entry["sample_count"] += count
+        values.setdefault(code, {"label": code or "空白文本", "aliases": []})
         if raw != code:
-            dirty.append(raw)
+            mapping[raw] = code
     rule = None
-    if dirty:
+    if mapping:
         rule = {
-            "rule_id": f"{table}.{column}", "table": table, "field": column,
-            "mode": "lower_trim", "rule": f"lower(trim({sql_identifier(column)}))", "fallback": None,
+            "rule_id": f"{table}.{column}", "targets": [{"table": table, "field": column}],
+            "mode": "enum_case_map", "value_map": mapping,
             "note": "自动检测到大小写或首尾空白差异，请审核规范值。",
-            "dirty_examples": dirty, "review_status": "pending_review",
         }
-        if dialect == "sqlite" and any(raw.strip() != raw.strip(" ") for raw in dirty):
-            rule.update(mode="expression", rule=f"lower(trim({sql_identifier(column)}, char(9, 10, 11, 12, 13, 32)))")
+        if any(not code for code in mapping.values()):
+            trim = (f"trim(col, char(9, 10, 11, 12, 13, 32))" if dialect == "sqlite" else "trim(col)")
+            rule.pop("value_map")
+            rule.update(mode="expression", expression=f"lower({trim})")
     return values, rule, f"抽样 {len(rows)} 个原始值，得到 {len(values)} 个候选规范值"
 
 
@@ -289,29 +278,31 @@ def bootstrap_catalog(db_path_or_connector, output_dir, *, comments=None, as_of=
     timestamp = datetime.now(timezone.utc)
     observation = date.fromisoformat(as_of).isoformat() if as_of is not None else timestamp.date().isoformat()
     meta = {"version": 1, "revision": 1, "updated_at": timestamp.isoformat()}
-    tables, enums, cleaning, samples, pending = {}, {}, [], [], []
+    tables, dictionaries, cleaning, samples, pending = {}, {}, [], [], []
+    signatures = {}
     candidate_history_tables, interval_notices = [], []
     for table, physical in connector.get_physical_schema().items():
         primary_key = [col["name"] for col in sorted(physical, key=lambda col: col["pk"]) if col["pk"]]
         table_name, table_comment = _naming(comments.get(table), table)
-        fields = {}
+        fields, priorities = {}, {}
         for col in physical:
             column = col["name"]
             qualified = f"{table}.{column}"
             display_name, description = _naming(comments.get(qualified), column)
-            role, time_role, grain, priority = _field_roles(column, col["type"], col["pk"])
+            role, grain, priority = _field_roles(column, col["type"], col["pk"])
             sensitive = is_sensitive_column(table, column)
             if isinstance(connector, SQLiteConnector) and connector.sensitive is not None:
                 sensitive |= is_sensitive_column(table, column, sensitive=connector.sensitive)
             if sensitive:
                 priority = 100
+            priorities[column] = priority
+            technical = _technical_time(column)
             fields[column] = {
                 "column": column, "type": col["type"], "nullable": not bool(col["notnull"]),
-                "primary_key": col["pk"], "default": col["dflt_value"],
-                "business_name": display_name, "description": description, "short_aliases": [],
-                "semantic_role": role, "time_role": time_role, "time_grain": grain, "time_aliases": [],
-                "name_source": "auto_extracted", "review_status": "pending_review", "review_priority": priority,
-                "status": "active", "sensitive": sensitive, "exposed": not sensitive,
+                "primary_key": col["pk"], "business_name": display_name, "description": description, "aliases": [],
+                "semantic_role": role, "time_grain": grain, "is_technical_time": bool(grain and technical),
+                "clarify_on_ambiguity": bool(grain and not technical),
+                "review_status": "pending_review", "status": "sensitive" if sensitive else "active",
             }
         enum_fields = {
             column for column, field in fields.items() if "." not in table
@@ -321,35 +312,42 @@ def bootstrap_catalog(db_path_or_connector, output_dir, *, comments=None, as_of=
         # 保留文本枚举的抽样顺序，避免其他字段的抽样超时影响原有优先级。
         for column in sorted(fields, key=lambda name: name not in enum_fields):
             field = fields[column]
-            infer_time = field["time_role"] is None
-            if not infer_time and column not in enum_fields:
-                continue
             qualified = f"{table}.{column}"
-            if field["sensitive"]:
+            if field["status"] == "sensitive":
                 note = "敏感字段，已跳过抽样"
             elif timed_out:
                 note = "本表此前抽样超时，已跳过"
             else:
                 try:
-                    rows = _sample_column(connector, table, column)
-                    grain, iso_compatible = _sample_time_grain(rows) if infer_time else (None, False)
-                    if grain and iso_compatible:
-                        field.update(semantic_role="time", time_role=_time_role(column),
-                                     time_grain=grain, review_priority=65)
+                    grain = infer_time_grain(connector, table, column)
+                    if grain:
+                        if not field["primary_key"]:
+                            field["semantic_role"] = "time"
+                        technical = _technical_time(column)
+                        field.update(time_grain=grain, is_technical_time=technical, clarify_on_ambiguity=not technical)
+                        priorities[column] = 65
                         note = "已根据样本识别为时间字段"
-                    elif grain and not iso_compatible:
-                        field.update(review_priority=95)
-                        note = (
-                            f"检测到非 ISO 日期样本（疑似 {grain}，如斜杠分隔），"
-                            "与连字符日期字符串比较不兼容，请先登记日期规范化规则再启用为时间字段"
-                        )
-                    elif column in enum_fields:
-                        values, rule, note = _enum_candidates(rows, table, column, connector.dialect_name)
-                        if values:
-                            enums[qualified] = values
-                        if rule:
-                            cleaning.append(rule)
-                            field["review_priority"] = max(field["review_priority"], 95)
+                    elif column in enum_fields and not is_time_field(field):
+                        rows = _sample_column(connector, table, column)
+                        grain, iso_compatible = _sample_time_grain(rows)
+                        if grain and not iso_compatible:
+                            priorities[column] = 95
+                            note = (
+                                f"检测到非 ISO 日期样本（疑似 {grain}，如斜杠分隔），"
+                                "与连字符日期字符串比较不兼容，请先登记日期规范化规则再启用为时间字段"
+                            )
+                        else:
+                            values, rule, note = _enum_candidates(rows, table, column, connector.dialect_name)
+                            if values:
+                                signature = tuple(sorted((code, item["label"]) for code, item in values.items()))
+                                identifier = signatures.setdefault(signature, qualified)
+                                dictionaries.setdefault(identifier, {
+                                    "dict_id": identifier, "name": field["business_name"], "values": values,
+                                })
+                                field["enum_dict_id"] = identifier
+                            if rule:
+                                cleaning.append(rule)
+                                priorities[column] = max(priorities[column], 95)
                     else:
                         continue
                 except (QueryTimeoutError, TimeoutError):
@@ -357,24 +355,24 @@ def bootstrap_catalog(db_path_or_connector, output_dir, *, comments=None, as_of=
                 except (SecurityViolationError, SQLExecutionError):
                     note = "抽样未能完成，请人工补填"
             samples.append({"field": qualified, "notice": note})
-        pending.extend({"field": f"{table}.{column}", "review_priority": field["review_priority"]}
+        pending.extend({"field": f"{table}.{column}", "review_priority": priorities[column]}
                        for column, field in fields.items())
         if llm_namer is not None:
-            visible = {name: dict(field) for name, field in fields.items() if not field["sensitive"]}
+            visible = {name: dict(field) for name, field in fields.items() if field["status"] != "sensitive"}
             suggested = llm_namer(table, visible) if visible else {}
             if not isinstance(suggested, Mapping):
                 raise ValueError("可选命名回调须返回字段名到展示名的映射")
             for column, value in suggested.items():
                 if column in visible and f"{table}.{column}" not in comments and isinstance(value, str) and value.strip():
                     fields[column]["business_name"] = value.strip()
-        times = [(name, field) for name, field in fields.items() if field["time_role"] and not field["sensitive"]]
+        times = [(name, field) for name, field in fields.items() if is_time_field(field) and field["status"] != "sensitive"]
         temporal_columns = [name for name, _ in times]
         named_pairs = _named_intervals(temporal_columns)
         paired = {column for pair in named_pairs for column in pair}
         intervals = [{"start_column": start, "end_column": end, "evidence": "列名配对"}
                      for start, end in named_pairs]
         if not timed_out:
-            unpaired = [name for name, field in times if name not in paired and field["time_role"] != "technical"]
+            unpaired = [name for name, field in times if name not in paired and is_business_time(field)]
             for first, second in combinations(unpaired, 2):
                 try:
                     pair = _sample_interval(connector, table, first, second)
@@ -389,20 +387,20 @@ def bootstrap_catalog(db_path_or_connector, output_dir, *, comments=None, as_of=
         if intervals:
             candidate_history_tables.append({"table": table, "intervals": intervals})
         end_columns = {interval["end_column"] for interval in intervals}
-        times.sort(key=lambda pair: (pair[1]["time_role"] == "technical", pair[0] in end_columns,
+        times.sort(key=lambda pair: (pair[1]["is_technical_time"], pair[0] in end_columns,
                                      pair[1]["nullable"]))
         tables[table] = {
-            "table": table, "class_id": table, "name": table_name, "description": table_comment,
-            "domain_id": None, "primary_key": primary_key, "default_time_field": times[0][0] if times else None,
-            "source_aliases": [table], "search_aliases": [], "usage_scope": "default",
-            "field_relationships": [], "fields": fields,
+            "table": table, "name": table_name, "description": table_comment,
+            "domain_id": None, "primary_key": primary_key,
+            "default_time_field": next((name for name, field in times if is_business_time(field)), None),
+            "aliases": [table], "usage_scope": "default", "notes": [], "fields": fields,
         }
     relations, relation_notices = _relations(connector.get_foreign_keys(), tables)
     pending.sort(key=lambda item: (-item["review_priority"], item["field"]))
     data = {
         "entities.json": {**meta, "tables": tables, "scopes": {"all": list(tables)}},
         "relations.json": {**meta, "relations": relations},
-        "enums_and_cleaning.json": {**meta, "enums": enums, "cleaning_rules": cleaning},
+        "enums_and_cleaning.json": {**meta, "enum_dicts": dictionaries, "cleaning_rules": cleaning},
         "metrics.json": {**meta, "domains": [], "conflict_groups": {}, "metrics": []},
         "policies_and_rules.json": {
             **meta, "guardrail_rules": {
@@ -414,9 +412,8 @@ def bootstrap_catalog(db_path_or_connector, output_dir, *, comments=None, as_of=
                 ],
                 "sensitive_column_aliases": {}, "in_domain_patterns": [],
             },
-            "synonym_groups": [], "intent_examples": {}, "table_selection_policies": [],
-            "temporal_point_policy": {}, "attribution_guidance": [], "selection_notes": [],
-            "domains": [], "metric_domains": [], "latest_date_roles": ["event", "snapshot", "effective"],
+            "synonym_groups": [], "table_selection_policies": [], "validity_active_terms": [], "business_period": None,
+            "temporal_point_policy": {}, "selection_notes": [], "domains": [], "metric_domains": [],
             "data_quality_rules": {"system_rules": {"physical_schema_drift": True,
                                                    "primary_key_uniqueness": True, "foreign_key_integrity": True}},
         },
@@ -434,7 +431,7 @@ def bootstrap_catalog(db_path_or_connector, output_dir, *, comments=None, as_of=
     (output / "handbook.md").write_text(handbook, encoding="utf-8")
     CatalogStore(output, db_connector=connector)
     lines = ["# 目录冷启动审校摘要", "", f"观测日 {observation}", "",
-             f"已生成 {len(tables)} 张表、{len(pending)} 个待审字段、{len(enums)} 组候选枚举。", "",
+             f"已生成 {len(tables)} 张表、{len(pending)} 个待审字段、{len(dictionaries)} 组候选枚举。", "",
              "## 待审字段（优先级从高到低）", ""]
     lines.extend(f"- {item['field']}（{item['review_priority']}）" for item in pending)
     lines.extend(["", "## 日期与枚举抽样情况", ""])
@@ -452,7 +449,7 @@ def bootstrap_catalog(db_path_or_connector, output_dir, *, comments=None, as_of=
     if relation_notices:
         lines.extend(["", "## 待核对的物理外键", "", *(f"- {note}" for note in relation_notices)])
     (output / "bootstrap_summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return {"table_count": len(tables), "relation_count": len(relations), "enum_count": len(enums),
+    return {"table_count": len(tables), "relation_count": len(relations), "enum_count": len(dictionaries),
             "pending_review_fields": pending, "samples": samples, "relation_notices": relation_notices, "as_of": observation,
             "candidate_history_tables": candidate_history_tables, "interval_notices": interval_notices,
             "files": [*data, "handbook.md", "bootstrap_summary.md"]}

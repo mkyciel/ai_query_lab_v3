@@ -340,41 +340,20 @@
       "进催收"
     ]
   ],
-  "intent_examples": {
-    "description": "路由意图分类参考例句，覆盖查数、制度解释、复合请求和波动归因。",
-    "status": "已生效",
-    "examples": {
-      "data_only": [
-        "请列出各产品的提前结清申请件数。"
-      ],
-      "policy_only": [
-        "优惠券领取和核销各代表什么业务动作？"
-      ],
-      "hybrid_data_policy": [
-        "汇总各渠道的获客支出，并说明费用分摊口径。"
-      ],
-      "attribution_analysis": [
-        "展期申请突然增多，哪些客群和业务环节贡献最大？"
-      ]
-    }
-  },
   "table_selection_policies": [
     {
       "id": "dwd_over_daily_summary",
-      "preferred_classes": [
-        "DwdLoanApplication",
-        "DwdCreditApplication"
+      "guidance": "授信、借款和实际放款优先使用对应的 DWD 逐笔事实表。仅在明确要求经营日报口径时使用 DWS 经营日报。",
+      "preferred_tables": [
+        "dwd_loan_application",
+        "dwd_credit_application"
       ],
-      "override_class": "DwsLoanSummaryDaily",
-      "guidance": "授信、借款和实际放款优先使用对应的 DWD 逐笔事实表。仅在明确要求经营日报口径时使用 DWS 经营日报。"
+      "override_table": "dws_loan_summary_daily"
     }
   ],
   "temporal_point_policy": {
     "request_pattern": "当时|时点|发生时|历史(?:风险|城市|地区|分层)|(?:申请|进件|授信|放款|下款|借款)(?:时|日|当天|那天)"
   },
-  "attribution_guidance": [
-    "优先使用相关 DWD 主事实表逐笔取数，只有用户明确指定日报口径时才考虑 DWS 日报。"
-  ],
   "selection_notes": [
     "渠道日投放总花费是 dws_mkt_channel_cost_daily.total_cost，不可代替营销活动的实际支出。"
   ],
@@ -382,44 +361,37 @@
     {
       "id": "customer",
       "domain_id": "customer",
-      "name": "用户与客群",
-      "color": "#2563EB"
+      "name": "用户与客群"
     },
     {
       "id": "product",
       "domain_id": "product",
-      "name": "产品与定价",
-      "color": "#7C3AED"
+      "name": "产品与定价"
     },
     {
       "id": "marketing",
       "domain_id": "marketing",
-      "name": "获客与营销",
-      "color": "#DB2777"
+      "name": "获客与营销"
     },
     {
       "id": "credit",
       "domain_id": "credit",
-      "name": "征信与授信",
-      "color": "#0F766E"
+      "name": "征信与授信"
     },
     {
       "id": "loan",
       "domain_id": "loan",
-      "name": "放款与还款",
-      "color": "#C2410C"
+      "name": "放款与还款"
     },
     {
       "id": "collection",
       "domain_id": "collection",
-      "name": "催收与承诺",
-      "color": "#B91C1C"
+      "name": "催收与承诺"
     },
     {
       "id": "summary",
       "domain_id": "summary",
-      "name": "经营与风险汇总",
-      "color": "#475569"
+      "name": "经营与风险汇总"
     }
   ],
   "metric_domains": [
@@ -436,12 +408,6 @@
     "start_date": "2025-01-01",
     "end_date": "2026-12-31"
   },
-  "latest_date_roles": [
-    "effective",
-    "snapshot",
-    "business",
-    "business_event"
-  ],
   "data_quality_rules": {
     "system_rules": {
       "physical_schema_drift": true,
@@ -452,5 +418,11 @@
   },
   "version": 1,
   "revision": 1,
-  "updated_at": "2026-12-26T18:38:25+00:00"
+  "updated_at": "2026-12-26T18:38:25+00:00",
+  "validity_active_terms": [
+    "有效",
+    "生效中",
+    "现行",
+    "在用"
+  ]
 }

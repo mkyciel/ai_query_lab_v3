@@ -15,7 +15,7 @@ if __package__ == "src":
     from .attribution_engine import PARTIAL_EVIDENCE_BADGE
     from .chart_recommender import _parse_delivered_sql, build_caliber_card, recommend_chart
     from .intake_router import checklist_verification_notices
-    from .catalog.store import CatalogStore, _text
+    from .catalog.store import CatalogStore, _text, is_time_field
     from .engine.direct_compiler import _enum_code
     from .project_paths import DEFAULT_AS_OF
     from .security_policy import SQLExecutionError, sql_identifier
@@ -25,7 +25,7 @@ else:
     from attribution_engine import PARTIAL_EVIDENCE_BADGE
     from chart_recommender import _parse_delivered_sql, build_caliber_card, recommend_chart
     from intake_router import checklist_verification_notices
-    from catalog.store import CatalogStore, _text
+    from catalog.store import CatalogStore, _text, is_time_field
     from engine.direct_compiler import _enum_code
     from project_paths import DEFAULT_AS_OF
     from security_policy import SQLExecutionError, sql_identifier
@@ -60,7 +60,7 @@ def _clarification_options(clarification, catalog):
             field = _field(catalog, candidate.get("field")) or {}
             name = field.get("name") or field.get("business_name") or candidate.get("label")
             description = candidate.get("description") or field.get("description")
-            aliases = list(dict.fromkeys(alias for alias in field.get("time_aliases") or ()
+            aliases = list(dict.fromkeys(alias for alias in field.get("aliases") or ()
                                          if alias and alias not in {name, field.get("business_name")}))
             details = [description] if description and description != name else []
             if aliases:
@@ -135,7 +135,7 @@ def _column_meta(columns, checklist, metrics, catalog, projections, route, used_
         if group:
             field = _field(catalog, group.get("field")) or column or {}
             label = _GRAIN_LABEL.get(group.get("grain")) or field.get("business_name") or group.get("raw_text")
-            meta.append((label or "分组维度", field.get("unit_or_enum", "")))
+            meta.append((label or "分组维度", field.get("unit", "")))
             continue
         metric = next((item for item in metrics if normalized in {
             _text(item.get("metric_id") or ""), _text(item.get("name") or ""),
@@ -157,7 +157,7 @@ def _column_meta(columns, checklist, metrics, catalog, projections, route, used_
         if isinstance(projection, exp.Count) or isinstance(projection, exp.Filter) and isinstance(projection.this, exp.Count):
             meta.append(("数量", "笔"))
         elif column:
-            meta.append((column.get("business_name") or f"结果列 {index + 1}", column.get("unit_or_enum", "")))
+            meta.append((column.get("business_name") or f"结果列 {index + 1}", column.get("unit", "")))
         elif projection and projection.find(exp.Count):
             meta.append(("数量", "笔"))
         else:
@@ -241,11 +241,6 @@ def _date(value):
         return date.fromisoformat(value)
     except (TypeError, ValueError):
         return None
-
-
-def _is_time_field(field):
-    return field and (field.get("time_grain") or field.get("time_role") or field.get("semantic_role") == "time"
-                      or str(field.get("type", "")).upper() in {"DATE", "DATETIME", "TIMESTAMP"})
 
 
 def _iso_boundary(value):
@@ -454,7 +449,7 @@ def _describe_predicate(analysis, scope, term, bounds, filters):
     label = field.get("business_name") or field.get("name")
     if not label:
         return False
-    if _is_time_field(field) and op in {"=", ">=", ">", "<=", "<", "between"}:
+    if is_time_field(field) and op in {"=", ">=", ">", "<=", "<", "between"}:
         if grain == "month":
             label += "按月份"
         elif grain == "day":
@@ -483,7 +478,7 @@ def _sql_query_clauses(sql, catalog):
         return {}, None, True
     outer = analysis.scopes[-1]
     scopes = list(_query_source_scopes(analysis, outer))
-    has_date_filter = any(_is_time_field(catalog.get_field(*ref)) for scope, clause in analysis.conditions()
+    has_date_filter = any(is_time_field(catalog.get_field(*ref)) for scope, clause in analysis.conditions()
                           for ref in analysis.refs(scope, clause))
     bounds, filters, groups = {}, [], []
     # 存在性等子查询中的 CTE 条件不能作为主查询的筛选条件直接列出。
@@ -493,7 +488,7 @@ def _sql_query_clauses(sql, catalog):
         for clause_name in ("where", "having"):
             if clause := scope.expression.args.get(clause_name):
                 if clause_name == "having":
-                    has_date_filter |= any(_is_time_field(catalog.get_field(*ref)) for ref in analysis.refs(scope, clause))
+                    has_date_filter |= any(is_time_field(catalog.get_field(*ref)) for ref in analysis.refs(scope, clause))
                 for term in _conjuncts(clause.this):
                     if not _describe_predicate(analysis, scope, term, bounds, filters):
                         unlisted = True
@@ -511,8 +506,8 @@ def _sql_query_clauses(sql, catalog):
             if isinstance(origin, exp.Column):
                 if not _physical_ref(analysis, origin_scope, origin):
                     continue
-                grain = field.get("time_grain") if _is_time_field(field) else None
-            elif not _is_time_field(field) or not (grain := _group_time_grain(analysis, origin_scope, origin)):
+                grain = field.get("time_grain") if is_time_field(field) else None
+            elif not is_time_field(field) or not (grain := _group_time_grain(analysis, origin_scope, origin)):
                 continue
             grain_label = _GRAIN_LABEL.get(grain)
             groups.append(f"{label}（按{grain_label}）" if grain_label else label)

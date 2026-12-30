@@ -35,18 +35,18 @@ def _write_json(path, value):
 
 class DistractorTests(unittest.TestCase):
     def test_external_catalog_validates_structure(self):
-        entry = {"name": "占位表", "description": "", "search_aliases": [], "fields": {}}
+        entry = {"name": "占位表", "description": "", "aliases": [], "fields": {}}
         with TemporaryDirectory() as temp:
             path = Path(temp) / "fixture.json"
             _write_json(path, {"tables": {"mock_tbl_01": entry}})
             self.assertEqual(load_distractor_catalog(path), {"mock_tbl_01": entry})
-            _write_json(path, {"tables": {"mock_tbl_01": {**entry, "search_aliases": "文本"}}})
+            _write_json(path, {"tables": {"mock_tbl_01": {**entry, "aliases": "文本"}}})
             with self.assertRaisesRegex(ValueError, "文本列表"):
                 load_distractor_catalog(path)
 
     def test_40_in_memory_distractors_and_recall(self):
         def table(name, title):
-            return {"table": name, "name": title, "description": "", "search_aliases": [], "fields": {}}
+            return {"table": name, "name": title, "description": "", "aliases": [], "fields": {}}
 
         with TemporaryDirectory() as temp:
             root = Path(temp)

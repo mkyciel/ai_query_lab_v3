@@ -89,7 +89,7 @@ class BootstrapCatalogSamplingTests(unittest.TestCase):
                 actual = {column: field["time_grain"] for column, field in tables[table]["fields"].items()
                           if field["semantic_role"] == "time"}
                 self.assertEqual(actual, grains)
-        self.assertEqual(tables["returns"]["fields"]["received_on"]["review_priority"], 95)
+        self.assertNotIn("review_priority", tables["returns"]["fields"]["received_on"])
         summary = (self.output / "bootstrap_summary.md").read_text(encoding="utf-8")
         self.assertIn("非 ISO 日期样本", summary)
         self.assertIn("历史/拉链表候选", summary)
@@ -123,7 +123,7 @@ class BootstrapCatalogSamplingTests(unittest.TestCase):
         connector = SQLiteConnector(self.db, sensitive={("payments", "paid_on")})
         summary = bootstrap_catalog(connector, self.output)
         payments = self.read_tables()["payments"]
-        self.assertTrue(payments["fields"]["paid_on"]["sensitive"])
+        self.assertEqual(payments["fields"]["paid_on"]["status"], "sensitive")
         self.assertIsNone(payments["default_time_field"])
         self.assertIn({"field": "payments.paid_on", "notice": "敏感字段，已跳过抽样"}, summary["samples"])
         history = next(entry for entry in summary["candidate_history_tables"]

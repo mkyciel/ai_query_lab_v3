@@ -519,14 +519,14 @@ def _synthetic_catalog(root):
         "observations": {
             "name": "观测记录",
             "description": "保留原始记录，用于追踪实验过程。",
-            "search_aliases": ["观测档案"],
+            "aliases": ["观测档案"],
             "fields": {
                 "id": {},
                 "axis": {"business_name": "方向", "semantic_role": "dimension"},
                 "opened_on": {"name": "开启日", "business_name": "开启日期", "description": "登记开启的日期",
-                              "time_grain": "day", "semantic_role": "time", "clarify_candidate": True},
+                              "time_grain": "day", "semantic_role": "time", "clarify_on_ambiguity": True},
                 "closed_on": {"business_name": "结束日期", "time_grain": "day",
-                              "semantic_role": "time", "clarify_candidate": True},
+                              "semantic_role": "time", "clarify_on_ambiguity": True},
                 "score": {"business_name": "测量值", "semantic_role": "measure"},
             },
         },
@@ -558,11 +558,11 @@ def _synthetic_catalog(root):
         "entities": {"scopes": {"all": list(tables)}, "tables": tables},
         "relations": {"relations": [
             {"relation_id": "reading_lineage", "from_table": "observations", "to_table": "readings",
-             "join_columns": []},
+             "cardinality": "DWS", "relation_kind": "dws_aggregation", "join_columns": []},
         ]},
         "metrics": {"metrics": metrics, "conflict_groups": {"observation_grain": {"triggers": ["观测规模"]}}},
         "enums_and_cleaning": {"enums": {}, "cleaning_rules": []},
-        "policies_and_rules": {"guardrail_rules": {"security_rules": [
+        "policies_and_rules": {"default_as_of": DEFAULT_AS_OF, "guardrail_rules": {"security_rules": [
             {"id": "future_request", "kind": "forecast", "semantic_action": "future_request"},
         ]}},
     }
@@ -582,6 +582,34 @@ class Stage3VerifierTests(unittest.TestCase):
 
     def verify(self, sql, checklist, **options):
         return verify_before_delivery(checklist, sql, None, self.catalog, self.catalog.db_connector, **options)
+
+    def test_projected_aggregate_matches_natural_entity_from_group_key_metadata(self):
+        data = self.catalog._data
+        observations, readings = (data["tables"][table] for table in ("observations", "readings"))
+        relation = {
+            "from_table": "readings", "to_table": "observations", "relation_kind": "foreign_key_1n",
+            "cardinality": "N:1", "join_columns": [{"from_column": "id", "to_column": "id"}],
+        }
+        query = ("WITH sizes AS (SELECT id, COUNT(*) AS n FROM readings GROUP BY {key}) "
+                 "SELECT COUNT(*) FILTER (WHERE n >= 2) FROM sizes")
+        with patch.dict(data["relations"], {"relations": [relation]}), patch.dict(
+            data["policies"], {"synonym_groups": [["索引对象", "观测档案"]]},
+        ), patch.dict(observations, {"primary_key": ["id"]}), patch.dict(
+            readings["fields"]["id"], {"business_name": "追踪编号", "aliases": ["登记主键"]},
+        ):
+            for entity in ("readings.id", "id", "追踪编号", "登记主键", "观测记录", "观测档案", "索引对象"):
+                with self.subTest(entity=entity):
+                    checklist = {"metrics": [{"raw_text": "记录数"}], "aggregate_conditions": [
+                        {"entity_key": entity, "agg_expr": "COUNT(*) >= 2"},
+                    ]}
+                    result = self.verify(query.format(key="id"), checklist)
+                    self.assertTrue(result["passed"], result["issues"])
+            for entity, key in (("观测档案", "axis"), ("观测档案", "ABS(id)"),
+                                ("未知对象", "id"), ("observations.id", "id")):
+                with self.subTest(entity=entity, key=key):
+                    checklist["aggregate_conditions"][0]["entity_key"] = entity
+                    result = self.verify(query.format(key=key), checklist)
+                    self.assertIn("V7", {issue["rule_id"] for issue in result["issues"]}, result)
 
     def test_current_stock_snapshot_without_calendar_bounds(self):
         metric = "observation_total"
@@ -865,7 +893,7 @@ class Stage3VerifierTests(unittest.TestCase):
         checklist = _checklist(None, filters=[{"raw_text": "4 格", "field": None, "operator": "=", "value": "4"}],
                                unmapped_terms=["4 格"])
         checklist["metrics"] = [{"raw_text": "观测占比"}]
-        with patch.dict(field, {"business_name": "格数", "unit_or_enum": "格"}):
+        with patch.dict(field, {"business_name": "格数", "unit": "格"}):
             for column, value, rules in (("score", 4, set()), ("score", 14, {"V0", "V4"}),
                                          ("id", 4, {"V0", "V4"})):
                 sql = f"SELECT SUM(CASE WHEN {column} = {value} THEN 1 ELSE 0 END) * 1.0 / COUNT(*) FROM observations"

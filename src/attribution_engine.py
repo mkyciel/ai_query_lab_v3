@@ -18,7 +18,7 @@ from sqlglot.errors import SqlglotError
 
 if __package__ == "src":
     from .catalog.editor import _sql_references
-    from .catalog.store import _metric_tables, _reverse_relation
+    from .catalog.store import _metric_tables, _reverse_relation, is_business_time
     from .db_connector import QueryContext
     from .engine.direct_compiler import _cleaned_column, _filter_sql
     from .intake_router import _FILTER_OPERATORS
@@ -26,7 +26,7 @@ if __package__ == "src":
     from .time_resolver import normalize_period_bounds
 else:
     from catalog.editor import _sql_references
-    from catalog.store import _metric_tables, _reverse_relation
+    from catalog.store import _metric_tables, _reverse_relation, is_business_time
     from db_connector import QueryContext
     from engine.direct_compiler import _cleaned_column, _filter_sql
     from intake_router import _FILTER_OPERATORS
@@ -177,9 +177,7 @@ def _dimension_joins(catalog, tables, sources, max_hops):
 
 
 def _is_attribution_time_field(field):
-    return _usable(field) and field.get("time_role") != "technical" and bool(
-        field.get("time_grain") or field.get("semantic_role") == "time" or field.get("time_role")
-    )
+    return _usable(field) and is_business_time(field)
 
 
 def has_attribution_time_field(catalog, sources, reference):
@@ -560,10 +558,7 @@ def _query_field(catalog, tables, reference, source):
     if not _usable(field):
         raise ValueError("归因字段未登记、已废弃或不可访问，请选择可访问的现行字段")
     column_sql = f"{sql_identifier(table)}.{sql_identifier(column)}"
-    values = catalog._data["values"]
-    info = {"enums": values["enums"].get(f"{table}.{column}", {}),
-            "cleaning_rules": [rule for rule in values["cleaning_rules"]
-                               if rule["table"] == table and rule["field"] == column]}
+    info = catalog.get_enum_and_cleaning(table, column)
     return table, column, field, _cleaned_column(column_sql, info), info
 
 

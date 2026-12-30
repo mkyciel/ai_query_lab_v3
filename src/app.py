@@ -66,7 +66,7 @@ METADATA_WRITES = {
     "fields/update": ("update_field", ("table", "column", "patch")),
     "fields/batch": ("batch_update_fields", ("updates",)),
     "tables/update": ("update_table_meta", ("table", "patch")),
-    "enums/upsert": ("upsert_enum_values", ("table", "column", "enum_map")),
+    "enum-dicts/delete": ("delete_enum_dict", ("dict_id",)),
     "cleaning/upsert": ("upsert_cleaning_rule", ("rule",)),
     "cleaning/delete": ("delete_cleaning_rule", ("rule_id",)),
     "metrics/preview": ("preview_metric_sql", ("metric_payload",)),
@@ -78,8 +78,7 @@ METADATA_WRITES = {
 }
 STRATEGIES = {
     "quality-rules": "quality_rules", "handbook": "handbook_sections", "synonyms": "synonyms",
-    "security-rules": "security_rules", "intent-examples": "intent_examples",
-    "attribution-guidance": "attribution_guidance", "domains-and-period": "domains_and_period",
+    "security-rules": "security_rules", "domains-and-period": "domains_and_period",
 }
 MODEL_FIELDS = {
     "profile_id", "provider", "base_url", "model", "api_key", "api_key_env", "timeout_seconds",
@@ -472,11 +471,10 @@ class Workbench:
         representatives = list(picks.values())
         examples = (representatives + [item for item in questions if item not in representatives])[:8]
         catalog.reload_if_changed()
-        policies = catalog._data["policies"]
-        as_of = policies.get("default_as_of", benchmark.get("as_of", DEFAULT_AS_OF))
+        as_of = catalog.effective_as_of()
         tables = catalog.list_tables()
         latest = catalog.get_table_max_dates(as_of)
-        period = policies.get("business_period", benchmark.get("business_period"))
+        period = catalog.effective_period()
         if period:
             start = period.get("start") or period.get("start_date")
             end = period.get("end") or period.get("end_date")
@@ -525,7 +523,8 @@ class Workbench:
             return {
                 **{key: data[key] for key in (
                     "scope", "revision", "revision_id", "pending_review_fields", "core_sensitive_columns",
-                    "metrics", "relations", "catalog_stats", "cross_table_alias_inconsistencies",
+                    "metrics", "relations", "catalog_stats", "cross_table_alias_inconsistencies", "effective_period",
+                    "sql_timeout_seconds", "max_fetch_rows", "readonly_enforced",
                     *STRATEGIES.values(),
                 )},
                 "tables": data["entities"]["tables"], "enums_and_cleaning": data["values"],
@@ -553,8 +552,7 @@ class Workbench:
         if operation in STRATEGIES:
             key = STRATEGIES[operation]
             data = self.editor.get_strategy(key)
-            return {{"handbook_sections": "sections", "synonyms": "synonym_groups",
-                     "attribution_guidance": "attribution_guidance"}[key]: data} if isinstance(data, list) else data
+            return {{"handbook_sections": "sections", "synonyms": "synonym_groups"}[key]: data} if isinstance(data, list) else data
         if operation == "quick-regression/status":
             return self.quick_regression.status(param("job_id"))
         if match := re.fullmatch(r"/api/v3/metadata/tables/([A-Za-z0-9_]+)", path):
@@ -656,7 +654,8 @@ class Workbench:
                 catalog = CatalogStore(self.editor.catalog_dir, self.editor.connector, scope=scope)
             result = pipeline.run_query_v3(
                 question.strip(), scope=scope,
-                as_of=_observation_day(payload["as_of"]) if "as_of" in payload else None, thinking_mode=mode,
+                as_of=_observation_day(payload["as_of"]) if "as_of" in payload else catalog.effective_as_of(),
+                thinking_mode=mode,
                 config=model_config.load_config(), llm_caller=self.call_model, catalog=catalog,
                 session_id=session_id, clarification_choice=choice, session_store=self.sessions,
                 verified_qa_store=self.verified_qa,
@@ -728,6 +727,10 @@ class Workbench:
             operation = path.removeprefix(prefix)
             if operation in STRATEGIES:
                 return self._after_catalog_write(self.editor.update_strategy(STRATEGIES[operation], payload))
+            if operation == "enum-dicts/upsert":
+                return self._after_catalog_write(self.editor.upsert_enum_dict(payload.get("dict_payload", payload)))
+            if operation == "infer-time-grain":
+                return self.editor.infer_time_grain(payload.get("table"), payload.get("column", payload.get("field")))
             if operation == "quality-rules/run":
                 return self.editor.run_quality_rules()
             if match := re.fullmatch(r"tables/([A-Za-z0-9_]+)", operation):
@@ -856,7 +859,12 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 self._send(body, mime, filename=filename, download_name=download_name)
             elif method in ("POST", "PUT"):
                 result = state.write(url.path, self._payload())
-                self._json(result, 400 if url.path == "/api/v3/metadata/import/apply" and not result["ok"] else 200)
+                status = 200
+                if url.path == "/api/v3/metadata/import/apply" and not result["ok"]:
+                    status = 400
+                elif url.path == "/api/v3/metadata/enum-dicts/delete" and not result["ok"]:
+                    status = 409
+                self._json(result, status)
             elif url.path == "/api/v3/metadata/export.xlsx":
                 self._send(export_workbook(state.editor, _scope(param("scope", "all"))),
                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
