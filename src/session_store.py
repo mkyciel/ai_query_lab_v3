@@ -408,7 +408,7 @@ def rewrite_followup_question(
         return independent
 
     try:
-        deadline = monotonic() + min(float(timeout_seconds), 5.0)
+        deadline = monotonic() + float(timeout_seconds)
         config = load_config() if config is None else config
         redact_sql = FlowRecorder(eval_mode=True, config=config)._redact
         system_message = {

@@ -18,7 +18,7 @@ if __package__ == "src":
     from .db_connector import QueryContext, SQLiteConnector
     from .engine import attribution_loop, direct_compiler, fallback, tool_loop
     from .llm_audit import associate_flow_trace, call_llm_audited, capture_llm_calls, suppress_audit_disk_logging
-    from .model_config import load_config
+    from .model_config import is_api_key_optional, is_ollama_endpoint, load_config
     from .project_paths import DEFAULT_AS_OF
     from .security_policy import SQLExecutionError, hard_rejection_reason
     from .session_store import (
@@ -37,7 +37,7 @@ else:
     from db_connector import QueryContext, SQLiteConnector
     from engine import attribution_loop, direct_compiler, fallback, tool_loop
     from llm_audit import associate_flow_trace, call_llm_audited, capture_llm_calls, suppress_audit_disk_logging
-    from model_config import load_config
+    from model_config import is_api_key_optional, is_ollama_endpoint, load_config
     from project_paths import DEFAULT_AS_OF
     from security_policy import SQLExecutionError, hard_rejection_reason
     from session_store import (
@@ -50,6 +50,37 @@ else:
 
 _DOC_REFERENCE = re.compile(r"\[(DOC-[^\]\n]+)\]")
 _LOG = logging.getLogger(__name__)
+_MAX_ATTRIBUTION_SECONDS = 300
+
+
+@dataclass(frozen=True)
+class _QueryBudgets:
+    question_seconds: float
+    tool_loop_seconds: float
+    fallback_seconds: int
+    attribution_seconds: float
+    rewrite_grace_seconds: int
+
+
+def _query_budgets(settings: dict | None) -> _QueryBudgets:
+    settings = settings or {}
+    timeout = float(settings.get("timeout_seconds", 45))
+    provider = settings.get("provider", "")
+    base_url = settings.get("base_url", "")
+    local = is_api_key_optional(provider, base_url) or is_ollama_endpoint(provider, base_url)
+    question_seconds = flow.QUESTION_TIMEOUT_SECONDS
+    fallback_seconds = flow.FALLBACK_TIMEOUT_SECONDS
+    attribution_seconds = flow.ATTRIBUTION_TIMEOUT_SECONDS
+    rewrite_grace_seconds = 5
+    if local or timeout > 45:
+        question_seconds = max(120 if local else question_seconds, min(timeout * 2, 240))
+        fallback_seconds = min(max(fallback_seconds, int(timeout * 0.5)), 60)
+        attribution_seconds = min(_MAX_ATTRIBUTION_SECONDS, max(attribution_seconds, question_seconds + 40))
+        rewrite_grace_seconds = min(30, max(rewrite_grace_seconds, int(timeout * 0.3)))
+    return _QueryBudgets(
+        question_seconds, max(25, question_seconds - fallback_seconds - 5), fallback_seconds,
+        attribution_seconds, rewrite_grace_seconds,
+    )
 
 
 @dataclass
@@ -194,11 +225,13 @@ def _answer_policy(question, checklist, chunks, data, deadline, caller, config, 
 
 
 def _run_data(state, catalog, connector, context, as_of, config, thinking_mode, shadow_fallback, caller, deadline,
-              recorder, *, eval_mode, verified_qa_store):
+              recorder, *, budgets, eval_mode, verified_qa_store):
     if state.route == "attribution_loop":
+        extra_seconds = budgets.attribution_seconds - flow.ATTRIBUTION_TIMEOUT_SECONDS
         return attribution_loop.run_attribution_loop(
             state.question, state.checklist, catalog, connector, as_of=as_of, context=context,
             config=config, caller=caller, thinking_mode=thinking_mode, deadline=deadline, recorder=recorder,
+            soft_timeout_sec=flow.ATTRIBUTION_SOFT_TIMEOUT_SECONDS + extra_seconds,
         )
     if state.route == "direct_metric":
         compiling = recorder.start_step("compile", input_summary=f"直算指标：{', '.join(m.get('metric_id') or m.get('raw_text', '') for m in state.checklist.get('metrics', [])) or '标准指标'}")
@@ -264,7 +297,8 @@ def _run_data(state, catalog, connector, context, as_of, config, thinking_mode, 
     loop = tool_loop.run_tool_loop(
         state.question, checklist, catalog, connector, as_of=as_of, config=config,
         thinking_mode=thinking_mode, context=context, llm_caller=caller,
-        soft_timeout_sec=min(25, max(0, deadline - monotonic())), verification_checklist=verification_checklist,
+        soft_timeout_sec=min(budgets.tool_loop_seconds, max(0, deadline - monotonic())),
+        verification_checklist=verification_checklist,
         recorder=recorder, eval_mode=eval_mode, verified_qa_store=verified_qa_store,
     )
     status_labels = {"rejected": "安全拦截", "unverified_fallback": "结果未核实"}
@@ -281,7 +315,7 @@ def _run_data(state, catalog, connector, context, as_of, config, thinking_mode, 
         runnable_trials=loop.get("runnable_trials"),
         formal_submissions=loop.get("formal_submissions", ()),
         last_verification=loop["last_verification"], shadow_compare=shadow_fallback,
-        timeout_sec=min(flow.FALLBACK_TIMEOUT_SECONDS, max(0, deadline - monotonic())), llm_caller=caller, recorder=recorder,
+        timeout_sec=min(budgets.fallback_seconds, max(0, deadline - monotonic())), llm_caller=caller, recorder=recorder,
     )
     if result["status"] == "unverified_fallback":
         notices = intake_router.checklist_verification_notices(state.checklist)
@@ -343,7 +377,6 @@ def run_query_v3(
     earlier_turns = turns[:turns.index(pending_turn)] if resumed else turns
     previous_notice = previous_unverified_notice({"turns": earlier_turns})
     started = monotonic()
-    deadline = started + flow.QUESTION_TIMEOUT_SECONDS
     connector = connector or (catalog.db_connector if catalog is not None else SQLiteConnector())
     catalog = _scope_catalog(catalog, connector, scope)
     if catalog.reload_if_changed() and not eval_mode:
@@ -354,6 +387,8 @@ def run_query_v3(
     if as_of is None:
         as_of = catalog._data["policies"].get("default_as_of", DEFAULT_AS_OF)
     settings = load_config() if config is None and llm_caller is None else config
+    budgets = _query_budgets(settings)
+    deadline = started + budgets.question_seconds
     actual_caller = llm_caller or call_llm_audited
     state = QueryState(question)
     recorder = flow.FlowRecorder(eval_mode=eval_mode, config=settings or {}, catalog=catalog)
@@ -401,8 +436,9 @@ def run_query_v3(
                     ]}
                     rewrite = rewrite_followup_question(
                         question, rewrite_context, llm_caller=caller, config=settings or {}, catalog=catalog,
+                        timeout_seconds=budgets.rewrite_grace_seconds,
                     )
-                    deadline += min(monotonic() - rewrite_started, 5)
+                    deadline += min(monotonic() - rewrite_started, budgets.rewrite_grace_seconds)
                     rewrite_calls = attempts
                     question = state.question = rewrite["standalone_question"]
                     rewrite_summary = rewrite.get("fallback_notice") or rewrite_summary
@@ -434,7 +470,8 @@ def run_query_v3(
             if state.route == "direct_metric":
                 data_limit = 8
             if state.route == "attribution_loop":
-                deadline += flow.ATTRIBUTION_TIMEOUT_SECONDS - flow.QUESTION_TIMEOUT_SECONDS
+                deadline = min(started + _MAX_ATTRIBUTION_SECONDS,
+                               deadline + (budgets.attribution_seconds - budgets.question_seconds))
                 data_limit = flow.ATTRIBUTION_MAX_ROUNDS + intake["llm_calls"]
 
             policy_cancelled = Event() if hybrid else None
@@ -462,7 +499,7 @@ def run_query_v3(
                     recorder.finish_step(policy_parent, output_summary=f"找到 {len(chunks)} 个相关章节", raw_output=chunks)
                 else:
                     state.result = _run_data(state, catalog, connector, context, as_of, settings, thinking_mode,
-                                             shadow_fallback, caller, deadline, recorder, eval_mode=eval_mode,
+                                             shadow_fallback, caller, deadline, recorder, budgets=budgets, eval_mode=eval_mode,
                                              verified_qa_store=verified_qa_store)
                     data_parent = recorder.last_seq()
                     if future:

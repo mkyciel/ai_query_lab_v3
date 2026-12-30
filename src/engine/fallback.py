@@ -311,11 +311,7 @@ def run_fallback(
             technical["model_reply"] = response
         return response
 
-    if __package__ == "src.engine":
-        from ..flow_definition import FALLBACK_TIMEOUT_SECONDS
-    else:
-        from flow_definition import FALLBACK_TIMEOUT_SECONDS
-    deadline = monotonic() + max(0, min(timeout_sec, FALLBACK_TIMEOUT_SECONDS))
+    deadline = monotonic() + max(0, timeout_sec)
     execution_db = ReadonlyExecution(connector, catalog, deadline=deadline)
     previous = None
     trials = runnable_trials if runnable_trials is not None else [(last_runnable_sql, last_runnable_result)]

@@ -216,7 +216,7 @@ class _LoopBudget:
         self.caller = caller
         self.question = question
         self.config = config
-        self.deadline = monotonic() + max(0, min(timeout, 25))
+        self.deadline = monotonic() + max(0, timeout)
         self.max_tokens = max(0, min(tokens, _MAX_TOTAL_TOKENS))
         self.call_count = 0
         self.tokens = 0

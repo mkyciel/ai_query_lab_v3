@@ -208,7 +208,7 @@ def _fallback(tables):
 
 
 def run_attribution_loop(question, checklist, catalog, connector, *, as_of, context, config, caller,
-                         thinking_mode, deadline, recorder):
+                         thinking_mode, deadline, recorder, soft_timeout_sec=None):
     ctx_step = recorder.start_step("attr_ctx", input_summary=f"归因提问：{question}（观测日 {as_of}）")
     execution = ReadonlyExecution(connector, catalog, deadline=deadline - flow.FALLBACK_TIMEOUT_SECONDS)
     toolbox = UnifiedToolbox(catalog, execution, as_of=as_of, context=context, dry_run_row_limit=30)
@@ -379,7 +379,9 @@ def run_attribution_loop(question, checklist, catalog, connector, *, as_of, cont
         "search_catalog", "get_table_detail", "get_metric_detail", "lookup_field_values", "find_join_paths",
         "resolve_time_expr", "search_policy_docs", "dry_run_sql",
     ]) + [_COMPUTE, _SUBMIT]
-    soft_deadline = min(deadline - flow.FALLBACK_TIMEOUT_SECONDS, monotonic() + flow.ATTRIBUTION_SOFT_TIMEOUT_SECONDS)
+    if soft_timeout_sec is None:
+        soft_timeout_sec = flow.ATTRIBUTION_SOFT_TIMEOUT_SECONDS
+    soft_deadline = min(execution.deadline, monotonic() + soft_timeout_sec)
     tokens = retries = probe_rounds = 0
     reason = "部分分析已达预算上限，以下结论基于已执行查询整理"
     reminded = False

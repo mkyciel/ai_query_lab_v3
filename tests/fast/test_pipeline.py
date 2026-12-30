@@ -4,18 +4,22 @@ from __future__ import annotations
 import json
 import shutil
 import unittest
+from contextlib import ExitStack
+from dataclasses import astuple
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
 from unittest.mock import Mock, patch
 
 import pipeline
+import session_store
 from catalog.editor import CatalogEditor
 from catalog.store import CatalogStore
 from db_connector import QueryContext, SQLiteConnector
 from engine.direct_compiler import DirectCompilationError
 from eval_scoring import score_v3_item
 from intake_router import analyze_and_route
+from model_config import MODEL_PROVIDER_PRESETS
 from presenter import present_result
 from verifier import verify_before_delivery
 
@@ -26,6 +30,10 @@ _WITH_TERM = _APPLY_COUNT + " WHERE term_months = 12 ORDER BY val LIMIT 1"
 _SKIPPED_VERIFICATION = {"level": "passed", "passed": True, "status": "skipped", "issues": [], "notes": []}
 _USAGE = {"prompt_tokens": 18, "completion_tokens": 12, "total_tokens": 30,
           "completion_tokens_details": {"reasoning_tokens": 2}}
+_CLOUD_CONFIG = {"provider": "deepseek", "base_url": MODEL_PROVIDER_PRESETS["deepseek"]["base_url"],
+                 "timeout_seconds": 45}
+_LOCAL_CONFIG = {"provider": "ollama", "base_url": MODEL_PROVIDER_PRESETS["ollama"]["base_url"],
+                 "timeout_seconds": 90}
 
 
 def _response(text="", calls=None):
@@ -44,6 +52,23 @@ def _tool(name, sql, call_id="call_1"):
     return {"id": call_id, "type": "function", "function": {
         "name": name, "arguments": json.dumps({"sql": sql}, ensure_ascii=False),
     }}
+
+
+class QueryBudgetTests(unittest.TestCase):
+    def test_budgets_by_model_config(self):
+        cases = (
+            (_CLOUD_CONFIG, (35, 25, 8, 55, 5)),
+            ({**_CLOUD_CONFIG, "timeout_seconds": 30}, (35, 25, 8, 55, 5)),
+            (_LOCAL_CONFIG, (180, 130, 45, 220, 27)),
+            ({"provider": "custom", "base_url": "http://[::1]:8080", "timeout_seconds": 10},
+             (120, 107, 8, 160, 5)),
+            ({**_CLOUD_CONFIG, "timeout_seconds": 120}, (240, 175, 60, 280, 30)),
+            ({**_CLOUD_CONFIG, "timeout_seconds": 600}, (240, 175, 60, 280, 30)),
+            ({**_LOCAL_CONFIG, "timeout_seconds": 600}, (240, 175, 60, 280, 30)),
+        )
+        for config, expected in cases:
+            with self.subTest(config=config):
+                self.assertEqual(astuple(pipeline._query_budgets(config)), expected)
 
 
 class PipelineTests(unittest.TestCase):
@@ -203,6 +228,58 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(result["status"], "unverified_fallback")
         self.assertEqual(result["rows"], self.connector.execute_readonly(_WITH_TERM)["rows"])
         self.assertEqual([call.args[0] for call in caller.call_args_list].count("相关表重生成"), 1)
+
+    def test_model_budget_reaches_intake_tool_loop_and_fallback(self):
+        invalid_sql = _response(calls=[_tool("submit_answer", "SELECT missing_column FROM dwd_loan_application")])
+        for config, question_seconds, loop_seconds, fallback_seconds in (
+            (_CLOUD_CONFIG, 35, 25, 8),
+            (_LOCAL_CONFIG, 180, 130, 45),
+        ):
+            with self.subTest(config=config), patch.object(
+                pipeline, "monotonic", return_value=100
+            ), patch.object(pipeline.tool_loop, "monotonic", return_value=100), patch.object(
+                pipeline.fallback, "monotonic", return_value=100
+            ), patch.object(pipeline.tool_loop, "call_before", wraps=pipeline.tool_loop.call_before) as calls:
+                result, caller = self.run_question(
+                    "统计12期的借款申请量，只返回一行。", self._term_intake(),
+                    invalid_sql, invalid_sql, invalid_sql, _response(_WITH_TERM), config=config,
+                )
+                self.assertEqual(result["status"], "unverified_fallback")
+                self.assertEqual(calls.call_args_list[0].args[0], 100 + question_seconds)
+                self.assertTrue(all(call.args[0] == 100 + loop_seconds for call in calls.call_args_list[1:]))
+                self.assertEqual(caller.call_args.args[0], "相关表重生成")
+                self.assertEqual(caller.call_args.kwargs["config"]["timeout_seconds"], fallback_seconds)
+
+    def test_slow_followup_extends_attribution_deadline_within_absolute_limit(self):
+        question = "2026年10月注册用户数为什么下降？"
+        clock = Mock(return_value=100)
+        previous = {"turns": [{"turn_id": "t_previous", "question": "注册用户数是多少？", "status": "answered"}]}
+
+        def model(stage, question, messages, **options):
+            if stage == "追问改写":
+                self.assertEqual(options["config"]["timeout_seconds"], 30)
+                clock.return_value += 25
+                return _response(json.dumps({"is_followup": False, "standalone_question": question}))
+            if stage == "入口判定":
+                return _intake(intent="attribution_analysis", metrics=[_metric("注册用户数", "user_reg_cnt")])
+            return _response()
+
+        attribution = pipeline.attribution_loop
+        with ExitStack() as stack:
+            for module in (pipeline, pipeline.tool_loop, session_store, attribution):
+                stack.enter_context(patch.object(module, "monotonic", clock))
+            run_attribution = stack.enter_context(patch.object(
+                attribution, "run_attribution_loop", wraps=attribution.run_attribution_loop,
+            ))
+            call_attribution = stack.enter_context(patch.object(attribution, "call_before", wraps=attribution.call_before))
+            result = pipeline.run_query_v3(
+                question, catalog=self.catalog, eval_mode=True, session=previous,
+                config={**_CLOUD_CONFIG, "timeout_seconds": 120}, llm_caller=model,
+            )
+        self.assertEqual(result["route"], "attribution_loop")
+        self.assertIsNone(result["rewrite_fallback_notice"])
+        self.assertEqual(run_attribution.call_args.kwargs["deadline"], 400)
+        self.assertEqual(call_attribution.call_args.args[0], 392)
 
     def test_fallback_regenerates_after_round_limit_when_all_trials_are_probes(self):
         probe = "SELECT term_months FROM dwd_loan_application LIMIT 8"
