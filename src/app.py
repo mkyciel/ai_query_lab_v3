@@ -652,9 +652,11 @@ class Workbench:
             catalog = self._catalog_for_review()
             if scope is not None and scope != catalog.scope:
                 catalog = CatalogStore(self.editor.catalog_dir, self.editor.connector, scope=scope)
+            as_of = _observation_day(payload["as_of"]) if "as_of" in payload else None
+            if as_of is None and choice is None:
+                as_of = catalog.effective_as_of()
             result = pipeline.run_query_v3(
-                question.strip(), scope=scope,
-                as_of=_observation_day(payload["as_of"]) if "as_of" in payload else catalog.effective_as_of(),
+                question.strip(), scope=scope, as_of=as_of,
                 thinking_mode=mode,
                 config=model_config.load_config(), llm_caller=self.call_model, catalog=catalog,
                 session_id=session_id, clarification_choice=choice, session_store=self.sessions,

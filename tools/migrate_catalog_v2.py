@@ -106,6 +106,11 @@ def _migrate_values(tables, values):
 
 def migrate(data):
     """转换四类目录资产，可用于转换旧版历史快照。"""
+    src = str(ROOT / "src")
+    if src not in sys.path:
+        sys.path.insert(0, src)
+    from catalog.store import normalize_relation_directions
+
     data = deepcopy(data)
     tables = data["entities"]["tables"]
     policies = data["policies"]
@@ -166,15 +171,13 @@ def migrate(data):
                 target["validity_interval"] = {
                     **interval, "open_end_null": target["fields"][interval["valid_to"]]["nullable"],
                 }
-        if row["relation_kind"] == "foreign_key_1n" and row["cardinality"] == "N:1":
-            continue
         note = "。".join(filter(None, _merged([row.get("label"), row.get("fanout_note")])))
         if note:
             row.setdefault("note", note)
         for key in REMOVED_RELATIONS:
             row.pop(key, None)
         relations.append(row)
-    data["relations"]["relations"] = relations
+    data["relations"]["relations"] = normalize_relation_directions(relations)
     return data
 
 

@@ -86,6 +86,89 @@ class MetadataV2Tests(unittest.TestCase):
             subprocess.run([sys.executable, str(script), "--catalog-dir", str(self.path)], capture_output=True, check=True)
         self.assertEqual(original, {name: (self.path / name).read_bytes() for name in FILES.values()})
 
+    def test_relation_migration_deduplicates_pairs_and_preserves_standalone_reverse_fk(self):
+        forward = {"relation_id": "paired", "from_table": "samples", "to_table": "observations",
+                   "relation_kind": "foreign_key_1n", "source": "custom", "cardinality": "1:N",
+                   "join_columns": [{"from_column": "sample_id", "to_column": "identifier"},
+                                    {"from_column": "sample_category", "to_column": "category"}]}
+        reverse = {**forward, "relation_id": "paired_reverse", "from_table": "observations",
+                   "to_table": "samples", "cardinality": "N:1",
+                   "join_columns": [{"from_column": "category", "to_column": "sample_category"},
+                                    {"from_column": "identifier", "to_column": "sample_id"}]}
+        standalone = {**reverse, "relation_id": "standalone", "note": "独立登记",
+                      "join_columns": [{"from_column": "observed_on", "to_column": "cycle"},
+                                       {"from_column": "identifier", "to_column": "sample_id"}]}
+        original = {"relations": [reverse, standalone, forward]}
+        canonical = {**standalone, "from_table": "samples", "to_table": "observations", "cardinality": "1:N",
+                     "join_columns": [{"from_column": "cycle", "to_column": "observed_on"},
+                                      {"from_column": "sample_id", "to_column": "identifier"}]}
+        expected = {"relations": [canonical, forward]}
+        data = read_assets(self.path)
+        self.assertEqual(migrate({**data, "relations": original})["relations"], expected)
+
+    def test_relation_migration_preserves_source_and_merges_reverse_notes(self):
+        forward = {
+            "relation_id": "pair", "from_table": "samples", "to_table": "observations",
+            "relation_kind": "foreign_key_1n", "source": "physical_fk", "cardinality": "1:N",
+            "join_columns": [{"from_column": "sample_id", "to_column": "identifier"}],
+            "note": "正向说明",
+        }
+        reverse = {**forward, "relation_id": "inverse", "from_table": "observations",
+                   "to_table": "samples", "cardinality": "N:1", "note": "反向补充",
+                   "join_columns": [{"from_column": "identifier", "to_column": "sample_id"}]}
+        custom = {**reverse, "relation_id": "custom_inverse", "source": "custom", "note": "自建说明"}
+        covered = {**reverse, "relation_id": "covered", "note": "正向说明"}
+        data = {**read_assets(self.path), "relations": {"relations": [custom, reverse, covered, forward]}}
+        migrated = migrate(data)
+        rows = {row["relation_id"]: row for row in migrated["relations"]["relations"]}
+        self.assertEqual(rows, {
+            "pair": {**forward, "note": "正向说明。反向补充"},
+            "custom_inverse": {**forward, "relation_id": "custom_inverse", "source": "custom", "note": "自建说明"},
+        })
+        self.assertEqual(migrate(migrated), migrated)
+
+    def test_rollback_normalizes_relations_in_legacy_and_compact_snapshots(self):
+        saved = self.editor.update_table_meta("observations", {"description": "待恢复的版本"})
+        revision = saved["revision_id"]
+        snapshot = self.path / "revisions" / revision
+        reverse = {"relation_id": "standalone", "from_table": "observations", "to_table": "samples",
+                   "relation_kind": "foreign_key_1n", "source": "custom", "cardinality": "N:1",
+                   "join_columns": [{"from_column": "identifier", "to_column": "sample_id"}]}
+        (snapshot / FILES["relations"]).write_text(json.dumps({"relations": [reverse]}), encoding="utf-8")
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                if legacy:
+                    entities = read_assets(snapshot)["entities"]
+                    for table in entities["tables"].values():
+                        for field in table["fields"].values():
+                            field.pop("enum_dict_id", None)
+                    (snapshot / FILES["entities"]).write_text(json.dumps(entities), encoding="utf-8")
+                    (snapshot / FILES["values"]).write_text('{"enums": {}, "cleaning_rules": []}', encoding="utf-8")
+                self.editor.rollback_revision(revision)
+                restored, = read_assets(self.path)["relations"]["relations"]
+                self.assertEqual(restored, {**reverse, "from_table": "samples", "to_table": "observations",
+                                            "cardinality": "1:N",
+                                            "join_columns": [{"from_column": "sample_id", "to_column": "identifier"}]})
+
+    def test_relation_source_is_immutable_on_update(self):
+        created = self.editor.upsert_relation({
+            "from_table": "samples", "to_table": "observations", "relation_kind": "foreign_key_1n",
+            "cardinality": "1:N", "join_columns": [{"from_column": "sample_id", "to_column": "identifier"}],
+        })
+        identifier = created["target_id"]
+        for source, replacement in (("custom", "physical_fk"), ("physical_fk", "custom")):
+            with self.subTest(source=source):
+                path = self.path / FILES["relations"]
+                data = read_assets(self.path)["relations"]
+                data["relations"][0]["source"] = source
+                path.write_text(json.dumps(data), encoding="utf-8")
+                before = path.read_bytes()
+                with self.assertRaisesRegex(ValueError, "来源"):
+                    self.editor.upsert_relation({"relation_id": identifier, "source": replacement})
+                self.assertEqual(path.read_bytes(), before)
+                self.editor.upsert_relation({"relation_id": identifier, "source": source, "note": "允许更新说明"})
+                self.assertEqual(read_assets(self.path)["relations"]["relations"][0]["source"], source)
+
     def test_visible_fk_direction_and_temporal_boundaries(self):
         data = CatalogEditor().get_governance_snapshot()
         store = CatalogStore()

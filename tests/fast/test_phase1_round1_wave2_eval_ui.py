@@ -914,7 +914,7 @@ class SafetyAndFrontendTests(unittest.TestCase):
         self.assertIn("请先排查异常而非判定模型答错", js)
         self.assertRegex(js, r'badges\),[\s\S]+?\bconditions,\s+answer \?')
         self.assertIn(".query-conditions", styles)
-        self.assertIn(".metadata-table td:last-child .actions", styles)
+        self.assertIn(".catalog-field-table td:last-child .actions", styles)
         for key in ("expand_components", "predicate", "filters", "time_conditions", "temporal_relation",
                     "compare_metric", "extra_window_needed"):
             self.assertIn(f"item.{key}", inspector)

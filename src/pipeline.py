@@ -19,7 +19,6 @@ if __package__ == "src":
     from .engine import attribution_loop, direct_compiler, fallback, tool_loop
     from .llm_audit import associate_flow_trace, call_llm_audited, capture_llm_calls, suppress_audit_disk_logging
     from .model_config import is_api_key_optional, is_ollama_endpoint, load_config
-    from .project_paths import DEFAULT_AS_OF
     from .security_policy import SQLExecutionError, hard_rejection_reason
     from .session_store import (
         SessionStore, apply_clarification_choice, preserve_user_confirmed, previous_unverified_notice, rewrite_followup_question,
@@ -38,7 +37,6 @@ else:
     from engine import attribution_loop, direct_compiler, fallback, tool_loop
     from llm_audit import associate_flow_trace, call_llm_audited, capture_llm_calls, suppress_audit_disk_logging
     from model_config import is_api_key_optional, is_ollama_endpoint, load_config
-    from project_paths import DEFAULT_AS_OF
     from security_policy import SQLExecutionError, hard_rejection_reason
     from session_store import (
         SessionStore, apply_clarification_choice, preserve_user_confirmed, previous_unverified_notice, rewrite_followup_question,
@@ -366,7 +364,8 @@ def run_query_v3(
         resumed = apply_clarification_choice(pending_turn, clarification_choice)
         question = resumed.get("rewritten_question") or resumed["question"]
         scope = scope or resumed.get("scope")
-        as_of = as_of or resumed.get("as_of")
+        if as_of is None:
+            as_of = resumed.get("as_of")
     scope = scope or "all"
     original_question = resumed["question"] if resumed else question
     rewrite = {"standalone_question": question, "is_followup": False}
@@ -385,7 +384,7 @@ def run_query_v3(
         except (sqlite3.Error, OSError, ValueError, KeyError, TypeError) as error:
             _LOG.warning("无法刷新已验证问答的目录兼容性（%s）。", type(error).__name__)
     if as_of is None:
-        as_of = catalog._data["policies"].get("default_as_of", DEFAULT_AS_OF)
+        as_of = catalog.effective_as_of()
     settings = load_config() if config is None and llm_caller is None else config
     budgets = _query_budgets(settings)
     deadline = started + budgets.question_seconds

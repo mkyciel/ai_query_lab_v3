@@ -583,6 +583,47 @@ class Stage3VerifierTests(unittest.TestCase):
     def verify(self, sql, checklist, **options):
         return verify_before_delivery(checklist, sql, None, self.catalog, self.catalog.db_connector, **options)
 
+    def test_v7_accepts_large_enum_maps_and_requires_the_full_cleaning_chain(self):
+        field = "observations.axis"
+        target = {"table": "observations", "field": "axis"}
+        mapping = {"mode": "enum_case_map", "targets": [target],
+                   "value_map": {f"variant {index}": "A" for index in range(12)}, "fallback": "B"}
+        expression = {"mode": "expression", "targets": [target], "expression": "TRIM(col)"}
+        checklist = _checklist("observation_total", filters=[_filter(field, "A")], group_by=[_group(field)])
+        index = self.catalog._data["cleaning_index"]
+        with patch.dict(index, {("observations", "axis"): [mapping]}):
+            mapped_sql = compile_direct_metric(checklist, self.catalog)["sql"]
+            result = self.verify(mapped_sql, checklist)
+            self.assertTrue(result["passed"], result["issues"])
+        with patch.dict(index, {("observations", "axis"): [expression]}):
+            trimmed_sql = compile_direct_metric(checklist, self.catalog)["sql"]
+        with patch.dict(index, {("observations", "axis"): [expression, mapping]}):
+            sql = compile_direct_metric(checklist, self.catalog)["sql"]
+            self.assertEqual(self.catalog.db_connector.execute_readonly(sql)["rows"], [["A", 1]])
+            result = self.verify(sql, checklist)
+            self.assertTrue(result["passed"], result["issues"])
+            for incomplete in (mapped_sql, trimmed_sql):
+                with self.subTest(sql=incomplete[:80]):
+                    result = self.verify(incomplete, checklist)
+                    issues = [issue["message_for_model"] for issue in result["issues"] if issue["rule_id"] == "V7"]
+                    self.assertTrue(any("再筛选" in issue for issue in issues), issues)
+                    self.assertTrue(any("再分组" in issue for issue in issues), issues)
+
+    def test_v7_large_canonical_enum_map_bypasses_sampling_for_single_and_chained_rules(self):
+        ref = ("observations", "axis")
+        field = ".".join(ref)
+        target = {"table": ref[0], "field": ref[1]}
+        mapping = {"mode": "enum_case_map", "targets": [target],
+                   "value_map": {f"variant {index}": "A" for index in range(128)}, "fallback": "B"}
+        expression = {"mode": "expression", "targets": [target], "expression": "TRIM(col)"}
+        checklist = _checklist("observation_total", filters=[_filter(field, "A")], group_by=[_group(field)])
+        for rules in ([mapping], [expression, mapping]):
+            with self.subTest(rule_count=len(rules)), patch.dict(self.catalog._data["cleaning_index"], {ref: rules}):
+                sql = compile_direct_metric(checklist, self.catalog)["sql"]
+                with patch("verifier._equivalent_cleaning", side_effect=AssertionError("规范表达式无需采样")):
+                    result = self.verify(sql, checklist)
+                self.assertTrue(result["passed"], result["issues"])
+
     def test_projected_aggregate_matches_natural_entity_from_group_key_metadata(self):
         data = self.catalog._data
         observations, readings = (data["tables"][table] for table in ("observations", "readings"))

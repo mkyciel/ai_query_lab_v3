@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import socket
+import subprocess
 import unittest
 from functools import partial
 from http.client import HTTPResponse
@@ -25,6 +26,32 @@ from db_connector import SQLiteConnector
 from project_paths import CATALOG_DIR, DB_PATH, DEFAULT_AS_OF, EVAL_RUNS_DIR
 from security_policy import sql_identifier
 from tools.migrate_catalog_v2 import FILES, migrate
+
+
+class MetadataEditorUITests(unittest.TestCase):
+    def run_editor_scenario(self, scenario):
+        jsc = Path("/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc")
+        if not jsc.is_file():
+            self.skipTest("当前系统未提供 JavaScriptCore 命令行")
+        root = Path(__file__).resolve().parents[2]
+        result = subprocess.run([str(jsc), str(Path(__file__).with_name("metadata_editor_ui.js")),
+                                 "--", str(root / "src" / "web" / "metadata_editor.js"), scenario],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.strip(), "通过")
+
+    def test_aliases_with_punctuation_survive_editor_saves(self):
+        for editor in ("field", "table", "metric", "enum"):
+            with self.subTest(editor=editor):
+                self.run_editor_scenario(editor)
+
+    def test_clearing_period_requires_confirmation(self):
+        self.run_editor_scenario("period")
+
+    def test_impact_lists_and_opens_the_referencing_objects(self):
+        for target in ("domain-impact", "field-impact"):
+            with self.subTest(target=target):
+                self.run_editor_scenario(target)
 
 
 class WebAppTests(unittest.TestCase):
@@ -241,6 +268,15 @@ class WebAppTests(unittest.TestCase):
             self.read(path, nested)
             self.assertEqual(run.call_args.kwargs["turn_id"], "t_first")
             self.assertEqual(run.call_args.kwargs["clarification_choice"], payload["clarification_choice"])
+
+    def test_clarification_request_only_passes_explicit_observation_day(self):
+        payload = {"session_id": "sess_test", "turn_id": "t_first",
+                   "clarification_choice": {"metric_id": "sample"}}
+        with patch.object(app.pipeline, "run_query_v3", return_value={}) as run:
+            self.read("/api/v3/query", payload)
+            self.assertIsNone(run.call_args.kwargs["as_of"])
+            self.read("/api/v3/query", {**payload, "as_of": "2025-04-22"})
+            self.assertEqual(run.call_args.kwargs["as_of"], "2025-04-22")
 
     def test_partial_attribution_uses_registered_unverified_endpoint(self):
         def intake(question, catalog, *, recorder, **options):

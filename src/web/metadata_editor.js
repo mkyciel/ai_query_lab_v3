@@ -41,7 +41,6 @@ window.MetadataEditor = (() => {
     ["formula", "多指标公式", "long"], ["custom_sql", "自定义只读 SQL", "sql"],
     ["depends_on", "依赖指标", "list"]
   ];
-  const splitList = value => value.split(/[、，,\n]/).map(item => item.trim()).filter(Boolean);
   const fieldKey = (tableName, column) => `${tableName}.${column}`;
 
   function action(label, onclick, className = "") {
@@ -72,20 +71,22 @@ window.MetadataEditor = (() => {
     } else if (type === "boolean") {
       input = el("input", {...attrs, type: "checkbox"});
       input.checked = value === true;
-    } else if (["json", "long", "sql", "lines", "required_sql", "required_long"].includes(type)) {
-      input = el("textarea", {...attrs, rows: ["long", "required_long"].includes(type) ? 2 : 4});
+    } else if (["json", "long", "sql", "list", "lines", "required_sql", "required_long"].includes(type)) {
+      input = el("textarea", {...attrs, rows: ["list", "long", "required_long"].includes(type) ? 2 : 4,
+        placeholder: type === "list" ? "每行一项" : null});
       input.value = value == null ? "" : type === "json" ? JSON.stringify(value, null, 2) :
-        type === "lines" && Array.isArray(value) ? value.join("\n") : value;
+        ["list", "lines"].includes(type) && Array.isArray(value) ? value.join("\n") : value;
     } else {
       input = el("input", {...attrs, type: type === "date" ? "date" : "text"});
       input.value = Array.isArray(value) ? value.join("、") : value ?? "";
     }
+    const initial = input.value;
 
     function read() {
       const text = input.value.trim();
       if (type === "boolean") return input.checked;
-      if (type === "list") return splitList(text);
-      if (type === "lines") return text.split("\n").map(item => item.trim()).filter(Boolean);
+      if (type === "list" && Array.isArray(value) && input.value === initial) return [...value];
+      if (type === "list" || type === "lines") return text.split("\n").map(item => item.trim()).filter(Boolean);
       if (type === "json") {
         if (!text) return null;
         try { return JSON.parse(text); }
@@ -223,13 +224,13 @@ window.MetadataEditor = (() => {
 
     function jumpFromImpact(event, type, row) {
       afterDialog(event, () => {
-        if (type === "field") {
+        if (type === "field" || type === "table") {
           const [tableId, column] = (row.field || row.reference || row.target_id || "").split(".");
           const target = row.table || tableId;
           const entry = snapshot.tables[target];
           if (!entry) return message("当前目录中找不到引用对象", "error");
           openModelTable(target);
-          if (column && entry.fields[column]) fieldEditor(target, entry.fields[column]);
+          if (!row.table && column && entry.fields[column]) fieldEditor(target, {...entry.fields[column], column});
           else openTableEditorDrawer(target);
           return;
         }
@@ -260,6 +261,7 @@ window.MetadataEditor = (() => {
     function impactBody(impact) {
       const list = [
         ["相关指标", "metric", impact.metrics, row => row.name || row.metric_id],
+        ["表引用", "table", impact.tables, row => row.name || row.table],
         ["关联关系", "relation", impact.relations, row => row.label || row.relation_id],
         ["清洗规则", "cleaning", impact.cleaning_rules, row => row.rule_id],
         ["字段引用", "field", impact.field_references, row => row.field || row.reference || row.table]
@@ -268,7 +270,8 @@ window.MetadataEditor = (() => {
         el("p", {class: "notice blue"}, `${impact.target_id} · ${impact.summary}`),
         list.filter(([, , rows]) => rows?.length).map(([label, type, rows, labelFor]) =>
           fold(label, table(["对象", "引用依据", "操作"], rows.map(row => [
-            labelFor(row), row.reason, action("跳转编辑", event => jumpFromImpact(event, type, row))
+            labelFor(row), row.reason || (type === "table" ? "表所属主题域" : ""),
+            action("跳转编辑", event => jumpFromImpact(event, type, row))
           ])), true)));
     }
 
@@ -458,7 +461,8 @@ window.MetadataEditor = (() => {
       const timeArea = el("div", {class: "stack"}, technical.view,
         el("div", {class: "meta-inline"}, labelled(grain), sample), inference.view, clarify.view);
       const unitArea = labelled(unit);
-      let timeConfigured = field.semantic_role === "time" || (field.semantic_role === "primary_key" && Boolean(field.time_grain));
+      const wasTime = field.semantic_role === "time" || (field.semantic_role === "primary_key" && Boolean(field.time_grain));
+      let timeConfigured = wasTime;
       function update() {
         unitArea.hidden = role.value !== "measure";
         enumArea.hidden = !["dimension", "history_attr", "primary_key"].includes(role.value);
@@ -481,21 +485,32 @@ window.MetadataEditor = (() => {
         el("section", {class: "meta-section"}, el("h4", {}, "核心业务信息"), core.grid, status, unitArea, enumArea, timeArea),
         fieldCleaning(tableId, column)
       ], "fields/update", () => {
-        const patch = core.read();
-        const selectedStatus = status.querySelector("input:checked")?.value;
-        if (!field.is_core_sensitive) patch.status = selectedStatus;
-        if (editablePk && pk.input.checked !== Boolean(field.primary_key)) patch.primary_key = pk.input.checked;
-        if (!unitArea.hidden) patch.unit = unit.read();
-        if (!enumArea.hidden) patch.enum_dict_id = dictionary.value || null;
-        else if (field.enum_dict_id) patch.enum_dict_id = null;
-        if (!timeArea.hidden) {
-          patch.time_grain = grain.read();
-          patch.is_technical_time = technical.input.checked;
-          patch.clarify_on_ambiguity = clarify.input.checked;
-        } else if (field.time_grain || field.is_technical_time || field.clarify_on_ambiguity) {
-          Object.assign(patch, {time_grain: null, is_technical_time: false, clarify_on_ambiguity: false});
+        const patch = core.read(true);
+        for (const [key, value] of Object.entries(patch)) {
+          if (JSON.stringify(value) === JSON.stringify(field[key] ?? (key === "aliases" ? [] : ""))) delete patch[key];
         }
-        return {table: tableId, column, patch};
+        const changedRole = Object.hasOwn(patch, "semantic_role");
+        function setChanged(key, value, previous) {
+          if (value !== previous) patch[key] = value;
+        }
+        const selectedStatus = status.querySelector("input:checked")?.value;
+        if (!field.is_core_sensitive) setChanged("status", selectedStatus, field.status ?? "active");
+        if (editablePk) setChanged("primary_key", pk.input.checked, Boolean(field.primary_key));
+        if (!unitArea.hidden) setChanged("unit", unit.read(), field.unit ?? "");
+        if (!enumArea.hidden || changedRole) {
+          setChanged("enum_dict_id", enumArea.hidden ? null : dictionary.value || null, field.enum_dict_id ?? null);
+        }
+        if (!timeArea.hidden) {
+          setChanged("time_grain", grain.read(), field.time_grain ?? null);
+          setChanged("is_technical_time", technical.input.checked, Boolean(field.is_technical_time));
+          setChanged("clarify_on_ambiguity", clarify.input.checked,
+            !field.is_technical_time && (field.clarify_on_ambiguity ?? wasTime));
+        } else if (changedRole) {
+          if (field.time_grain) patch.time_grain = null;
+          if (field.is_technical_time) patch.is_technical_time = false;
+          if (field.clarify_on_ambiguity) patch.clarify_on_ambiguity = false;
+        }
+        return Object.keys(patch).length ? {table: tableId, column, patch} : null;
       }, {label: "保存字段", extra: out => impactButton("field", fieldKey(tableId, column), out)});
     }
 
@@ -1030,7 +1045,7 @@ window.MetadataEditor = (() => {
       const nameCtrl = control(["name", "指标名称", "required"], source.name);
       const domainCtrl = control(["domain", "指标分类"], source.domain, false, domainChoices);
       const unitCtrl = control(["unit", "单位"], source.unit);
-      const aliasesCtrl = control(["aliases", "常用别名（顿号或逗号分隔）", "list"], source.aliases);
+      const aliasesCtrl = control(["aliases", "常用别名（每行一项）", "list"], source.aliases);
       const defCtrl = control(["business_definition", "业务定义", "long"], source.business_definition);
       const notesCtrl = control(["calculation_notes", "计算备注", "long"], source.calculation_notes);
       const aliasPeersBox = el("div", {class: "meta-alias-peers"});
@@ -1920,15 +1935,16 @@ window.MetadataEditor = (() => {
       {...data.business_period, default_as_of: data.default_as_of});
       const activeTerms = control(["validity_active_terms", "全局拉链有效状态词表", "list"], data.validity_active_terms);
       const effective = data.effective_period || snapshot.effective_period;
+      const confirmPeriodChange = () => confirmChange("确认修改数据周期或观测日", el("p", {class: "notice warn"},
+        "固定周期与默认观测日会影响相对时间换算及评测基准。"), "确认保存");
       const savePeriod = saveButton("domains-and-period", async () => {
         const {start_date, end_date, default_as_of} = period.read();
         if (Boolean(start_date) !== Boolean(end_date)) throw new Error("请同时填写或清空数据起始日和结束日");
         if (start_date && start_date > end_date) throw new Error("数据结束日不能早于起始日");
         const business_period = start_date ? {start_date, end_date} : null;
         const changed = default_as_of !== (data.default_as_of ?? "") ||
-          Boolean(business_period && (start_date !== data.business_period?.start_date || end_date !== data.business_period?.end_date));
-        if (changed && !await confirmChange("确认修改数据周期或观测日", el("p", {class: "notice warn"},
-          "固定周期与默认观测日会影响相对时间换算及评测基准。"), "确认保存")) return null;
+          start_date !== (data.business_period?.start_date ?? "") || end_date !== (data.business_period?.end_date ?? "");
+        if (changed && !await confirmPeriodChange()) return null;
         return {business_period, default_as_of: default_as_of || null, confirmed_period_change: changed,
           validity_active_terms: activeTerms.read()};
       }, "保存周期与观测日");
@@ -1948,7 +1964,9 @@ window.MetadataEditor = (() => {
           data.business_period ? null : pairs([["当前自动生效区间", [effective?.start_date, effective?.end_date].filter(Boolean).join(" 至 ") || "暂无可用日期"]]),
           period.grid, labelled(activeTerms), el("div", {class: "actions"}, savePeriod,
             action("清空周期并启用自动计算", event => task(event.currentTarget, async () => {
-              await save("domains-and-period", {business_period: null});
+              if (await confirmPeriodChange()) {
+                await save("domains-and-period", {business_period: null, confirmed_period_change: true});
+              }
             })))));
     }
 

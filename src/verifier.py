@@ -9,7 +9,7 @@ from contextlib import closing
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import Decimal
-from itertools import combinations, product
+from itertools import combinations, islice, product
 from unicodedata import normalize
 
 import sqlglot
@@ -22,7 +22,7 @@ if __package__ == "src":
                                 is_business_time, is_validity_column, measure_kind, unit_kind)
     from .db_connector import SQLiteConnector
     from .engine.direct_compiler import (
-        DirectCompilationError, _cleaning_rules, _covered_filter, _current_as_of, _current_stock_snapshot,
+        DirectCompilationError, _cleaned_column, _cleaning_rules, _covered_filter, _current_as_of, _current_stock_snapshot,
         _enum_code, compile_direct_metric,
     )
     from .intake_router import (
@@ -41,7 +41,7 @@ else:
                                 is_business_time, is_validity_column, measure_kind, unit_kind)
     from db_connector import SQLiteConnector
     from engine.direct_compiler import (
-        DirectCompilationError, _cleaning_rules, _covered_filter, _current_as_of, _current_stock_snapshot,
+        DirectCompilationError, _cleaned_column, _cleaning_rules, _covered_filter, _current_as_of, _current_stock_snapshot,
         _enum_code, compile_direct_metric,
     )
     from intake_router import (
@@ -3599,9 +3599,12 @@ def _equivalent_cleaning(origin, info, rule, values, operator):
     """在隔离的内存连接中验证规范码的含义及其变体。"""
     if origin is None:
         return False
-    nodes = list(origin.walk())
+    codes = set(info["enums"]) | set(rule["value_map"].values())
+    # 规范码分支和脏值分支均含列引用、比较与返回值。
+    limit = min(2000, 150 + 24 * (len(rule["value_map"]) + 2 * len(codes)))
+    nodes = list(islice(origin.walk(), limit + 1))
     columns = {node.name.casefold() for node in nodes if isinstance(node, exp.Column)}
-    if len(nodes) > 150 or len(columns) != 1 or any(
+    if len(nodes) > limit or len(columns) != 1 or any(
         isinstance(node, (exp.Query, exp.Table, exp.AggFunc, exp.Window, exp.Placeholder, exp.Parameter))
         for node in nodes
     ):
@@ -3621,9 +3624,8 @@ def _equivalent_cleaning(origin, info, rule, values, operator):
     elif operator:
         return False
     statement = "SELECT " + scalar.sql(dialect="sqlite")
-    if len(statement) > 4096:
+    if len(statement) > 65536:
         return False
-    codes = set(info["enums"]) | set(rule["value_map"].values())
     selected = {_enum_code(value, info) for value in values}
     fallback = rule.get("fallback")
     try:
@@ -3699,13 +3701,51 @@ def _cleaned(analysis, scope, expression, info, rule, values, operator=None):
     return False
 
 
+def _matches_canonical_cleaning(analysis, origin_scope, origin, ref, info):
+    """直接比对规范 AST，匹配时跳过 SQLite 采样。"""
+    if origin is None:
+        return False
+    source_column = None
+    for column in origin.find_all(exp.Column):
+        key = (column.table.casefold(), column.name.casefold())
+        if source_column is None:
+            if analysis.refs(origin_scope, column) != {ref} or not isinstance(
+                analysis.origin(origin_scope, column)[1], exp.Column
+            ):
+                return False
+            source_column = key
+        elif source_column != key:
+            return False
+
+    def without_parentheses(node):
+        tree = _unwrap(node).copy()
+        for paren in list(tree.find_all(exp.Paren)):
+            paren.replace(paren.this)
+        return tree
+
+    try:
+        expected = sqlglot.parse_one(_cleaned_column("_value", info, max_sql_length=262144), read="sqlite")
+        actual = without_parentheses(origin).transform(
+            lambda node: exp.column("_value") if isinstance(node, exp.Column) else node)
+        return actual == without_parentheses(expected)
+    except (DirectCompilationError, SqlglotError, RecursionError):
+        return False
+
+
+def _cleaning_matches(analysis, scope, expression, ref, info, values, operator=None):
+    origin_scope, origin = analysis.origin(scope, expression)
+    if _matches_canonical_cleaning(analysis, origin_scope, origin, ref, info):
+        return True
+    rules = _cleaning_rules(info)
+    return len(rules) == 1 and _cleaned(analysis, scope, expression, info, rules[0], values, operator)
+
+
 def _check_cleaning(analysis, result):
     clean_fields = {}
     for ref in analysis.fields:
         info = _enum_info(analysis.catalog, ref)
-        rules = _cleaning_rules(info)
-        if rules:
-            clean_fields[ref] = (info, rules)
+        if _cleaning_rules(info):
+            clean_fields[ref] = info
     if not clean_fields:
         return
 
@@ -3715,8 +3755,7 @@ def _check_cleaning(analysis, result):
             return
         ref = next(iter(refs))
         if ref in clean_fields:
-            info, rules = clean_fields[ref]
-            if not all(_cleaned(analysis, scope, node, info, rule, values, operator) for rule in rules):
+            if not _cleaning_matches(analysis, scope, node, ref, clean_fields[ref], values, operator):
                 result.add("V7", f"字段「{_physical_field(ref)}」存在脏码值，请按目录清洗规则规范化后再{action}。")
 
     for scope, column, op, values in _filter_predicates(analysis, analysis.conditions(filters=True)):
@@ -3797,8 +3836,9 @@ def _check_empty(checklist, analysis, execution, connector, result, as_of, sensi
                 operand = sql_identifier(column)
             else:
                 info = _enum_info(analysis.catalog, (table, column))
-                rules = _cleaning_rules(info)
-                if not rules or not all(_cleaned(analysis, scope, expression, info, rule, (value,)) for rule in rules):
+                if not _cleaning_rules(info) or not _cleaning_matches(
+                    analysis, scope, expression, (table, column), info, (value,)
+                ):
                     continue
                 operand = origin.transform(lambda node: exp.column(column, quoted=True)
                                            if isinstance(node, exp.Column) else node).sql(dialect="sqlite")

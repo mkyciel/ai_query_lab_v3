@@ -78,7 +78,8 @@ def _cleaning_rules(info):
     return info["cleaning_rules"]
 
 
-def _cleaned_column(column, info):
+def _cleaned_column(column, info, *, max_sql_length=None):
+    """按目录顺序构造规范清洗链，供直算和交付核对共用。"""
     for rule in _cleaning_rules(info):
         mode = rule.get("mode")
         fallback = rule.get("fallback")
@@ -99,6 +100,8 @@ def _cleaned_column(column, info):
                 column = f"COALESCE(({column}), {_literal(fallback)})"
         else:
             raise DirectCompilationError("目录配置了当前直算不支持的清洗规则")
+        if max_sql_length is not None and len(column) > max_sql_length:
+            raise DirectCompilationError("清洗表达式超过核对长度上限")
     return column
 
 

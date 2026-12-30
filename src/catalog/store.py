@@ -463,6 +463,42 @@ def _relation_signature(row):
             row["cardinality"], row.get("relation_kind"))
 
 
+def canonical_foreign_key(row):
+    """将 N:1 外键翻转为目录的 1:N 存储方向。"""
+    if row.get("relation_kind") == "foreign_key_1n" and row["cardinality"] == "N:1":
+        return _swap_join_direction(row, "1:N")
+    return row
+
+
+def normalize_relation_directions(rows):
+    """归一化外键方向，合并同来源、同连接路径的双向登记。"""
+    def signature(row):
+        source, target, pairs, cardinality, kind = _relation_signature(row)
+        return source, target, frozenset(pairs), cardinality, kind, row.get("source")
+
+    result = list(rows)
+    forward = {}
+    for index, row in enumerate(result):
+        if row.get("relation_kind") == "foreign_key_1n" and row["cardinality"] == "1:N":
+            forward.setdefault(signature(row), index)
+    duplicates = set()
+    for index, row in enumerate(result):
+        canonical = canonical_foreign_key(row)
+        if canonical is row:
+            continue
+        match = forward.get(signature(canonical))
+        if match is None:
+            result[index] = canonical
+            continue
+        duplicates.add(index)
+        note = (row.get("note") or "").strip()
+        existing = result[match].get("note") or ""
+        if note and note not in existing:
+            separator = "。" if existing and not existing.endswith(("。", "！", "？", "\n")) else ""
+            result[match] = dict(result[match], note=existing + separator + note)
+    return [row for index, row in enumerate(result) if index not in duplicates]
+
+
 def derive_relations(relations, tables):
     """展开运行时关联，并为单向的一对多外键补齐反向路径。"""
     result = []
@@ -544,14 +580,17 @@ def _safe_paths(graph, current, target, remaining, visited):
                     yield [edge, *tail]
 
 
+def _swap_join_direction(item, cardinality):
+    return dict(item, from_table=item["to_table"], to_table=item["from_table"], cardinality=cardinality,
+                join_columns=[{"from_column": pair["to_column"], "to_column": pair["from_column"]}
+                              for pair in item["join_columns"]])
+
+
 def _reverse_relation(item):
-    reverse = dict(item, from_table=item["to_table"], to_table=item["from_table"],
-                   from_column=item["to_column"], to_column=item["from_column"],
-                   join_columns=[{"from_column": pair["to_column"], "to_column": pair["from_column"]}
-                                 for pair in item["join_columns"]])
     cardinality = item["cardinality"]
+    reverse = _swap_join_direction(item, ":".join(reversed(cardinality.split(":"))))
+    reverse.update(from_column=item["to_column"], to_column=item["from_column"])
     if ":" in cardinality:
-        reverse["cardinality"] = ":".join(reversed(cardinality.split(":")))
         if reverse["cardinality"].endswith(":N"):
             reverse["fanout_risk"] = True
         elif cardinality == "1:N" and not item.get("valid_interval"):

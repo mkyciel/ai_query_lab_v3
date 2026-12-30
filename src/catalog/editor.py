@@ -26,9 +26,10 @@ from sqlglot.optimizer.scope import traverse_scope
 
 from .store import (
     FIELD_STATUSES, TIME_GRAINS, _CHUNKS, _JSON_FILES, _business_date_columns, _handbook_sections,
-    _metric_tables, _observed_period, _relation_signature, _reverse_relation, _text,
-    _validate_catalog, cleaning_expression, cleaning_targets, cleaning_value_map, derive_relations,
-    enum_dict_references, field_primary_key, infer_time_grain, is_business_time,
+    _metric_tables, _observed_period, _relation_signature, _text,
+    _validate_catalog, canonical_foreign_key, cleaning_expression, cleaning_targets, cleaning_value_map,
+    derive_relations, enum_dict_references, field_primary_key, infer_time_grain, is_business_time,
+    normalize_relation_directions,
 )
 
 if __package__ == "src.catalog":
@@ -1017,6 +1018,8 @@ class CatalogEditor:
                 raise ValueError(f"目录中没有登记关联 {identifier}")
             identifier = identifier or _new_id(rows, "relation_id", "rel")
             location = f"关联 {identifier}"
+            if before is not None and "source" in payload and payload["source"] != before["source"]:
+                raise ValueError(f"{location}的来源不可修改")
             if before and before["source"] == "physical_fk":
                 touched = {key: value for key, value in payload.items() if value != before.get(key)}
                 _patch_keys(touched, {"note"}, f"物理外键 {identifier}")
@@ -1050,9 +1053,7 @@ class CatalogEditor:
             if kind == "foreign_key_1n":
                 if after["cardinality"] not in {"1:N", "N:1"}:
                     raise ValueError(f"{location}的一对多关联须使用 1:N 或 N:1 基数")
-                if after["cardinality"] == "N:1":
-                    reverse = _reverse_relation(dict(after, **after["join_columns"][0]))
-                    after = {key: value for key, value in reverse.items() if key in _RELATION_FIELDS}
+                after = canonical_foreign_key(after)
             signature = _relation_signature(after)
             if any(row is not before and _relation_signature(row) == signature and row.get("time_field") == after.get("time_field")
                    for row in rows):
@@ -1304,8 +1305,14 @@ class CatalogEditor:
                         new_data = runpy.run_path(str(path))["migrate"](new_data)
                         for section in ("entities", "values", "relations", "policies"):
                             updated[_JSON_FILES[section]] = _json_bytes(new_data[section])
+                    else:
+                        relations = new_data["relations"]
+                        normalized = normalize_relation_directions(relations["relations"])
+                        if normalized != relations["relations"]:
+                            relations["relations"] = normalized
+                            updated[_JSON_FILES["relations"]] = _json_bytes(relations)
                     self._validate_for_save(new_data)
-            except (OSError, ValueError) as error:
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
                 raise ValueError(f"无法恢复版本 {revision_id}（{error}）") from error
             sections = [key for key, name in {**_JSON_FILES, "handbook": "handbook.md"}.items()
                         if original[name] != updated[name]]

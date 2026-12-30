@@ -87,6 +87,32 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(result["verified_qa_cache_disabled"])
         return result, caller
 
+    def test_clarification_resumes_observation_day_with_override_and_catalog_fallback(self):
+        turn = {
+            "turn_id": "t_pending", "status": "clarified", "scope": "phase1",
+            "question": "用户数是多少？",
+            "checklist": {
+                "intent": "clarify_needed", "result_shape": "单值",
+                "metrics": [_metric("用户数", "user_reg_cnt")],
+                "ambiguities": [{"ambiguity_type": "metric_conflict",
+                                 "raw_text": "用户数", "candidates": [{"metric_id": "user_reg_cnt"}]}],
+            },
+        }
+        with patch.dict(self.catalog._data["policies"], {"default_as_of": None}):
+            for pending, explicit, expected in (
+                ({"as_of": "2026-08-03"}, None, "2026-08-03"),
+                ({"as_of": "2026-08-03"}, "2026-09-12", "2026-09-12"),
+                ({}, None, self.catalog.effective_as_of()),
+            ):
+                with self.subTest(pending=pending, explicit=explicit):
+                    result = pipeline.run_query_v3(
+                        "", scope="phase1", as_of=explicit, catalog=self.catalog, eval_mode=True,
+                        session={"turns": [{**turn, **pending}]}, turn_id=turn["turn_id"],
+                        clarification_choice={"metric_id": "user_reg_cnt"},
+                        llm_caller=Mock(return_value=_response(_REGISTER_COUNT)),
+                    )
+                    self.assertEqual(result["session"]["turns"][-1]["as_of"], expected)
+
     def test_direct_metric_one_model_call_and_program_verification(self):
         result, caller = self.run_question(
             "2026年第二季度注册了多少用户？",
