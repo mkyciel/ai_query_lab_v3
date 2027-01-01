@@ -2,8 +2,11 @@
 
 import json
 import re
+import shutil
 import unittest
 from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock
 
 from catalog.editor import CatalogEditor
@@ -233,11 +236,21 @@ class Wave0StabilityTests(unittest.TestCase):
         snapshot = CatalogEditor(connector=self.connector).get_governance_snapshot(scope="all")
         groups = snapshot["cross_table_alias_inconsistencies"]
         self.assertEqual(snapshot["catalog_stats"]["cross_table_alias_inconsistencies"], len(groups))
-        dialects = next(item["fields"] for item in groups
+        injected_alias = "授信产品测试别名"
+        with TemporaryDirectory() as directory:
+            catalog_dir = Path(directory) / "catalog"
+            shutil.copytree(self.catalog.catalog_dir, catalog_dir,
+                            ignore=shutil.ignore_patterns("revisions", ".catalog_write.lock"))
+            path = catalog_dir / "entities.json"
+            entities = json.loads(path.read_text(encoding="utf-8"))
+            entities["tables"][CREDIT]["fields"]["product_id"]["aliases"].append(injected_alias)
+            path.write_text(json.dumps(entities, ensure_ascii=False), encoding="utf-8")
+            modified_snapshot = CatalogEditor(catalog_dir, connector=self.connector).get_governance_snapshot(scope="all")
+        dialects = next(item["fields"] for item in modified_snapshot["cross_table_alias_inconsistencies"]
                         if (item["column"], item["semantic_role"]) == ("product_id", "dimension"))
         aliases = {row["table"]: row["aliases"] for row in dialects}
-        self.assertIn("产品", aliases[CREDIT])
-        self.assertNotIn("产品", aliases[LOAN])
+        self.assertIn(injected_alias, aliases[CREDIT])
+        self.assertNotIn(injected_alias, aliases[LOAN])
 
     def test_registered_metric_dates_and_unexpected_extra_dates(self):
         for identifier, window, extra in (
